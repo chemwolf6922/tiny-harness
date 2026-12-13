@@ -24,13 +24,14 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.26"
+          go-version-file: go.mod
 
       - name: Verify Go module, vet, and race tests
         run: |
           set -euo pipefail
           go list -m >/dev/null
-          if [ -z "$(find . -path './.git' -prune -o -name '*.go' -print -quit)" ]; then
+          go_files="$(find . -path './.git' -prune -o -name '*.go' -print)"
+          if [ -z "$go_files" ]; then
             echo "No Go source files yet; skipping go vet and go test."
             exit 0
           fi
@@ -45,7 +46,8 @@ jobs:
             exit 0
           fi
           mod="$(go list -m)"
-          third_party="$(go list -deps -f '{{if not .Standard}}{{.ImportPath}}{{end}}' ./cmd/sandboxd | grep -v "^${mod}\(/\|$\)" || true)"
+          deps="$(go list -deps -f '{{if not .Standard}}{{if .Module}}{{.Module.Path}}{{else}}{{.ImportPath}}{{end}}{{end}}' ./cmd/sandboxd)"
+          third_party="$(printf '%s\n' "$deps" | awk -v mod="$mod" 'NF && $0 != mod' | sort -u)"
           if [ -n "$third_party" ]; then
             echo "ERROR: cmd/sandboxd must have zero third-party dependencies, found:"
             echo "$third_party"
@@ -59,19 +61,37 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Verify no tracked secrets or per-Dockerfile .dockerignore overrides
+        run: |
+          set -euo pipefail
+          tracked_secrets="$(git ls-files | awk '/(^|\/)(config\.json(\..*)?|config\.local\.json|\.env(\..*)?|data\/.*)$|\.(key|pem)$/' )"
+          if [ -n "$tracked_secrets" ]; then
+            echo "ERROR: secret or runtime files are tracked in git:"
+            echo "$tracked_secrets"
+            exit 1
+          fi
+
+          extra_ignores="$(find . -path './.git' -prune -o \( -name '*.dockerignore' ! -path './.dockerignore' \) -print)"
+          if [ -n "$extra_ignores" ]; then
+            echo "ERROR: per-Dockerfile or nested .dockerignore overrides are forbidden (root .dockerignore must govern all builds):"
+            echo "$extra_ignores"
+            exit 1
+          fi
+
       - name: Verify .gitignore and .dockerignore exclude secrets
         run: |
           set -euo pipefail
           tmp_dockerfile="$(mktemp)"
           tmp_subdir="$(mktemp -d ./ci-ctx-check.XXXXXX)"
           cleanup() {
-            rm -f "$tmp_dockerfile" config.json config.local.json .env ci-secret.key ci-cert.pem
+            rm -f "$tmp_dockerfile" config.json config.json.bak config.local.json .env ci-secret.key ci-cert.pem
             rm -rf "$tmp_subdir" data
           }
           trap cleanup EXIT
 
           # Create dummy secret files to verify gitignore and dockerignore enforcement
           printf '{"secret":"canary"}\n' > config.json
+          printf '{"secret":"backup-canary"}\n' > config.json.bak
           printf '{"secret":"local-canary"}\n' > config.local.json
           printf '{"secret":"nested-canary"}\n' > "$tmp_subdir/config.json"
           printf 'SECRET=canary\n' > .env
@@ -81,6 +101,7 @@ jobs:
           printf 'session-canary\n' > data/test.jsonl
 
           git check-ignore -q config.json
+          git check-ignore -q config.json.bak
           git check-ignore -q config.local.json
           git check-ignore -q .env
           git check-ignore -q ci-secret.key
@@ -92,13 +113,14 @@ jobs:
           COPY . /ctx
           RUN set -eu; \
               test ! -e /ctx/config.json; \
+              test ! -e /ctx/config.json.bak; \
               test ! -e /ctx/config.local.json; \
               test ! -e /ctx/.env; \
               test ! -e /ctx/ci-secret.key; \
               test ! -e /ctx/ci-cert.pem; \
               test ! -e /ctx/data; \
               test ! -e /ctx/.git; \
-              test -z "$(find /ctx -name 'config.json' -print)"
+              test -z "$(find /ctx -name 'config.json*' -print)"
           EOF
           docker build --no-cache -f "$tmp_dockerfile" .
 
@@ -115,27 +137,49 @@ jobs:
         run: |
           set -euo pipefail
           cid=""
+          hits_file=""
+          canary="TINY_HARNESS_CI_SECRET_CANARY_8f42c91a"
           cleanup() {
             if [ -n "$cid" ]; then
               docker rm -f "$cid" >/dev/null 2>&1 || true
             fi
-            rm -f config.json
+            rm -f "$hits_file" config.json
           }
           trap cleanup EXIT
 
-          printf '{"secret":"canary-must-not-enter-image"}\n' > config.json
+          printf '{"secret":"%s"}\n' "$canary" > config.json
 
           check_image() {
             local dockerfile="$1"
             local tag="$2"
+            if grep -Eiq '^[[:space:]]*(COPY|ADD)[[:space:]]+(\.|\./)[[:space:]]+' "$dockerfile"; then
+              echo "ERROR: ${dockerfile} must use explicit COPY paths (never COPY/ADD . ...)"
+              exit 1
+            fi
             docker build -f "$dockerfile" -t "$tag" .
             cid="$(docker create "$tag")"
-            local files
-            files="$(docker export "$cid" | tar -t)"
+            hits_file="$(mktemp)"
+            local pipe_statuses
+            local hits
+            set +e
+            docker export "$cid" | LC_ALL=C grep -aFc "$canary" >"$hits_file"
+            pipe_statuses=("${PIPESTATUS[@]}")
+            set -e
+            hits="$(cat "$hits_file")"
+            rm -f "$hits_file"
+            hits_file=""
             docker rm -f "$cid" >/dev/null
             cid=""
-            if printf '%s\n' "$files" | grep -Eq '(^|/)config\.json$'; then
-              echo "ERROR: config.json found inside image ${tag}!"
+            if [ "${pipe_statuses[0]}" -ne 0 ]; then
+              echo "ERROR: docker export failed for ${tag}"
+              exit 1
+            fi
+            if [ "${pipe_statuses[1]}" -gt 1 ]; then
+              echo "ERROR: grep failed while inspecting ${tag}"
+              exit 1
+            fi
+            if [ "${hits:-0}" -ne 0 ]; then
+              echo "ERROR: config.json secret canary found inside image ${tag}!"
               exit 1
             fi
           }

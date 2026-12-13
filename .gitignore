@@ -5,6 +5,7 @@
 
 # Secrets & local configuration
 config.json
+config.json.*
 config.local.json
 *.key
 *.pem

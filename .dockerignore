@@ -11,6 +11,8 @@ AGENTS.md
 # Secrets & local configuration (never enter any Docker build context)
 config.json
 **/config.json
+config.json.*
+**/config.json.*
 config.local.json
 **/config.local.json
 *.key
