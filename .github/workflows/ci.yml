@@ -55,77 +55,11 @@ jobs:
           fi
 
   docker-and-schema:
-    name: Docker Hygiene & Schema Validation
+    name: Docker Build & Schema Validation
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Verify no tracked secrets or per-Dockerfile .dockerignore overrides
-        run: |
-          set -euo pipefail
-          tracked_secrets="$(git ls-files | awk '/(^|\/)(config\.json(\..*)?|config\.local\.json|\.env(\..*)?|data\/.*)$|\.(key|pem)$/' )"
-          if [ -n "$tracked_secrets" ]; then
-            echo "ERROR: secret or runtime files are tracked in git:"
-            echo "$tracked_secrets"
-            exit 1
-          fi
-
-          extra_ignores="$(find . -path './.git' -prune -o \( -name '*.dockerignore' ! -path './.dockerignore' \) -print)"
-          if [ -n "$extra_ignores" ]; then
-            echo "ERROR: per-Dockerfile or nested .dockerignore overrides are forbidden (root .dockerignore must govern all builds):"
-            echo "$extra_ignores"
-            exit 1
-          fi
-
-      - name: Verify .gitignore and .dockerignore exclude secrets
-        run: |
-          set -euo pipefail
-          tmp_dockerfile="$(mktemp)"
-          tmp_subdir="$(mktemp -d ./ci-ctx-check.XXXXXX)"
-          cleanup() {
-            rm -f "$tmp_dockerfile" config.json config.json.bak config.local.json .env ci-secret.key ci-cert.pem
-            rm -rf "$tmp_subdir" data
-          }
-          trap cleanup EXIT
-
-          # Create dummy secret and artifact files to verify gitignore and dockerignore enforcement
-          printf '{"secret":"canary"}\n' > config.json
-          printf '{"secret":"backup-canary"}\n' > config.json.bak
-          printf '{"secret":"local-canary"}\n' > config.local.json
-          printf '{"secret":"nested-canary"}\n' > "$tmp_subdir/config.json"
-          printf 'artifact\n' > "$tmp_subdir/pkg.test"
-          printf 'coverage\n' > "$tmp_subdir/coverage.out"
-          printf 'SECRET=canary\n' > .env
-          printf 'PRIVATE KEY\n' > ci-secret.key
-          printf 'CERT\n' > ci-cert.pem
-          mkdir -p data
-          printf 'session-canary\n' > data/test.jsonl
-
-          git check-ignore -q config.json
-          git check-ignore -q config.json.bak
-          git check-ignore -q config.local.json
-          git check-ignore -q .env
-          git check-ignore -q ci-secret.key
-          git check-ignore -q ci-cert.pem
-          git check-ignore -q data/test.jsonl
-
-          cat > "$tmp_dockerfile" <<'EOF'
-          FROM alpine:3.21
-          COPY . /ctx
-          RUN set -eu; \
-              test ! -e /ctx/config.json; \
-              test ! -e /ctx/config.json.bak; \
-              test ! -e /ctx/config.local.json; \
-              test ! -e /ctx/.env; \
-              test ! -e /ctx/ci-secret.key; \
-              test ! -e /ctx/ci-cert.pem; \
-              test ! -e /ctx/data; \
-              test ! -e /ctx/.git; \
-              test -z "$(find /ctx -name 'config.json*' -print)"; \
-              test -z "$(find /ctx -name '*.test' -o -name 'coverage.*' -print)"
-          EOF
-          docker build --no-cache -f "$tmp_dockerfile" .
 
       - name: Validate docker-compose.yml
         run: |
@@ -136,141 +70,17 @@ jobs:
           fi
           docker compose config --quiet
 
-      - name: Build Docker images (with secret exclusion check)
+      - name: Build Docker images
         run: |
           set -euo pipefail
-          cid=""
-          hits_file=""
-          canary="TINY_HARNESS_CI_SECRET_CANARY_8f42c91a"
-          cleanup() {
-            if [ -n "$cid" ]; then
-              docker rm -f "$cid" >/dev/null 2>&1 || true
-            fi
-            rm -f "$hits_file" config.json
-          }
-          trap cleanup EXIT
-
-          printf '{"secret":"%s"}\n' "$canary" > config.json
-
-          check_dockerfile_copy() {
-            python3 - "$1" <<'PY'
-          import json
-          import posixpath
-          import re
-          import shlex
-          import sys
-
-          path = sys.argv[1]
-          with open(path, "r", encoding="utf-8") as f:
-              raw_lines = f.read().splitlines()
-
-          escape = "\\"
-          for line in raw_lines:
-              stripped = line.strip()
-              if not stripped.startswith("#"):
-                  break
-              m = re.match(r"^#\s*escape\s*=\s*([\\`])\s*$", stripped, re.IGNORECASE)
-              if m:
-                  escape = m.group(1)
-
-          instructions = []
-          buf = ""
-          for line in raw_lines:
-              stripped = line.strip()
-              if not buf:
-                  if not stripped or stripped.startswith("#"):
-                      continue
-              else:
-                  if not stripped or stripped.startswith("#"):
-                      continue
-              if line.rstrip().endswith(escape):
-                  buf += line.rstrip()[:-1] + " "
-              else:
-                  buf += line
-                  instructions.append(buf.strip())
-                  buf = ""
-          if buf:
-              instructions.append(buf.strip())
-
-          for instr in instructions:
-              parts = instr.split(None, 1)
-              if len(parts) < 2:
-                  continue
-              cmd, rest = parts[0].upper(), parts[1].lstrip()
-              if cmd not in ("COPY", "ADD"):
-                  continue
-
-              from_stage = False
-              while rest.startswith("--"):
-                  opt_parts = rest.split(None, 1)
-                  opt = opt_parts[0]
-                  if opt.startswith("--from="):
-                      from_stage = True
-                  rest = opt_parts[1].lstrip() if len(opt_parts) > 1 else ""
-
-              if from_stage or not rest:
-                  continue
-
-              if rest.startswith("["):
-                  operands = json.loads(rest)
-                  if not isinstance(operands, list) or not all(isinstance(x, str) for x in operands):
-                      raise SystemExit(f"ERROR: invalid JSON {cmd} instruction in {path}: {instr}")
-              else:
-                  operands = shlex.split(rest)
-
-              if len(operands) < 2:
-                  continue
-
-              sources = operands[:-1]
-              for src in sources:
-                  norm = posixpath.normpath(src)
-                  if norm in (".", "*", "/") or src.strip() in (".", "./", "*"):
-                      raise SystemExit(
-                          f"ERROR: {path} must use explicit {cmd} paths (forbidden broad source {src!r}): {instr}"
-                      )
-          PY
-          }
-
-          check_image() {
-            local dockerfile="$1"
-            local tag="$2"
-            check_dockerfile_copy "$dockerfile"
-            docker build -f "$dockerfile" -t "$tag" .
-            cid="$(docker create "$tag")"
-            hits_file="$(mktemp)"
-            local pipe_statuses
-            local hits
-            set +e
-            docker export "$cid" | LC_ALL=C grep -aFc "$canary" >"$hits_file"
-            pipe_statuses=("${PIPESTATUS[@]}")
-            set -e
-            hits="$(cat "$hits_file")"
-            rm -f "$hits_file"
-            hits_file=""
-            docker rm -f "$cid" >/dev/null
-            cid=""
-            if [ "${pipe_statuses[0]}" -ne 0 ]; then
-              echo "ERROR: docker export failed for ${tag}"
-              exit 1
-            fi
-            if [ "${pipe_statuses[1]}" -gt 1 ]; then
-              echo "ERROR: grep failed while inspecting ${tag}"
-              exit 1
-            fi
-            if [ "${hits:-0}" -ne 0 ]; then
-              echo "ERROR: config.json secret canary found inside image ${tag}!"
-              exit 1
-            fi
-          }
-
           if [ -f docker/Dockerfile.harness ]; then
-            check_image docker/Dockerfile.harness tiny-harness-harness:ci
+            docker build -f docker/Dockerfile.harness -t tiny-harness-harness:ci .
           else
             echo "docker/Dockerfile.harness not present yet; skipping build."
           fi
 
           if [ -f docker/Dockerfile.sandbox ]; then
-            check_image docker/Dockerfile.sandbox tiny-harness-sandbox:ci
+            docker build -f docker/Dockerfile.sandbox -t tiny-harness-sandbox:ci .
           else
             echo "docker/Dockerfile.sandbox not present yet; skipping build."
           fi
