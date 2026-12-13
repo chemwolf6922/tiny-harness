@@ -1,2 +1,25 @@
+# Local design & agent reference docs
 /requirements.md
 /SPEC.md
+/AGENTS.md
+
+# Secrets & local configuration
+config.json
+config.local.json
+*.key
+*.pem
+.env
+.env.*
+
+# Runtime state
+/data/
+
+# Go build & test artifacts
+/bin/
+*.exe
+*.test
+*.out
+coverage.*
+
+# OS metadata
+.DS_Store

@@ -1,0 +1,176 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go:
+    name: Go Vet & Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.26"
+
+      - name: Verify Go module, vet, and race tests
+        run: |
+          set -euo pipefail
+          go list -m >/dev/null
+          if [ -z "$(find . -path './.git' -prune -o -name '*.go' -print -quit)" ]; then
+            echo "No Go source files yet; skipping go vet and go test."
+            exit 0
+          fi
+          go vet ./...
+          go test -race -count=1 ./...
+
+      - name: Enforce zero third-party deps in cmd/sandboxd
+        run: |
+          set -euo pipefail
+          if [ ! -d cmd/sandboxd ]; then
+            echo "cmd/sandboxd not present yet; skipping dependency guard."
+            exit 0
+          fi
+          mod="$(go list -m)"
+          third_party="$(go list -deps -f '{{if not .Standard}}{{.ImportPath}}{{end}}' ./cmd/sandboxd | grep -v "^${mod}\(/\|$\)" || true)"
+          if [ -n "$third_party" ]; then
+            echo "ERROR: cmd/sandboxd must have zero third-party dependencies, found:"
+            echo "$third_party"
+            exit 1
+          fi
+
+  docker-and-schema:
+    name: Docker Hygiene & Schema Validation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Verify .gitignore and .dockerignore exclude secrets
+        run: |
+          set -euo pipefail
+          tmp_dockerfile="$(mktemp)"
+          tmp_subdir="$(mktemp -d ./ci-ctx-check.XXXXXX)"
+          cleanup() {
+            rm -f "$tmp_dockerfile" config.json config.local.json .env ci-secret.key ci-cert.pem
+            rm -rf "$tmp_subdir" data
+          }
+          trap cleanup EXIT
+
+          # Create dummy secret files to verify gitignore and dockerignore enforcement
+          printf '{"secret":"canary"}\n' > config.json
+          printf '{"secret":"local-canary"}\n' > config.local.json
+          printf '{"secret":"nested-canary"}\n' > "$tmp_subdir/config.json"
+          printf 'SECRET=canary\n' > .env
+          printf 'PRIVATE KEY\n' > ci-secret.key
+          printf 'CERT\n' > ci-cert.pem
+          mkdir -p data
+          printf 'session-canary\n' > data/test.jsonl
+
+          git check-ignore -q config.json
+          git check-ignore -q config.local.json
+          git check-ignore -q .env
+          git check-ignore -q ci-secret.key
+          git check-ignore -q ci-cert.pem
+          git check-ignore -q data/test.jsonl
+
+          cat > "$tmp_dockerfile" <<'EOF'
+          FROM alpine:3.21
+          COPY . /ctx
+          RUN set -eu; \
+              test ! -e /ctx/config.json; \
+              test ! -e /ctx/config.local.json; \
+              test ! -e /ctx/.env; \
+              test ! -e /ctx/ci-secret.key; \
+              test ! -e /ctx/ci-cert.pem; \
+              test ! -e /ctx/data; \
+              test ! -e /ctx/.git; \
+              test -z "$(find /ctx -name 'config.json' -print)"
+          EOF
+          docker build --no-cache -f "$tmp_dockerfile" .
+
+      - name: Validate docker-compose.yml
+        run: |
+          set -euo pipefail
+          if [ ! -f docker-compose.yml ]; then
+            echo "docker-compose.yml not present yet; skipping compose check."
+            exit 0
+          fi
+          docker compose config --quiet
+
+      - name: Build Docker images (with secret exclusion check)
+        run: |
+          set -euo pipefail
+          cid=""
+          cleanup() {
+            if [ -n "$cid" ]; then
+              docker rm -f "$cid" >/dev/null 2>&1 || true
+            fi
+            rm -f config.json
+          }
+          trap cleanup EXIT
+
+          printf '{"secret":"canary-must-not-enter-image"}\n' > config.json
+
+          check_image() {
+            local dockerfile="$1"
+            local tag="$2"
+            docker build -f "$dockerfile" -t "$tag" .
+            cid="$(docker create "$tag")"
+            local files
+            files="$(docker export "$cid" | tar -t)"
+            docker rm -f "$cid" >/dev/null
+            cid=""
+            if printf '%s\n' "$files" | grep -Eq '(^|/)config\.json$'; then
+              echo "ERROR: config.json found inside image ${tag}!"
+              exit 1
+            fi
+          }
+
+          if [ -f docker/Dockerfile.harness ]; then
+            check_image docker/Dockerfile.harness tiny-harness-harness:ci
+          else
+            echo "docker/Dockerfile.harness not present yet; skipping build."
+          fi
+
+          if [ -f docker/Dockerfile.sandbox ]; then
+            check_image docker/Dockerfile.sandbox tiny-harness-sandbox:ci
+          else
+            echo "docker/Dockerfile.sandbox not present yet; skipping build."
+          fi
+
+      - name: Validate config.schema.json
+        run: |
+          set -euo pipefail
+          if [ ! -f config.schema.json ]; then
+            echo "config.schema.json not present yet; skipping schema check."
+            exit 0
+          fi
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends python3-jsonschema
+          python3 - <<'PY'
+          import json
+          import jsonschema
+
+          with open("config.schema.json", "r", encoding="utf-8") as f:
+              schema = json.load(f)
+
+          if schema.get("$schema") != "https://json-schema.org/draft/2020-12/schema":
+              raise SystemExit(f"Unexpected $schema: {schema.get('$schema')!r}")
+
+          jsonschema.Draft202012Validator.check_schema(schema)
+          print("config.schema.json is a valid Draft 2020-12 JSON Schema.")
+          PY
