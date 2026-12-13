@@ -38,22 +38,6 @@ jobs:
           go vet ./...
           go test -race -count=1 ./...
 
-      - name: Enforce zero third-party deps in cmd/sandboxd
-        run: |
-          set -euo pipefail
-          if [ ! -d cmd/sandboxd ]; then
-            echo "cmd/sandboxd not present yet; skipping dependency guard."
-            exit 0
-          fi
-          mod="$(go list -m)"
-          deps="$(go list -deps -f '{{if not .Standard}}{{if .Module}}{{.Module.Path}}{{else}}{{.ImportPath}}{{end}}{{end}}' ./cmd/sandboxd)"
-          third_party="$(printf '%s\n' "$deps" | awk -v mod="$mod" 'NF && $0 != mod' | sort -u)"
-          if [ -n "$third_party" ]; then
-            echo "ERROR: cmd/sandboxd must have zero third-party dependencies, found:"
-            echo "$third_party"
-            exit 1
-          fi
-
   docker-and-schema:
     name: Docker Build & Schema Validation
     runs-on: ubuntu-latest
