@@ -1,3 +1,12 @@
+// Package protocol defines the shared HTTP/JSON RPC contract between
+// Container A (harness) and Container B (sandboxd).
+//
+// The agent operates inside Container B exclusively via shell commands
+// (POST /v1/exec) with full CLI access to /workspace. The file transfer
+// endpoints (PUT/GET /v1/files) exist strictly for the harness in Container A
+// to transfer binary files across the container boundary (e.g. saving inbound
+// Lark attachments or generated images into /workspace, and reading agent-created
+// files out of /workspace for send_file, view_image, or image editing).
 package protocol
 
 import (
@@ -13,8 +22,8 @@ const (
 
 	// Shared A<->B RPC limits (binary MiB for byte sizes).
 	MaxJSONBodyBytes      int64 = 4 << 20   // 4 MiB
-	MaxRawUploadBytes     int64 = 100 << 20 // 100 MiB
-	MaxRawDownloadBytes   int64 = 50 << 20  // 50 MiB
+	MaxFileUploadBytes    int64 = 100 << 20 // 100 MiB (harness -> sandbox)
+	MaxFileDownloadBytes  int64 = 50 << 20  // 50 MiB (sandbox -> harness)
 	DefaultExecTimeoutSec int   = 120
 	MaxExecTimeoutSec     int   = 600
 	MaxInlineChars        int   = 16000
@@ -52,7 +61,7 @@ type HealthResponse struct {
 	DiskFreeMB int64  `json:"disk_free_mb"`
 }
 
-// ExecRequest is the request body for POST /v1/exec.
+// ExecRequest is the request body for POST /v1/exec (agent shell execution in Container B).
 // Zero values for TimeoutSec, MaxInlineChars, and MaxSpoolBytes use server defaults.
 type ExecRequest struct {
 	ChatID         string `json:"chat_id"`
@@ -74,98 +83,11 @@ type ExecResponse struct {
 	SpoolPath string `json:"spool_path,omitempty"`
 }
 
-// FSReadRequest is the request body for POST /v1/fs/read.
-// StartLine and EndLine are 1-indexed; zero values default to line 1 through EOF.
-type FSReadRequest struct {
-	ChatID    string `json:"chat_id"`
-	Path      string `json:"path"`
-	StartLine int    `json:"start_line,omitempty"`
-	EndLine   int    `json:"end_line,omitempty"`
-}
-
-// FSReadResponse is the response body for POST /v1/fs/read.
-type FSReadResponse struct {
-	Path       string `json:"path"`
-	Content    string `json:"content"`
-	StartLine  int    `json:"start_line"`
-	EndLine    int    `json:"end_line"`
-	TotalLines int    `json:"total_lines"`
-	Truncated  bool   `json:"truncated"`
-}
-
-// FSWriteRequest is the request body for POST /v1/fs/write.
-type FSWriteRequest struct {
-	ChatID  string `json:"chat_id"`
-	Path    string `json:"path"`
-	Content string `json:"content"`
-}
-
-// FSWriteResponse is the response body for POST /v1/fs/write.
-type FSWriteResponse struct {
-	Path  string `json:"path"`
-	Bytes int64  `json:"bytes"`
-}
-
-// FSEditRequest is the request body for POST /v1/fs/edit.
-type FSEditRequest struct {
-	ChatID    string `json:"chat_id"`
-	Path      string `json:"path"`
-	OldString string `json:"old_string"`
-	NewString string `json:"new_string"`
-}
-
-// FSEditResponse is the response body for POST /v1/fs/edit.
-type FSEditResponse struct {
-	Path  string `json:"path"`
-	Bytes int64  `json:"bytes"`
-}
-
-// FSGlobRequest is the request body for POST /v1/fs/glob.
-type FSGlobRequest struct {
-	ChatID  string `json:"chat_id"`
-	Pattern string `json:"pattern"`
-	Root    string `json:"root,omitempty"`
-}
-
-// FSGlobEntry describes one matched entry in FSGlobResponse.
-type FSGlobEntry struct {
-	Path  string `json:"path"`
-	Size  int64  `json:"size"`
-	Mtime int64  `json:"mtime"`
-	IsDir bool   `json:"is_dir"`
-}
-
-// FSGlobResponse is the response body for POST /v1/fs/glob.
-type FSGlobResponse struct {
-	Entries   []FSGlobEntry `json:"entries"`
-	Truncated bool          `json:"truncated"`
-}
-
-// FSGrepRequest is the request body for POST /v1/fs/grep.
-// A zero MaxResults uses the server default.
-type FSGrepRequest struct {
-	ChatID     string `json:"chat_id"`
-	Pattern    string `json:"pattern"`
-	Root       string `json:"root,omitempty"`
-	Glob       string `json:"glob,omitempty"`
-	MaxResults int    `json:"max_results,omitempty"`
-}
-
-// FSGrepMatch describes one matched line in FSGrepResponse.
-type FSGrepMatch struct {
-	Path       string `json:"path"`
-	LineNumber int    `json:"line_number"`
-	LineText   string `json:"line_text"`
-}
-
-// FSGrepResponse is the response body for POST /v1/fs/grep.
-type FSGrepResponse struct {
-	Matches   []FSGrepMatch `json:"matches"`
-	Truncated bool          `json:"truncated"`
-}
-
-// FSRawWriteResponse is the response body for PUT /v1/fs/raw.
-type FSRawWriteResponse struct {
+// FileUploadResponse is returned by PUT /v1/files?chat_id=...&path=...
+// for harness-to-sandbox binary file transfer (never exposed as an agent FS tool).
+// The companion GET /v1/files?chat_id=...&path=... streams raw bytes back to the
+// harness so Container A can read files created by the agent in /workspace.
+type FileUploadResponse struct {
 	Path  string `json:"path"`
 	Bytes int64  `json:"bytes"`
 }

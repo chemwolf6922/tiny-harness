@@ -102,4 +102,41 @@ func TestJSONWireShape(t *testing.T) {
 			t.Errorf("minimal ExecRequest should omit %q in %s", omitted, minExecReq)
 		}
 	}
+
+	fullExecReq, err := json.Marshal(ExecRequest{
+		ChatID:         "c1",
+		CallID:         "k1",
+		Cmd:            "pwd",
+		Cwd:            "sub",
+		TimeoutSec:     30,
+		MaxInlineChars: 8000,
+		MaxSpoolBytes:  1024,
+	})
+	if err != nil {
+		t.Fatalf("marshal full ExecRequest: %v", err)
+	}
+	var fullReqMap map[string]any
+	if err := json.Unmarshal(fullExecReq, &fullReqMap); err != nil {
+		t.Fatalf("unmarshal full ExecRequest: %v", err)
+	}
+	for _, key := range []string{"chat_id", "call_id", "cmd", "cwd", "timeout_sec", "max_inline_chars", "max_spool_bytes"} {
+		if _, ok := fullReqMap[key]; !ok {
+			t.Errorf("full ExecRequest missing key %q in %s", key, fullExecReq)
+		}
+	}
+
+	// FileUploadResponse keeps path and bytes even for 0-byte uploads.
+	uploadJSON, err := json.Marshal(FileUploadResponse{Path: "chats/c1/inbox/empty.txt", Bytes: 0})
+	if err != nil {
+		t.Fatalf("marshal FileUploadResponse: %v", err)
+	}
+	var uploadMap map[string]any
+	if err := json.Unmarshal(uploadJSON, &uploadMap); err != nil {
+		t.Fatalf("unmarshal FileUploadResponse: %v", err)
+	}
+	for _, key := range []string{"path", "bytes"} {
+		if _, ok := uploadMap[key]; !ok {
+			t.Errorf("FileUploadResponse missing required key %q in %s", key, uploadJSON)
+		}
+	}
 }
