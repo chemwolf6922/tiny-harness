@@ -30,7 +30,12 @@ data/
 bin
 bin/
 *.exe
+**/*.exe
 *.test
+**/*.test
 *.out
+**/*.out
 coverage.*
+**/coverage.*
 .DS_Store
+**/.DS_Store
