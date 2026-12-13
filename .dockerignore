@@ -1,0 +1,41 @@
+# VCS & CI metadata
+.git
+.github
+.gitignore
+
+# Local design & agent reference docs
+requirements.md
+SPEC.md
+AGENTS.md
+
+# Secrets & local configuration (never enter any Docker build context)
+config.json
+**/config.json
+config.json.*
+**/config.json.*
+config.local.json
+**/config.local.json
+*.key
+**/*.key
+*.pem
+**/*.pem
+.env
+.env.*
+**/.env
+**/.env.*
+
+# Runtime state & local build outputs
+data
+data/
+bin
+bin/
+*.exe
+**/*.exe
+*.test
+**/*.test
+*.out
+**/*.out
+coverage.*
+**/coverage.*
+.DS_Store
+**/.DS_Store

@@ -1,0 +1,93 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go:
+    name: Go Vet & Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Verify Go module, vet, and race tests
+        run: |
+          set -euo pipefail
+          go list -m >/dev/null
+          go_files="$(find . -path './.git' -prune -o -name '*.go' -print)"
+          if [ -z "$go_files" ]; then
+            echo "No Go source files yet; skipping go vet and go test."
+            exit 0
+          fi
+          go vet ./...
+          go test -race -count=1 ./...
+
+  docker-and-schema:
+    name: Docker Build & Schema Validation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Validate docker-compose.yml
+        run: |
+          set -euo pipefail
+          if [ ! -f docker-compose.yml ]; then
+            echo "docker-compose.yml not present yet; skipping compose check."
+            exit 0
+          fi
+          docker compose config --quiet
+
+      - name: Build Docker images
+        run: |
+          set -euo pipefail
+          if [ -f docker/Dockerfile.harness ]; then
+            docker build -f docker/Dockerfile.harness -t tiny-harness-harness:ci .
+          else
+            echo "docker/Dockerfile.harness not present yet; skipping build."
+          fi
+
+          if [ -f docker/Dockerfile.sandbox ]; then
+            docker build -f docker/Dockerfile.sandbox -t tiny-harness-sandbox:ci .
+          else
+            echo "docker/Dockerfile.sandbox not present yet; skipping build."
+          fi
+
+      - name: Validate config.schema.json
+        run: |
+          set -euo pipefail
+          if [ ! -f config.schema.json ]; then
+            echo "config.schema.json not present yet; skipping schema check."
+            exit 0
+          fi
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends python3-jsonschema
+          python3 - <<'PY'
+          import json
+          import jsonschema
+
+          with open("config.schema.json", "r", encoding="utf-8") as f:
+              schema = json.load(f)
+
+          if schema.get("$schema") != "https://json-schema.org/draft/2020-12/schema":
+              raise SystemExit(f"Unexpected $schema: {schema.get('$schema')!r}")
+
+          jsonschema.Draft202012Validator.check_schema(schema)
+          print("config.schema.json is a valid Draft 2020-12 JSON Schema.")
+          PY
