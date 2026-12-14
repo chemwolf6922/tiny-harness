@@ -13,8 +13,10 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
+	"unsafe"
 
 	"github.com/chemwolf6922/tiny-harness/internal/protocol"
 )
@@ -27,6 +29,13 @@ const (
 	filePerm os.FileMode = 0o644
 
 	maxTempCreateAttempts = 8
+	maxSymlinkHops        = 8
+
+	// Linux openat/linkat flags not exported by stdlib syscall.
+	oPath           = 0x200000
+	oTmpfile        = 0x400000 | syscall.O_DIRECTORY
+	atFDCWD         = -100
+	atSymlinkFollow = 0x400
 )
 
 var (
@@ -233,9 +242,12 @@ func (h *FileHandle) CopyTo(dst io.Writer) (int64, error) {
 	return CopyBounded(dst, h.File, h.MaxBytes)
 }
 
-// WriteFileAtomic streams up to maxBytes from r into a temp file inside a
-// descriptor-pinned parent os.Root, calls Sync(), and atomically renames it to
-// the target path using os.Root.Rename.
+// WriteFileAtomic streams up to maxBytes from r into an unnamed O_TMPFILE inode
+// inside a descriptor-pinned parent os.Root (falling back to a named staging
+// file only if the filesystem does not support O_TMPFILE), calls Sync(), and
+// atomically commits it to the target path. New files are linked directly from
+// the unnamed descriptor with zero staging pathname; existing regular files are
+// replaced atomically via os.Root.Rename.
 //
 // Limits: maxBytes < 0 returns ErrTooLarge; maxBytes == 0 uses
 // protocol.MaxFileUploadBytes; values above protocol.MaxFileUploadBytes are
@@ -275,23 +287,113 @@ func (w *Workspace) WriteFileAtomic(chatID, rawPath string, r io.Reader, maxByte
 		parentRoot = openedParent
 	}
 
-	// Reject existing symlinks and non-regular targets (dirs, FIFOs, sockets, devices).
-	if fi, statErr := parentRoot.Lstat(base); statErr == nil {
-		if fi.Mode()&os.ModeSymlink != 0 {
-			return "", 0, fmt.Errorf("%w: destination is a symlink", ErrInvalidPath)
-		}
-		if !fi.Mode().IsRegular() {
-			return "", 0, fmt.Errorf("%w: destination is %s", ErrNotRegularFile, fi.Mode().Type())
-		}
-	} else if !errors.Is(statErr, os.ErrNotExist) {
-		return "", 0, mapRootError(statErr)
-	}
-
-	tmpFile, tmpName, err := createTempFile(parentRoot)
-	if err != nil {
+	// Fail fast if the destination already exists as a symlink or non-regular file.
+	if err := checkUploadTarget(parentRoot, base); err != nil {
 		return "", 0, err
 	}
 
+	parentDir, err := parentRoot.OpenFile(".", os.O_RDONLY|syscall.O_DIRECTORY, 0)
+	if err != nil {
+		return "", 0, mapRootError(err)
+	}
+	defer parentDir.Close()
+
+	// Prefer Linux O_TMPFILE so the in-progress upload has no directory entry
+	// during streaming/Sync and new files commit directly from the pinned inode.
+	tmpFD, tmpErr := syscall.Openat(int(parentDir.Fd()), ".", os.O_WRONLY|oTmpfile|syscall.O_CLOEXEC, uint32(filePerm))
+	runtime.KeepAlive(parentDir)
+	if tmpErr == nil {
+		written, err := commitUnnamedUpload(tmpFD, parentRoot, parentDir, base, r, maxBytes)
+		if err != nil {
+			return "", 0, err
+		}
+		return rel, written, nil
+	}
+	if !isTmpfileUnsupported(tmpErr) {
+		return "", 0, mapRootError(tmpErr)
+	}
+
+	// Fallback for filesystems without O_TMPFILE support.
+	written, err := commitNamedUpload(parentRoot, base, r, maxBytes)
+	if err != nil {
+		return "", 0, err
+	}
+	return rel, written, nil
+}
+
+func checkUploadTarget(parentRoot *os.Root, base string) error {
+	fi, err := parentRoot.Lstat(base)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return mapRootError(err)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%w: destination is a symlink", ErrInvalidPath)
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("%w: destination is %s", ErrNotRegularFile, fi.Mode().Type())
+	}
+	return nil
+}
+
+func isTmpfileUnsupported(err error) bool {
+	return errors.Is(err, syscall.EOPNOTSUPP) ||
+		errors.Is(err, syscall.EISDIR) ||
+		errors.Is(err, syscall.EINVAL) ||
+		errors.Is(err, syscall.ENOSYS)
+}
+
+func commitUnnamedUpload(tmpFD int, parentRoot *os.Root, parentDir *os.File, base string, r io.Reader, maxBytes int64) (int64, error) {
+	tmpFile := os.NewFile(uintptr(tmpFD), "upload-tmpfile")
+	defer func() {
+		if tmpFile != nil {
+			_ = tmpFile.Close()
+		}
+	}()
+
+	written, err := CopyBounded(tmpFile, r, maxBytes)
+	if err != nil {
+		return 0, err
+	}
+	if err := tmpFile.Sync(); err != nil {
+		return 0, fmt.Errorf("sync temp file: %w", err)
+	}
+
+	// Fast path for new files: atomically link the unnamed inode straight to base.
+	linkErr := linkFDIntoDir(tmpFile, parentDir, base)
+	if linkErr != nil {
+		if !errors.Is(linkErr, syscall.EEXIST) {
+			return 0, mapRootError(linkErr)
+		}
+		// Destination exists: re-verify it is a regular file before replacing.
+		if err := checkUploadTarget(parentRoot, base); err != nil {
+			return 0, err
+		}
+		tmpName, err := linkFDUnique(tmpFile, parentDir)
+		if err != nil {
+			return 0, err
+		}
+		if err := parentRoot.Rename(tmpName, base); err != nil {
+			_ = parentRoot.Remove(tmpName)
+			return 0, mapRootError(err)
+		}
+	}
+
+	if err := tmpFile.Close(); err != nil {
+		tmpFile = nil
+		return 0, fmt.Errorf("close temp file: %w", err)
+	}
+	tmpFile = nil
+	return written, nil
+}
+
+func commitNamedUpload(parentRoot *os.Root, base string, r io.Reader, maxBytes int64) (int64, error) {
+	tmpFile, tmpName, err := createTempFile(parentRoot)
+	if err != nil {
+		return 0, err
+	}
 	committed := false
 	defer func() {
 		if tmpFile != nil {
@@ -302,45 +404,35 @@ func (w *Workspace) WriteFileAtomic(chatID, rawPath string, r io.Reader, maxByte
 		}
 	}()
 
-	written, copyErr := CopyBounded(tmpFile, r, maxBytes)
-	if copyErr != nil {
-		return "", 0, copyErr
+	written, err := CopyBounded(tmpFile, r, maxBytes)
+	if err != nil {
+		return 0, err
 	}
 	if err := tmpFile.Sync(); err != nil {
-		return "", 0, fmt.Errorf("sync temp file: %w", err)
+		return 0, fmt.Errorf("sync temp file: %w", err)
 	}
-
-	// Verify the staging directory entry still refers to the exact synced inode.
-	fdInfo, err := tmpFile.Stat()
-	if err != nil {
-		return "", 0, fmt.Errorf("stat temp file: %w", err)
-	}
-	entryInfo, err := parentRoot.Lstat(tmpName)
-	if err != nil {
-		return "", 0, fmt.Errorf("lstat temp file: %w", mapRootError(err))
-	}
-	if !os.SameFile(fdInfo, entryInfo) {
-		return "", 0, errors.New("staging file replaced before commit")
-	}
-
 	if err := tmpFile.Close(); err != nil {
 		tmpFile = nil
-		return "", 0, fmt.Errorf("close temp file: %w", err)
+		return 0, fmt.Errorf("close temp file: %w", err)
 	}
 	tmpFile = nil
 
+	if err := checkUploadTarget(parentRoot, base); err != nil {
+		return 0, err
+	}
 	if err := parentRoot.Rename(tmpName, base); err != nil {
-		return "", 0, mapRootError(err)
+		return 0, mapRootError(err)
 	}
 	committed = true
-	return rel, written, nil
+	return written, nil
 }
 
 // OpenFileForRead opens a regular file inside the workspace for streaming back
-// to Container A. It checks file type via metadata-only Stat before opening
-// (avoiding device-driver open side effects), opens with O_NONBLOCK so any
-// TOCTOU-swapped FIFO fails immediately, and re-validates regular-file mode and
-// size on the open descriptor.
+// to Container A. It pins the target inode via a metadata-only Linux O_PATH
+// descriptor inside os.Root (following only safe in-workspace relative symlinks),
+// validates regular-file mode and size on that pinned descriptor before opening
+// the exact validated inode through /proc/self/fd/<fd> so device-open side
+// effects and FIFO blocks cannot occur even under concurrent pathname swaps.
 //
 // Limits: maxBytes < 0 returns ErrTooLarge; maxBytes == 0 uses
 // protocol.MaxFileDownloadBytes; values above protocol.MaxFileDownloadBytes are
@@ -361,51 +453,89 @@ func (w *Workspace) OpenFileForRead(chatID, rawPath string, maxBytes int64) (*Fi
 		maxBytes = protocol.MaxFileDownloadBytes
 	}
 
-	// Pre-check type and size via metadata-only Stat so device nodes/FIFOs are never opened.
-	preInfo, err := w.root.Stat(rel)
-	if err != nil {
-		return nil, mapRootError(err)
-	}
-	if !preInfo.Mode().IsRegular() {
-		return nil, fmt.Errorf("%w: mode %s", ErrNotRegularFile, preInfo.Mode().Type())
-	}
-	if preInfo.Size() > maxBytes {
-		return nil, fmt.Errorf("%w: file size %d exceeds %d bytes", ErrTooLarge, preInfo.Size(), maxBytes)
+	cur := rel
+	for hops := 0; hops <= maxSymlinkHops; hops++ {
+		pf, err := w.root.OpenFile(cur, os.O_RDONLY|oPath, 0)
+		if err != nil {
+			return nil, mapRootError(err)
+		}
+
+		fi, err := pf.Stat()
+		if err != nil {
+			_ = pf.Close()
+			return nil, mapRootError(err)
+		}
+
+		if fi.Mode()&os.ModeSymlink != 0 {
+			target, rlErr := readlinkPinned(pf)
+			_ = pf.Close()
+			if rlErr != nil {
+				return nil, mapRootError(rlErr)
+			}
+			if hops == maxSymlinkHops {
+				return nil, fmt.Errorf("%w: too many levels of symbolic links", ErrInvalidPath)
+			}
+			if target == "" || strings.HasPrefix(target, "/") {
+				return nil, fmt.Errorf("%w: absolute symlink not allowed", ErrInvalidPath)
+			}
+			next := path.Clean(path.Join(path.Dir(cur), target))
+			if next == "" || next == "." || next == ".." || strings.HasPrefix(next, "../") {
+				return nil, fmt.Errorf("%w: symlink escapes workspace", ErrInvalidPath)
+			}
+			cur = next
+			continue
+		}
+
+		if !fi.Mode().IsRegular() {
+			_ = pf.Close()
+			return nil, fmt.Errorf("%w: mode %s", ErrNotRegularFile, fi.Mode().Type())
+		}
+		if fi.Size() > maxBytes {
+			_ = pf.Close()
+			return nil, fmt.Errorf("%w: file size %d exceeds %d bytes", ErrTooLarge, fi.Size(), maxBytes)
+		}
+
+		// Open the exact validated inode via /proc/self/fd/<fd> while pf remains open.
+		procPath := fmt.Sprintf("/proc/self/fd/%d", pf.Fd())
+		f, openErr := os.OpenFile(procPath, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+		runtime.KeepAlive(pf)
+		_ = pf.Close()
+		if openErr != nil {
+			return nil, mapRootError(openErr)
+		}
+
+		openInfo, statErr := f.Stat()
+		if statErr != nil {
+			_ = f.Close()
+			return nil, mapRootError(statErr)
+		}
+		if !openInfo.Mode().IsRegular() {
+			_ = f.Close()
+			return nil, fmt.Errorf("%w: mode %s", ErrNotRegularFile, openInfo.Mode().Type())
+		}
+		if openInfo.Size() > maxBytes {
+			_ = f.Close()
+			return nil, fmt.Errorf("%w: file size %d exceeds %d bytes", ErrTooLarge, openInfo.Size(), maxBytes)
+		}
+		return &FileHandle{
+			File:     f,
+			Path:     rel,
+			Size:     openInfo.Size(),
+			MaxBytes: maxBytes,
+		}, nil
 	}
 
-	f, err := w.root.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return nil, mapRootError(err)
-	}
-
-	fi, err := f.Stat()
-	if err != nil {
-		_ = f.Close()
-		return nil, mapRootError(err)
-	}
-	if !fi.Mode().IsRegular() {
-		_ = f.Close()
-		return nil, fmt.Errorf("%w: mode %s", ErrNotRegularFile, fi.Mode().Type())
-	}
-	if fi.Size() > maxBytes {
-		_ = f.Close()
-		return nil, fmt.Errorf("%w: file size %d exceeds %d bytes", ErrTooLarge, fi.Size(), maxBytes)
-	}
-	return &FileHandle{
-		File:     f,
-		Path:     rel,
-		Size:     fi.Size(),
-		MaxBytes: maxBytes,
-	}, nil
+	return nil, fmt.Errorf("%w: too many levels of symbolic links", ErrInvalidPath)
 }
 
-// CreateSpoolFile creates a fresh regular file at chats/<chatID>/.tmp/tool_<callID>.txt
-// inside a pinned .tmp os.Root and returns the open file along with its
-// chat-relative spool path (".tmp/tool_<callID>.txt").
+// CreateSpoolFile atomically creates a fresh regular file at
+// chats/<chatID>/.tmp/tool_<callID>.txt inside a pinned .tmp os.Root using
+// O_CREATE|O_EXCL and returns the open file along with its chat-relative spool
+// path (".tmp/tool_<callID>.txt").
 //
-// Existing directories and existing regular spool files are rejected without
-// being unlinked (preventing races between duplicate call IDs); planted
-// symlinks or special files (such as FIFOs) are removed before O_EXCL creation.
+// Any pre-existing entry at that path (regular file, directory, symlink, or
+// FIFO) is rejected atomically without unlinking it, preventing concurrent
+// calls for the same IDs from unlinking a live spool file.
 func (w *Workspace) CreateSpoolFile(chatID, callID string) (*os.File, string, error) {
 	if err := protocol.ValidateCallID(callID); err != nil {
 		return nil, "", fmt.Errorf("%w: %v", ErrInvalidPath, err)
@@ -423,25 +553,13 @@ func (w *Workspace) CreateSpoolFile(chatID, callID string) (*os.File, string, er
 	name := "tool_" + callID + ".txt"
 	chatRel := path.Join(".tmp", name)
 
-	if fi, err := tmpRoot.Lstat(name); err == nil {
-		switch {
-		case fi.IsDir():
-			return nil, "", fmt.Errorf("%w: spool path is a directory", ErrNotRegularFile)
-		case fi.Mode().IsRegular():
-			return nil, "", fmt.Errorf("%w: spool file already exists", ErrInvalidPath)
-		default:
-			if rmErr := tmpRoot.Remove(name); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-				return nil, "", mapRootError(rmErr)
-			}
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, "", mapRootError(err)
-	}
-
 	f, err := tmpRoot.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, filePerm)
 	if err != nil {
 		if errors.Is(err, os.ErrExist) {
-			return nil, "", fmt.Errorf("%w: spool file already exists", ErrInvalidPath)
+			if fi, statErr := tmpRoot.Lstat(name); statErr == nil && !fi.Mode().IsRegular() && fi.Mode()&os.ModeSymlink == 0 {
+				return nil, "", fmt.Errorf("%w: spool path already exists as %s", ErrNotRegularFile, fi.Mode().Type())
+			}
+			return nil, "", fmt.Errorf("%w: spool path already exists", ErrInvalidPath)
 		}
 		return nil, "", mapRootError(err)
 	}
@@ -528,6 +646,87 @@ func createTempFile(parentRoot *os.Root) (*os.File, string, error) {
 		return nil, "", mapRootError(err)
 	}
 	return nil, "", errors.New("failed to allocate unique temp file")
+}
+
+func linkFDIntoDir(srcFile *os.File, parentDir *os.File, name string) error {
+	procPath := fmt.Sprintf("/proc/self/fd/%d", srcFile.Fd())
+	srcPtr, err := syscall.BytePtrFromString(procPath)
+	if err != nil {
+		return err
+	}
+	dstPtr, err := syscall.BytePtrFromString(name)
+	if err != nil {
+		return err
+	}
+	cwdFD := atFDCWD
+	_, _, errno := syscall.Syscall6(
+		syscall.SYS_LINKAT,
+		uintptr(cwdFD),
+		uintptr(unsafe.Pointer(srcPtr)),
+		parentDir.Fd(),
+		uintptr(unsafe.Pointer(dstPtr)),
+		uintptr(atSymlinkFollow),
+		0,
+	)
+	runtime.KeepAlive(srcFile)
+	runtime.KeepAlive(parentDir)
+	runtime.KeepAlive(srcPtr)
+	runtime.KeepAlive(dstPtr)
+	if errno != 0 {
+		return errno
+	}
+	return nil
+}
+
+func linkFDUnique(srcFile *os.File, parentDir *os.File) (string, error) {
+	var rnd [12]byte
+	for range maxTempCreateAttempts {
+		if _, err := rand.Read(rnd[:]); err != nil {
+			return "", fmt.Errorf("generate temp filename: %w", err)
+		}
+		name := ".tmp-upload-" + hex.EncodeToString(rnd[:])
+		err := linkFDIntoDir(srcFile, parentDir, name)
+		if err == nil {
+			return name, nil
+		}
+		if errors.Is(err, syscall.EEXIST) {
+			continue
+		}
+		return "", mapRootError(err)
+	}
+	return "", errors.New("failed to allocate unique staging link")
+}
+
+func readlinkPinned(f *os.File) (string, error) {
+	emptyPtr, err := syscall.BytePtrFromString("")
+	if err != nil {
+		return "", err
+	}
+	buf := make([]byte, 4096)
+	for {
+		r1, _, errno := syscall.Syscall6(
+			syscall.SYS_READLINKAT,
+			f.Fd(),
+			uintptr(unsafe.Pointer(emptyPtr)),
+			uintptr(unsafe.Pointer(&buf[0])),
+			uintptr(len(buf)),
+			0,
+			0,
+		)
+		runtime.KeepAlive(f)
+		runtime.KeepAlive(emptyPtr)
+		if errno != 0 {
+			return "", errno
+		}
+		n := int(r1)
+		if n < len(buf) {
+			return string(buf[:n]), nil
+		}
+		if len(buf) >= 65536 {
+			return "", syscall.ENAMETOOLONG
+		}
+		buf = make([]byte, len(buf)*2)
+	}
 }
 
 func isPathEscapeError(err error) bool {

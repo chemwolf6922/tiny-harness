@@ -452,6 +452,28 @@ func TestNonRegularFilesRejectedWithoutBlocking(t *testing.T) {
 		t.Errorf("WriteFileAtomic(FIFO) err = %v, want ErrNotRegularFile", err)
 	}
 
+	// 1b. Relative symlink to FIFO: resolved via pinned O_PATH and rejected without blocking.
+	fifoLink := filepath.Join(outbox, "link_to_fifo")
+	if err := os.Symlink("trap.fifo", fifoLink); err != nil {
+		t.Fatalf("Symlink fifo: %v", err)
+	}
+	fifoLinkDone := make(chan error, 1)
+	go func() {
+		h, err := w.OpenFileForRead("c1", "outbox/link_to_fifo", 1024)
+		if h != nil {
+			h.Close()
+		}
+		fifoLinkDone <- err
+	}()
+	select {
+	case err := <-fifoLinkDone:
+		if !errors.Is(err, ErrNotRegularFile) {
+			t.Errorf("OpenFileForRead(symlink->FIFO) err = %v, want ErrNotRegularFile", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("OpenFileForRead(symlink->FIFO) blocked instead of failing immediately")
+	}
+
 	// 2. Directory: rejected with ErrNotRegularFile.
 	if h, err := w.OpenFileForRead("c1", "outbox", 1024); !errors.Is(err, ErrNotRegularFile) {
 		if h != nil {
@@ -582,17 +604,13 @@ func TestCreateSpoolFile(t *testing.T) {
 	}
 	tmpDir := filepath.Join(w.RootDir(), "chats", "c1", ".tmp")
 
-	// Plant a FIFO at the spool path and verify CreateSpoolFile unlinks it without blocking.
-	spoolFIFO := filepath.Join(tmpDir, "tool_call_fifo.txt")
-	if err := syscall.Mkfifo(spoolFIFO, 0o600); err != nil {
-		t.Fatalf("Mkfifo: %v", err)
-	}
-	f, chatRel, err := w.CreateSpoolFile("c1", "call_fifo")
+	// Fresh spool creation succeeds and writes output.
+	f, chatRel, err := w.CreateSpoolFile("c1", "call_ok")
 	if err != nil {
-		t.Fatalf("CreateSpoolFile over FIFO: %v", err)
+		t.Fatalf("CreateSpoolFile: %v", err)
 	}
-	if chatRel != ".tmp/tool_call_fifo.txt" {
-		t.Errorf("chatRel = %q, want .tmp/tool_call_fifo.txt", chatRel)
+	if chatRel != ".tmp/tool_call_ok.txt" {
+		t.Errorf("chatRel = %q, want .tmp/tool_call_ok.txt", chatRel)
 	}
 	if _, err := f.WriteString("spooled output"); err != nil {
 		t.Fatalf("write spool: %v", err)
@@ -600,15 +618,37 @@ func TestCreateSpoolFile(t *testing.T) {
 	f.Close()
 
 	// Duplicate callID with an existing regular spool file fails without unlinking the original.
-	if fDup, _, err := w.CreateSpoolFile("c1", "call_fifo"); !errors.Is(err, ErrInvalidPath) {
+	if fDup, _, err := w.CreateSpoolFile("c1", "call_ok"); !errors.Is(err, ErrInvalidPath) {
 		if fDup != nil {
 			fDup.Close()
 		}
 		t.Errorf("CreateSpoolFile(duplicate callID) err = %v, want ErrInvalidPath", err)
 	}
-	spoolBytes, err := os.ReadFile(filepath.Join(tmpDir, "tool_call_fifo.txt"))
+	spoolBytes, err := os.ReadFile(filepath.Join(tmpDir, "tool_call_ok.txt"))
 	if err != nil || string(spoolBytes) != "spooled output" {
 		t.Errorf("existing spool file modified/removed: %q (err=%v)", string(spoolBytes), err)
+	}
+
+	// Planted FIFO fails immediately with ErrNotRegularFile without blocking or unlinking.
+	spoolFIFO := filepath.Join(tmpDir, "tool_call_fifo.txt")
+	if err := syscall.Mkfifo(spoolFIFO, 0o600); err != nil {
+		t.Fatalf("Mkfifo: %v", err)
+	}
+	fifoDone := make(chan error, 1)
+	go func() {
+		ff, _, err := w.CreateSpoolFile("c1", "call_fifo")
+		if ff != nil {
+			ff.Close()
+		}
+		fifoDone <- err
+	}()
+	select {
+	case err := <-fifoDone:
+		if !errors.Is(err, ErrNotRegularFile) {
+			t.Errorf("CreateSpoolFile(planted FIFO) err = %v, want ErrNotRegularFile", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("CreateSpoolFile(planted FIFO) blocked instead of failing immediately")
 	}
 
 	// Existing directory at spool path fails with ErrNotRegularFile and is NOT removed.
@@ -626,7 +666,7 @@ func TestCreateSpoolFile(t *testing.T) {
 		t.Errorf("expected directory %s to remain intact, err=%v", dirAtSpool, err)
 	}
 
-	// Plant an escaping symlink at the spool path and verify outside file stays untouched.
+	// Planted escaping symlink fails with ErrInvalidPath without touching outside target.
 	outsideFile := filepath.Join(t.TempDir(), "outside.txt")
 	if err := os.WriteFile(outsideFile, []byte("untouched"), 0o600); err != nil {
 		t.Fatalf("write outside: %v", err)
@@ -634,16 +674,54 @@ func TestCreateSpoolFile(t *testing.T) {
 	if err := os.Symlink(outsideFile, filepath.Join(tmpDir, "tool_call_sym.txt")); err != nil {
 		t.Fatalf("Symlink spool: %v", err)
 	}
-	f2, _, err := w.CreateSpoolFile("c1", "call_sym")
-	if err != nil {
-		t.Fatalf("CreateSpoolFile over symlink: %v", err)
+	if fSym, _, err := w.CreateSpoolFile("c1", "call_sym"); !errors.Is(err, ErrInvalidPath) {
+		if fSym != nil {
+			fSym.Close()
+		}
+		t.Errorf("CreateSpoolFile(planted symlink) err = %v, want ErrInvalidPath", err)
 	}
-	_, _ = f2.WriteString("new spool")
-	f2.Close()
-
 	outsideData, err := os.ReadFile(outsideFile)
 	if err != nil || string(outsideData) != "untouched" {
 		t.Errorf("outside file changed: %q (err=%v)", string(outsideData), err)
+	}
+
+	// Concurrent CreateSpoolFile across two Workspace instances: exactly one wins and its output is preserved.
+	w2, err := OpenWorkspace(w.RootDir())
+	if err != nil {
+		t.Fatalf("OpenWorkspace(second instance): %v", err)
+	}
+	defer w2.Close()
+
+	var (
+		wg      sync.WaitGroup
+		mu      sync.Mutex
+		winners int
+	)
+	for i := range 16 {
+		wg.Add(1)
+		ws := w
+		if i%2 == 1 {
+			ws = w2
+		}
+		go func(idx int, target *Workspace) {
+			defer wg.Done()
+			sf, _, err := target.CreateSpoolFile("c1", "call_race")
+			if err == nil {
+				_, _ = fmt.Fprintf(sf, "winner-%d", idx)
+				_ = sf.Close()
+				mu.Lock()
+				winners++
+				mu.Unlock()
+			}
+		}(i, ws)
+	}
+	wg.Wait()
+	if winners != 1 {
+		t.Errorf("concurrent CreateSpoolFile winners = %d, want exactly 1", winners)
+	}
+	raceData, err := os.ReadFile(filepath.Join(tmpDir, "tool_call_race.txt"))
+	if err != nil || !strings.HasPrefix(string(raceData), "winner-") {
+		t.Errorf("concurrent spool output missing or corrupted: %q (err=%v)", string(raceData), err)
 	}
 }
 
