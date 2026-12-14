@@ -29,12 +29,15 @@ func TestOutputCollectorSmallNoSpool(t *testing.T) {
 	c.WriteStdout([]byte("hello stdout\n"))
 	c.WriteStderr([]byte("hello stderr\n"))
 
-	stdout, stderr, truncated, spoolPath := c.Snapshot(300)
+	stdout, stderr, truncated, spoolPath := c.Snapshot(300, true)
 	if stdout != "hello stdout\n" || stderr != "hello stderr\n" {
 		t.Fatalf("unexpected output: stdout=%q stderr=%q", stdout, stderr)
 	}
 	if truncated || spoolPath != "" {
 		t.Fatalf("expected no truncation or spool, got truncated=%v spoolPath=%q", truncated, spoolPath)
+	}
+	if c.SpoolErr() != nil {
+		t.Fatalf("unexpected SpoolErr: %v", c.SpoolErr())
 	}
 
 	spoolDisk := filepath.Join(ws.RootDir(), "chats", "oc_out", ".tmp", "tool_call_small.txt")
@@ -43,39 +46,38 @@ func TestOutputCollectorSmallNoSpool(t *testing.T) {
 	}
 }
 
-func TestOutputCollectorHeadTailPreviewAndSpool(t *testing.T) {
+func TestOutputCollectorHeadTailPreviewAndSpoolOrder(t *testing.T) {
 	ws := openOutputTestWorkspace(t)
 	c := newOutputCollector(ws, "oc_out", "call_big", 300, 1024*1024)
 
-	head := "HEAD-MARKER-"
-	mid := strings.Repeat("A", 4000)
-	tail := "-TAIL-MARKER"
-	full := head + mid + tail
-
-	c.WriteStdout([]byte(head))
-	c.WriteStdout([]byte(mid))
-	c.WriteStdout([]byte(tail))
+	// Interleave stderr and stdout before lazy spool triggers to verify exact
+	// arrival order is preserved in the spool file.
+	c.WriteStderr([]byte("ERR1-"))
+	c.WriteStdout([]byte("HEAD-MARKER-"))
+	c.WriteStderr([]byte("ERR2-"))
+	c.WriteStdout([]byte(strings.Repeat("A", 4000)))
+	c.WriteStdout([]byte("-TAIL-MARKER"))
 	c.Close()
 
-	stdout, stderr, truncated, spoolPath := c.Snapshot(300)
+	stdout, stderr, truncated, spoolPath := c.Snapshot(300, true)
 	if !truncated {
 		t.Fatalf("expected truncated=true")
 	}
-	if stderr != "" {
-		t.Fatalf("expected empty stderr, got %q", stderr)
+	if stderr != "ERR1-ERR2-" {
+		t.Fatalf("unexpected stderr: %q", stderr)
 	}
 	wantSpool := ".tmp/tool_call_big.txt"
 	if spoolPath != wantSpool {
 		t.Fatalf("spoolPath=%q, want %q", spoolPath, wantSpool)
 	}
-	if got := utf8.RuneCountInString(stdout); got > 300 {
+	if got := utf8.RuneCountInString(stdout) + utf8.RuneCountInString(stderr); got > 300 {
 		t.Fatalf("preview rune count %d exceeds 300", got)
 	}
-	if !strings.HasPrefix(stdout, head) || !strings.HasSuffix(stdout, tail) {
+	if !strings.HasPrefix(stdout, "HEAD-MARKER-") || !strings.HasSuffix(stdout, "-TAIL-MARKER") {
 		t.Fatalf("preview missing head or tail: %q", stdout)
 	}
-	if !strings.Contains(stdout, wantSpool) {
-		t.Fatalf("preview missing spool notice: %q", stdout)
+	if !strings.Contains(stdout, "full output saved at "+wantSpool) {
+		t.Fatalf("preview missing full spool notice: %q", stdout)
 	}
 
 	spoolDisk := filepath.Join(ws.RootDir(), "chats", "oc_out", ".tmp", "tool_call_big.txt")
@@ -83,42 +85,69 @@ func TestOutputCollectorHeadTailPreviewAndSpool(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadFile spool: %v", err)
 	}
-	if string(gotDisk) != full {
-		t.Fatalf("spool content len=%d, want %d", len(gotDisk), len(full))
+	wantFull := "ERR1-HEAD-MARKER-ERR2-" + strings.Repeat("A", 4000) + "-TAIL-MARKER"
+	if string(gotDisk) != wantFull {
+		t.Fatalf("spool order/content mismatch: got len=%d prefix=%q, want len=%d prefix=%q",
+			len(gotDisk), string(gotDisk[:min(32, len(gotDisk))]), len(wantFull), wantFull[:32])
 	}
 }
 
-func TestOutputCollectorMultibyteUTF8AndChunkBoundaries(t *testing.T) {
-	ws := openOutputTestWorkspace(t)
-	c := newOutputCollector(ws, "oc_utf8", "call_utf8", 250, 1024*1024)
+func TestOutputCollectorMultibyteUTF8RingWrapAndLivePolls(t *testing.T) {
+	t.Run("ring buffer wrap past 64 KiB stays valid UTF-8", func(t *testing.T) {
+		ws := openOutputTestWorkspace(t)
+		c := newOutputCollector(ws, "oc_utf8", "call_utf8", 250, 1024*1024)
 
-	payload := []byte("开始" + strings.Repeat("你好世界🚀", 600) + "结束")
-	// Feed in 1-byte and 7-byte chunks so multi-byte runes split across writes
-	// and across the raw -> head+tail ring boundary.
-	for i := 0; i < len(payload); {
-		step := 7
-		if i < 64 {
-			step = 1
+		// >64 KiB so streamCapture transitions from raw mode into its ring buffer.
+		payload := []byte("开始" + strings.Repeat("你好世界🚀", 5000) + "结束")
+		for i := 0; i < len(payload); {
+			step := 17
+			if i < 64 {
+				step = 1
+			}
+			end := min(i+step, len(payload))
+			c.WriteStdout(payload[i:end])
+			i = end
 		}
-		end := min(i+step, len(payload))
-		c.WriteStdout(payload[i:end])
-		i = end
-	}
-	c.Close()
+		c.Close()
 
-	stdout, _, truncated, spoolPath := c.Snapshot(250)
-	if !truncated || spoolPath != ".tmp/tool_call_utf8.txt" {
-		t.Fatalf("unexpected truncation: truncated=%v spoolPath=%q", truncated, spoolPath)
-	}
-	if !utf8.ValidString(stdout) {
-		t.Fatalf("preview is not valid UTF-8: %q", stdout)
-	}
-	if got := utf8.RuneCountInString(stdout); got > 250 {
-		t.Fatalf("preview rune count %d exceeds 250", got)
-	}
-	if !strings.HasPrefix(stdout, "开始") || !strings.HasSuffix(stdout, "结束") {
-		t.Fatalf("preview missing UTF-8 head/tail: %q", stdout)
-	}
+		stdout, _, truncated, spoolPath := c.Snapshot(250, true)
+		if !truncated || spoolPath != ".tmp/tool_call_utf8.txt" {
+			t.Fatalf("unexpected truncation: truncated=%v spoolPath=%q", truncated, spoolPath)
+		}
+		if !utf8.ValidString(stdout) {
+			t.Fatalf("preview is not valid UTF-8")
+		}
+		if got := utf8.RuneCountInString(stdout); got > 250 {
+			t.Fatalf("preview rune count %d exceeds 250", got)
+		}
+		if !strings.HasPrefix(stdout, "开始") || !strings.HasSuffix(stdout, "结束") {
+			t.Fatalf("preview missing UTF-8 head/tail: %q", stdout)
+		}
+	})
+
+	t.Run("incomplete UTF-8 carried across non-final polls and finalized at EOF", func(t *testing.T) {
+		c := newOutputCollector(nil, "oc_utf8", "call_split", 200, 4096)
+
+		// Split '€' (E2 82 AC) across two live polls.
+		c.WriteStdout([]byte("price: \xe2\x82"))
+		out1, _, trunc1, _ := c.Snapshot(200, false)
+		if out1 != "price: " || trunc1 {
+			t.Fatalf("poll 1=%q trunc=%v, want %q", out1, trunc1, "price: ")
+		}
+
+		c.WriteStdout([]byte("\xac10\xe2"))
+		out2, _, trunc2, _ := c.Snapshot(200, false)
+		if out2 != "€10" || trunc2 {
+			t.Fatalf("poll 2=%q trunc=%v, want %q", out2, trunc2, "€10")
+		}
+
+		// Process exits with dangling incomplete byte: final snapshot flushes it.
+		c.Close()
+		out3, _, trunc3, _ := c.Snapshot(200, true)
+		if out3 != "\xe2" || trunc3 {
+			t.Fatalf("final poll=%x trunc=%v, want e2", []byte(out3), trunc3)
+		}
+	})
 }
 
 func TestOutputCollectorCombinedStdoutStderrBudget(t *testing.T) {
@@ -129,7 +158,7 @@ func TestOutputCollectorCombinedStdoutStderrBudget(t *testing.T) {
 	c.WriteStderr(bytes.Repeat([]byte("E"), 500))
 	c.Close()
 
-	stdout, stderr, truncated, spoolPath := c.Snapshot(400)
+	stdout, stderr, truncated, spoolPath := c.Snapshot(400, true)
 	if !truncated || spoolPath != ".tmp/tool_call_both.txt" {
 		t.Fatalf("expected truncated + spool, got truncated=%v spoolPath=%q", truncated, spoolPath)
 	}
@@ -139,22 +168,37 @@ func TestOutputCollectorCombinedStdoutStderrBudget(t *testing.T) {
 	}
 }
 
-func TestOutputCollectorSpoolCapClampsWithoutStoppingCapture(t *testing.T) {
+func TestOutputCollectorSpoolCapAcrossPolls(t *testing.T) {
 	ws := openOutputTestWorkspace(t)
 	const spoolCap = 1024
 	c := newOutputCollector(ws, "oc_cap", "call_cap", 250, spoolCap)
+	defer c.Close()
 
+	// Poll 1 fills and exceeds the spool cap.
 	c.WriteStdout([]byte("START-"))
 	c.WriteStdout(bytes.Repeat([]byte("X"), 64*1024))
 	c.WriteStdout([]byte("-END-OK"))
-	c.Close()
 
-	stdout, _, truncated, spoolPath := c.Snapshot(250)
+	stdout, _, truncated, spoolPath := c.Snapshot(250, false)
 	if !truncated || spoolPath != ".tmp/tool_call_cap.txt" {
-		t.Fatalf("unexpected truncation: truncated=%v spoolPath=%q", truncated, spoolPath)
+		t.Fatalf("poll 1 unexpected: truncated=%v spoolPath=%q", truncated, spoolPath)
 	}
 	if !strings.HasPrefix(stdout, "START-") || !strings.HasSuffix(stdout, "-END-OK") {
 		t.Fatalf("head/tail not preserved past spool cap: %q", stdout)
+	}
+	if !strings.Contains(stdout, "partial output saved") || strings.Contains(stdout, "full output saved") {
+		t.Fatalf("capped spool must be described as partial, got %q", stdout)
+	}
+
+	// Poll 2 overflows AFTER spool cap was already exhausted: none of poll 2's
+	// bytes reached disk, so spoolPath must be empty and notice honest.
+	c.WriteStdout(bytes.Repeat([]byte("Y"), 1000))
+	out2, _, trunc2, sp2 := c.Snapshot(250, true)
+	if !trunc2 || sp2 != "" {
+		t.Fatalf("poll 2 expected truncated with empty spoolPath, got trunc=%v sp=%q", trunc2, sp2)
+	}
+	if !strings.Contains(out2, "spool cap reached") {
+		t.Fatalf("poll 2 missing cap notice: %q", out2)
 	}
 
 	spoolDisk := filepath.Join(ws.RootDir(), "chats", "oc_cap", ".tmp", "tool_call_cap.txt")
@@ -167,80 +211,114 @@ func TestOutputCollectorSpoolCapClampsWithoutStoppingCapture(t *testing.T) {
 	}
 }
 
-func TestOutputCollectorTighterSnapshotLimitAfterClose(t *testing.T) {
-	ws := openOutputTestWorkspace(t)
-	c := newOutputCollector(ws, "oc_lazy", "call_lazy", 1000, 4096)
+func TestOutputCollectorSnapshotLimitsAndCloseSemantics(t *testing.T) {
+	t.Run("tighter snapshot limit after close lazily spools", func(t *testing.T) {
+		ws := openOutputTestWorkspace(t)
+		c := newOutputCollector(ws, "oc_lazy", "call_lazy", 1000, 4096)
 
-	c.WriteStdout([]byte("HEAD-" + strings.Repeat("Z", 500) + "-TAIL"))
-	c.Close()
+		c.WriteStdout([]byte("HEAD-" + strings.Repeat("Z", 500) + "-TAIL"))
+		c.Close()
+		// Late write after Close must be ignored so preview and spool stay consistent.
+		c.WriteStdout([]byte("LATE-IGNORED"))
 
-	// Output fit inside initial 1000-rune limit, but Snapshot asks for 200 runes.
-	stdout, _, truncated, spoolPath := c.Snapshot(200)
-	if !truncated || spoolPath != ".tmp/tool_call_lazy.txt" {
-		t.Fatalf("expected lazy spool on tighter snapshot, got truncated=%v spoolPath=%q", truncated, spoolPath)
-	}
-	if got := utf8.RuneCountInString(stdout); got > 200 {
-		t.Fatalf("preview rune count %d exceeds 200", got)
-	}
-	spoolDisk := filepath.Join(ws.RootDir(), "chats", "oc_lazy", ".tmp", "tool_call_lazy.txt")
-	gotDisk, err := os.ReadFile(spoolDisk)
-	if err != nil {
-		t.Fatalf("ReadFile lazy spool: %v", err)
-	}
-	if len(gotDisk) != len("HEAD-")+500+len("-TAIL") {
-		t.Fatalf("lazy spool size=%d, want %d", len(gotDisk), len("HEAD-")+500+len("-TAIL"))
-	}
+		stdout, _, truncated, spoolPath := c.Snapshot(200, true)
+		if !truncated || spoolPath != ".tmp/tool_call_lazy.txt" {
+			t.Fatalf("expected lazy spool, got truncated=%v spoolPath=%q", truncated, spoolPath)
+		}
+		if strings.Contains(stdout, "LATE-IGNORED") {
+			t.Fatalf("late write after Close leaked into snapshot: %q", stdout)
+		}
+		spoolDisk := filepath.Join(ws.RootDir(), "chats", "oc_lazy", ".tmp", "tool_call_lazy.txt")
+		gotDisk, err := os.ReadFile(spoolDisk)
+		if err != nil {
+			t.Fatalf("ReadFile lazy spool: %v", err)
+		}
+		if len(gotDisk) != len("HEAD-")+500+len("-TAIL") {
+			t.Fatalf("lazy spool size=%d, want %d", len(gotDisk), len("HEAD-")+500+len("-TAIL"))
+		}
+	})
+
+	t.Run("wider snapshot limit returns full recoverable output", func(t *testing.T) {
+		ws := openOutputTestWorkspace(t)
+		c := newOutputCollector(ws, "oc_wide", "call_wide", 200, 64*1024)
+		payload := strings.Repeat("W", 3000)
+		c.WriteStdout([]byte(payload))
+		c.Close()
+
+		stdout, _, truncated, spoolPath := c.Snapshot(4000, true)
+		if truncated || spoolPath != "" || stdout != payload {
+			t.Fatalf("wider snapshot lost recoverable output: len=%d trunc=%v sp=%q", len(stdout), truncated, spoolPath)
+		}
+	})
+
+	t.Run("spool creation error is recorded and not misrepresented as saved", func(t *testing.T) {
+		ws := openOutputTestWorkspace(t)
+		// Pre-create spool path so CreateSpoolFile fails with O_EXCL.
+		f, _, err := ws.CreateSpoolFile("oc_err", "call_exists")
+		if err != nil {
+			t.Fatalf("pre-create spool: %v", err)
+		}
+		_ = f.Close()
+
+		c := newOutputCollector(ws, "oc_err", "call_exists", 100, 4096)
+		c.WriteStdout(bytes.Repeat([]byte("Q"), 500))
+		c.Close()
+
+		if c.SpoolErr() == nil {
+			t.Fatalf("expected non-nil SpoolErr on existing spool file")
+		}
+		stdout, _, truncated, spoolPath := c.Snapshot(100, true)
+		if !truncated || spoolPath != "" {
+			t.Fatalf("expected truncated with empty spoolPath on spool error, got trunc=%v sp=%q", truncated, spoolPath)
+		}
+		if !strings.Contains(stdout, "spool unavailable") {
+			t.Fatalf("expected honest unavailable notice, got %q", stdout)
+		}
+	})
 }
 
-func TestOutputCollectorInteractiveMultiSnapshotAndConcurrency(t *testing.T) {
+func TestOutputCollectorConcurrentWriteSnapshotClose(t *testing.T) {
 	ws := openOutputTestWorkspace(t)
-	c := newOutputCollector(ws, "oc_poll", "call_poll", 200, 64*1024)
-	defer c.Close()
+	c := newOutputCollector(ws, "oc_race", "call_race", 200, 64*1024)
 
-	// Poll 1: small unread chunk, no spool.
-	c.WriteStdout([]byte("step1\n"))
-	out1, _, trunc1, sp1 := c.Snapshot(200)
-	if out1 != "step1\n" || trunc1 || sp1 != "" {
-		t.Fatalf("poll 1 unexpected: out=%q trunc=%v sp=%q", out1, trunc1, sp1)
-	}
-
-	// Poll 2: concurrent stdout + stderr bursts exceeding inline limit.
 	var wg sync.WaitGroup
-	wg.Add(2)
+	wg.Add(3)
 	go func() {
 		defer wg.Done()
-		for range 20 {
-			c.WriteStdout(bytes.Repeat([]byte("o"), 100))
+		for range 50 {
+			c.WriteStdout(bytes.Repeat([]byte("o"), 120))
 		}
 	}()
 	go func() {
 		defer wg.Done()
-		for range 20 {
-			c.WriteStderr(bytes.Repeat([]byte("e"), 100))
+		for range 50 {
+			c.WriteStderr(bytes.Repeat([]byte("e"), 120))
 		}
 	}()
+	go func() {
+		defer wg.Done()
+		for range 15 {
+			out, errOut, _, _ := c.Snapshot(200, false)
+			if utf8.RuneCountInString(out)+utf8.RuneCountInString(errOut) > 200 {
+				t.Errorf("live snapshot exceeded budget")
+			}
+		}
+	}()
+
 	wg.Wait()
+	c.Close()
 
-	out2, err2, trunc2, sp2 := c.Snapshot(200)
-	if !trunc2 || sp2 != ".tmp/tool_call_poll.txt" {
-		t.Fatalf("poll 2 expected truncation+spool, got trunc=%v sp=%q", trunc2, sp2)
-	}
-	if utf8.RuneCountInString(out2)+utf8.RuneCountInString(err2) > 200 {
-		t.Fatalf("poll 2 exceeded budget: out=%d err=%d", utf8.RuneCountInString(out2), utf8.RuneCountInString(err2))
-	}
-
-	// Poll 3: small trailing chunk resets cleanly after prior overflow.
-	c.WriteStdout([]byte("done\n"))
-	out3, err3, trunc3, sp3 := c.Snapshot(200)
-	if out3 != "done\n" || err3 != "" || trunc3 || sp3 != "" {
-		t.Fatalf("poll 3 unexpected: out=%q err=%q trunc=%v sp=%q", out3, err3, trunc3, sp3)
+	// Final drain after Close must succeed cleanly.
+	out, errOut, _, _ := c.Snapshot(200, true)
+	if utf8.RuneCountInString(out)+utf8.RuneCountInString(errOut) > 200 {
+		t.Fatalf("final snapshot exceeded budget")
 	}
 }
 
 func TestOutputCollectorTinyInlineLimit(t *testing.T) {
 	c := newOutputCollector(nil, "oc_tiny", "call_tiny", 20, 4096)
 	c.WriteStdout([]byte("abcdefghijklmnopqrstuvwxyz0123456789"))
-	stdout, _, truncated, spoolPath := c.Snapshot(10)
+	stdout, _, truncated, spoolPath := c.Snapshot(10, true)
 	if !truncated || spoolPath != "" {
 		t.Fatalf("expected truncated without spool (nil ws), got truncated=%v spoolPath=%q", truncated, spoolPath)
 	}

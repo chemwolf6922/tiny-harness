@@ -9,9 +9,19 @@ import (
 	"github.com/chemwolf6922/tiny-harness/internal/protocol"
 )
 
+const streamKeepBytes = protocol.MaxInlineChars * utf8.UTFMax // 64 KiB per stream
+
 // outputCollector captures stdout and stderr for a single command/session with
 // strictly bounded memory, lazy B-side spooling to .tmp/tool_<call_id>.txt
 // clamped to maxSpoolBytes, and UTF-8-safe head+tail preview rendering.
+//
+// Interactive polling policy:
+//   - While unread output fits within inline limits, no spool file is created
+//     and small polls are returned verbatim inline.
+//   - Once any unread interval overflows, output from that interval onward is
+//     spooled in exact write arrival order up to maxSpoolBytes.
+//   - Non-final snapshots hold back incomplete trailing UTF-8 byte sequences
+//     so multi-byte characters split across live polls are never corrupted.
 type outputCollector struct {
 	ws               *Workspace
 	chatID           string
@@ -19,20 +29,24 @@ type outputCollector struct {
 	inlineLimitRunes int
 	maxSpoolBytes    int64
 
-	mu           sync.Mutex
-	stdout       streamCapture
-	stderr       streamCapture
-	spoolAttempt bool
-	spoolFile    *os.File
-	spoolPath    string
-	spoolWritten int64
-	spoolClosed  bool
+	mu               sync.Mutex
+	closed           bool
+	stdout           streamCapture
+	stderr           streamCapture
+	preSpool         []byte // arrival-ordered raw bytes for current unread interval before spool opens
+	spoolAttempt     bool
+	spoolFile        *os.File
+	spoolPath        string
+	spoolWritten     int64
+	spoolCapped      bool
+	spoolErr         error
+	pollSpooledBytes int64
 }
 
 func newOutputCollector(ws *Workspace, chatID, callID string, inlineLimitRunes int, maxSpoolBytes int64) *outputCollector {
-	keepRunes := inlineLimitRunes
-	if keepRunes <= 0 || keepRunes > protocol.MaxInlineChars {
-		keepRunes = protocol.MaxInlineChars
+	limitRunes := inlineLimitRunes
+	if limitRunes <= 0 || limitRunes > protocol.MaxInlineChars {
+		limitRunes = protocol.MaxInlineChars
 	}
 	if maxSpoolBytes <= 0 || maxSpoolBytes > protocol.MaxSpoolBytes {
 		maxSpoolBytes = protocol.MaxSpoolBytes
@@ -41,23 +55,31 @@ func newOutputCollector(ws *Workspace, chatID, callID string, inlineLimitRunes i
 		ws:               ws,
 		chatID:           chatID,
 		callID:           callID,
-		inlineLimitRunes: keepRunes,
+		inlineLimitRunes: limitRunes,
 		maxSpoolBytes:    maxSpoolBytes,
-		stdout:           newStreamCapture(keepRunes),
-		stderr:           newStreamCapture(keepRunes),
+		stdout:           newStreamCapture(streamKeepBytes),
+		stderr:           newStreamCapture(streamKeepBytes),
 	}
 }
 
-// WriteStdout records a chunk of stdout bytes. It never blocks on spool failure
-// or spool-cap exhaustion so pipe/PTY readers always continue draining.
+// WriteStdout records a chunk of stdout bytes. Late writes after Close are
+// ignored. Spool errors or cap exhaustion never block draining.
 func (c *outputCollector) WriteStdout(p []byte) {
 	c.writeStream(true, p)
 }
 
-// WriteStderr records a chunk of stderr bytes. It never blocks on spool failure
-// or spool-cap exhaustion so pipe readers always continue draining.
+// WriteStderr records a chunk of stderr bytes. Late writes after Close are
+// ignored. Spool errors or cap exhaustion never block draining.
 func (c *outputCollector) WriteStderr(p []byte) {
 	c.writeStream(false, p)
+}
+
+// SpoolErr returns the first filesystem error encountered while creating or
+// writing the spool file, if any.
+func (c *outputCollector) SpoolErr() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.spoolErr
 }
 
 func (c *outputCollector) writeStream(isStdout bool, p []byte) {
@@ -68,14 +90,16 @@ func (c *outputCollector) writeStream(isStdout bool, p []byte) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	if c.closed {
+		return
+	}
+
 	s := &c.stderr
 	if isStdout {
 		s = &c.stdout
 	}
 
-	// If this write will push s out of raw mode, open the spool file and flush
-	// existing raw bytes from both streams before s discards its raw slice.
-	if !c.spoolAttempt && !c.spoolClosed && len(s.raw)+len(p) > s.keepBytes {
+	if !c.spoolAttempt && len(c.preSpool)+len(p) > streamKeepBytes*2 {
 		c.openSpoolLocked()
 	}
 
@@ -85,15 +109,18 @@ func (c *outputCollector) writeStream(isStdout bool, p []byte) {
 		c.writeSpoolLocked(p)
 		return
 	}
-	if !c.spoolClosed && c.stdout.finalTotalRunes()+c.stderr.finalTotalRunes() > c.inlineLimitRunes {
+
+	c.preSpool = append(c.preSpool, p...)
+	if c.stdout.finalTotalRunes()+c.stderr.finalTotalRunes() > int64(c.inlineLimitRunes) {
 		c.openSpoolLocked()
 	}
 }
 
 // Snapshot returns unread stdout and stderr bounded to maxInlineChars runes,
 // lazily spooling if truncation is required, and resets the unread buffers for
-// subsequent interactive polls.
-func (c *outputCollector) Snapshot(maxInlineChars int) (stdout, stderr string, truncated bool, spoolPath string) {
+// subsequent interactive polls. When final is false (live poll), incomplete
+// trailing UTF-8 sequences are held back for the next poll.
+func (c *outputCollector) Snapshot(maxInlineChars int, final bool) (stdout, stderr string, truncated bool, spoolPath string) {
 	if maxInlineChars <= 0 || maxInlineChars > protocol.MaxInlineChars {
 		maxInlineChars = protocol.MaxInlineChars
 	}
@@ -101,14 +128,13 @@ func (c *outputCollector) Snapshot(maxInlineChars int) (stdout, stderr string, t
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	outRunes := c.stdout.finalTotalRunes()
-	errRunes := c.stderr.finalTotalRunes()
+	outRunes := c.stdout.snapshotRunes(final)
+	errRunes := c.stderr.snapshotRunes(final)
 
-	if outRunes+errRunes <= maxInlineChars && c.stdout.isRaw() && c.stderr.isRaw() {
-		stdout = string(c.stdout.raw)
-		stderr = string(c.stderr.raw)
-		c.stdout.reset()
-		c.stderr.reset()
+	if outRunes+errRunes <= int64(maxInlineChars) && c.stdout.isRaw() && c.stderr.isRaw() {
+		stdout = c.stdout.rawSnapshot(final)
+		stderr = c.stderr.rawSnapshot(final)
+		c.resetPollLocked(final)
 		return stdout, stderr, false, ""
 	}
 
@@ -116,99 +142,155 @@ func (c *outputCollector) Snapshot(maxInlineChars int) (stdout, stderr string, t
 		c.openSpoolLocked()
 	}
 
-	sp := c.spoolPath
+	sp, spNote := c.spoolNoticeLocked()
 	outBudget, errBudget := allocateRuneBudgets(outRunes, errRunes, maxInlineChars)
 
 	var outTrunc, errTrunc bool
-	stdout, outTrunc = c.stdout.render(outBudget, sp)
-	stderr, errTrunc = c.stderr.render(errBudget, sp)
+	stdout, outTrunc = c.stdout.render(outBudget, spNote, final)
+	stderr, errTrunc = c.stderr.render(errBudget, spNote, final)
 	truncated = outTrunc || errTrunc
 	if truncated {
 		spoolPath = sp
 	}
 
-	c.stdout.reset()
-	c.stderr.reset()
+	c.resetPollLocked(final)
 	return stdout, stderr, truncated, spoolPath
 }
 
-// Close closes the spool file if one was opened.
+func (c *outputCollector) resetPollLocked(final bool) {
+	c.stdout.resetAfterSnapshot(final)
+	c.stderr.resetAfterSnapshot(final)
+	c.pollSpooledBytes = 0
+	if !c.spoolAttempt {
+		c.preSpool = nil
+		if !final {
+			if len(c.stdout.raw) > 0 {
+				c.preSpool = append(c.preSpool, c.stdout.raw...)
+			}
+			if len(c.stderr.raw) > 0 {
+				c.preSpool = append(c.preSpool, c.stderr.raw...)
+			}
+		}
+	}
+}
+
+// Close marks the collector terminal (ignoring subsequent writes) and closes
+// any open spool file.
 func (c *outputCollector) Close() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if c.spoolClosed {
+	if c.closed {
 		return
 	}
-	c.spoolClosed = true
+	c.closed = true
 	if c.spoolFile != nil {
-		_ = c.spoolFile.Close()
+		if err := c.spoolFile.Close(); err != nil && c.spoolErr == nil {
+			c.spoolErr = err
+		}
 		c.spoolFile = nil
 	}
 }
 
-// openSpoolLocked creates .tmp/tool_<call_id>.txt once and flushes any raw
-// bytes buffered so far across stdout and stderr.
 func (c *outputCollector) openSpoolLocked() {
 	c.spoolAttempt = true
+	buffered := c.preSpool
+	c.preSpool = nil
 	if c.ws == nil {
 		return
 	}
 	f, rel, err := c.ws.CreateSpoolFile(c.chatID, c.callID)
 	if err != nil {
+		c.spoolErr = err
 		return
 	}
 	c.spoolFile = f
 	c.spoolPath = rel
 
-	c.writeSpoolLocked(c.stdout.raw)
-	c.writeSpoolLocked(c.stderr.raw)
+	c.writeSpoolLocked(buffered)
 
-	// If Close() already ran (e.g., Snapshot requested a tighter limit after
-	// process exit), close the newly created spool FD immediately.
-	if c.spoolClosed && c.spoolFile != nil {
-		_ = c.spoolFile.Close()
+	// If Close() already ran (e.g., final Snapshot requested a tighter limit),
+	// close the newly created spool FD immediately after flushing.
+	if c.closed && c.spoolFile != nil {
+		if err := c.spoolFile.Close(); err != nil && c.spoolErr == nil {
+			c.spoolErr = err
+		}
 		c.spoolFile = nil
 	}
 }
 
 func (c *outputCollector) writeSpoolLocked(p []byte) {
-	if c.spoolFile == nil || len(p) == 0 || c.spoolWritten >= c.maxSpoolBytes {
+	if len(p) == 0 {
+		return
+	}
+	if c.spoolFile == nil {
+		if c.spoolWritten >= c.maxSpoolBytes {
+			c.spoolCapped = true
+		}
 		return
 	}
 	remaining := c.maxSpoolBytes - c.spoolWritten
+	if remaining <= 0 {
+		c.spoolCapped = true
+		return
+	}
 	toWrite := p
 	if int64(len(toWrite)) > remaining {
 		toWrite = toWrite[:remaining]
+		c.spoolCapped = true
 	}
 	n, err := c.spoolFile.Write(toWrite)
 	c.spoolWritten += int64(n)
+	c.pollSpooledBytes += int64(n)
 	if err != nil {
-		// Stop further writes on I/O error (e.g., ENOSPC) while continuing to drain pipes.
+		if c.spoolErr == nil {
+			c.spoolErr = err
+		}
 		_ = c.spoolFile.Close()
 		c.spoolFile = nil
 	}
 }
 
-func allocateRuneBudgets(outRunes, errRunes, total int) (int, int) {
+// spoolNoticeLocked returns the honest spoolPath (empty if none of this poll's
+// bytes were written to disk) and the marker detail string.
+func (c *outputCollector) spoolNoticeLocked() (spoolPath string, detail string) {
+	if c.spoolPath == "" || c.pollSpooledBytes == 0 {
+		if c.spoolCapped {
+			return "", "; spool cap reached"
+		}
+		if c.spoolErr != nil {
+			return "", "; spool unavailable"
+		}
+		return "", ""
+	}
+	if c.spoolErr != nil {
+		return c.spoolPath, fmt.Sprintf("; partial output saved at %s (spool write error)", c.spoolPath)
+	}
+	if c.spoolCapped {
+		return c.spoolPath, fmt.Sprintf("; partial output saved at %s (capped at %d bytes)", c.spoolPath, c.maxSpoolBytes)
+	}
+	return c.spoolPath, fmt.Sprintf("; full output saved at %s", c.spoolPath)
+}
+
+func allocateRuneBudgets(outRunes, errRunes int64, total int) (int, int) {
 	if errRunes == 0 {
 		return total, 0
 	}
 	if outRunes == 0 {
 		return 0, total
 	}
-	half := total / 2
+	half := int64(total / 2)
 	if outRunes <= half {
-		return outRunes, total - outRunes
+		return int(outRunes), total - int(outRunes)
 	}
 	if errRunes <= half {
-		return total - errRunes, errRunes
+		return total - int(errRunes), int(errRunes)
 	}
-	return total - half, half
+	return total - int(half), int(half)
 }
 
-// streamCapture stores exact bytes while within its bounded raw budget, and
-// switches to a fixed-size head + tail ring buffer once exceeded.
+// streamCapture stores exact bytes while within keepBytes, and switches to a
+// fixed-size head + tail ring buffer once exceeded.
 type streamCapture struct {
 	keepBytes  int
 	raw        []byte
@@ -218,19 +300,16 @@ type streamCapture struct {
 	tail       []byte
 	tailPos    int
 	tailFull   bool
-	totalRunes int
+	totalRunes int64
 	pendingLen int
 	pending    [utf8.UTFMax]byte
 }
 
-func newStreamCapture(keepRunes int) streamCapture {
-	keepBytes := keepRunes * utf8.UTFMax
+func newStreamCapture(keepBytes int) streamCapture {
 	if keepBytes < 1024 {
 		keepBytes = 1024
 	}
-	return streamCapture{
-		keepBytes: keepBytes,
-	}
+	return streamCapture{keepBytes: keepBytes}
 }
 
 func (s *streamCapture) isRaw() bool {
@@ -246,6 +325,26 @@ func (s *streamCapture) reset() {
 	s.tailFull = false
 	s.totalRunes = 0
 	s.pendingLen = 0
+}
+
+func (s *streamCapture) rawSnapshot(final bool) string {
+	if !final && s.pendingLen > 0 && len(s.raw) >= s.pendingLen {
+		return string(s.raw[:len(s.raw)-s.pendingLen])
+	}
+	return string(s.raw)
+}
+
+func (s *streamCapture) resetAfterSnapshot(final bool) {
+	if final || s.pendingLen == 0 {
+		s.reset()
+		return
+	}
+	pendingLen := s.pendingLen
+	pending := s.pending
+	s.reset()
+	s.raw = append([]byte(nil), pending[:pendingLen]...)
+	s.pendingLen = pendingLen
+	s.pending = pending
 }
 
 func (s *streamCapture) append(p []byte) {
@@ -335,10 +434,17 @@ func (s *streamCapture) countRunes(p []byte) {
 	}
 }
 
-func (s *streamCapture) finalTotalRunes() int {
-	// Any incomplete trailing bytes at snapshot time count as replacement runes
+func (s *streamCapture) finalTotalRunes() int64 {
+	// Any incomplete trailing bytes at EOF count as replacement runes
 	// (matching utf8.RuneCount / string iteration semantics).
-	return s.totalRunes + s.pendingLen
+	return s.totalRunes + int64(s.pendingLen)
+}
+
+func (s *streamCapture) snapshotRunes(final bool) int64 {
+	if !final {
+		return s.totalRunes
+	}
+	return s.finalTotalRunes()
 }
 
 func (s *streamCapture) tailBytes() []byte {
@@ -361,21 +467,24 @@ func (s *streamCapture) headBytes() []byte {
 	return s.head
 }
 
-func (s *streamCapture) render(limitRunes int, spoolPath string) (string, bool) {
-	total := s.finalTotalRunes()
+func (s *streamCapture) render(limitRunes int, spoolDetail string, final bool) (string, bool) {
+	total := s.snapshotRunes(final)
 	if total == 0 || limitRunes <= 0 {
 		return "", total > 0
 	}
-	if !s.overflowed && total <= limitRunes {
-		return string(s.raw), false
+	if !s.overflowed && total <= int64(limitRunes) {
+		return s.rawSnapshot(final), false
 	}
 
 	headSrc := trimTrailingIncompleteUTF8(s.headBytes())
 	tailSrc := trimLeadingIncompleteUTF8(s.tailBytes())
+	if !final {
+		tailSrc = trimTrailingIncompleteUTF8(tailSrc)
+	}
 
 	// Estimate marker with a conservative omitted count, then refine once exact
 	// head+tail rune counts are chosen.
-	marker := formatOmitMarker(max(total-limitRunes, 1), spoolPath)
+	marker := formatOmitMarker(max(total-int64(limitRunes), 1), spoolDetail)
 	markerRunes := utf8.RuneCountInString(marker)
 	if markerRunes >= limitRunes {
 		// Tiny caller-specified limit: return a clean prefix within limitRunes.
@@ -383,10 +492,10 @@ func (s *streamCapture) render(limitRunes int, spoolPath string) (string, bool) 
 	}
 
 	avail := limitRunes - markerRunes
-	if avail >= total {
+	if int64(avail) >= total {
 		// Prevent head+tail overlap if a caller requests a larger Snapshot limit
-		// than the initial inline limit after streamCapture already overflowed.
-		avail = total - 1
+		// after streamCapture already overflowed.
+		avail = int(total - 1)
 	}
 	headBudget := (avail * 6) / 10
 	tailBudget := avail - headBudget
@@ -394,37 +503,30 @@ func (s *streamCapture) render(limitRunes int, spoolPath string) (string, bool) 
 	headStr := takeFirstRunes(headSrc, headBudget)
 	tailStr := takeLastRunes(tailSrc, tailBudget)
 
-	kept := utf8.RuneCountInString(headStr) + utf8.RuneCountInString(tailStr)
-	omitted := max(total-kept, 0)
-	marker = formatOmitMarker(omitted, spoolPath)
+	kept := int64(utf8.RuneCountInString(headStr) + utf8.RuneCountInString(tailStr))
+	marker = formatOmitMarker(max(total-kept, 0), spoolDetail)
 
 	// Re-trim tail by a few runes if the refined omitted-count string grew longer.
 	for excess := utf8.RuneCountInString(headStr) + utf8.RuneCountInString(marker) + utf8.RuneCountInString(tailStr) - limitRunes; excess > 0; {
 		if tailBudget > 0 {
-			drop := min(excess, tailBudget)
-			tailBudget -= drop
+			tailBudget -= min(excess, tailBudget)
 			tailStr = takeLastRunes(tailSrc, tailBudget)
 		} else if headBudget > 0 {
-			drop := min(excess, headBudget)
-			headBudget -= drop
+			headBudget -= min(excess, headBudget)
 			headStr = takeFirstRunes(headSrc, headBudget)
 		} else {
 			return takeFirstRunes(headSrc, limitRunes), true
 		}
-		kept = utf8.RuneCountInString(headStr) + utf8.RuneCountInString(tailStr)
-		omitted = max(total-kept, 0)
-		marker = formatOmitMarker(omitted, spoolPath)
+		kept = int64(utf8.RuneCountInString(headStr) + utf8.RuneCountInString(tailStr))
+		marker = formatOmitMarker(max(total-kept, 0), spoolDetail)
 		excess = utf8.RuneCountInString(headStr) + utf8.RuneCountInString(marker) + utf8.RuneCountInString(tailStr) - limitRunes
 	}
 
 	return headStr + marker + tailStr, true
 }
 
-func formatOmitMarker(omitted int, spoolPath string) string {
-	if spoolPath != "" {
-		return fmt.Sprintf("\n... [omitted %d chars; full output saved at %s] ...\n", omitted, spoolPath)
-	}
-	return fmt.Sprintf("\n... [omitted %d chars] ...\n", omitted)
+func formatOmitMarker(omitted int64, detail string) string {
+	return fmt.Sprintf("\n... [omitted %d chars%s] ...\n", omitted, detail)
 }
 
 func trimTrailingIncompleteUTF8(b []byte) []byte {
