@@ -9,11 +9,16 @@ import (
 	"github.com/chemwolf6922/tiny-harness/internal/protocol"
 )
 
-const streamKeepBytes = protocol.MaxInlineChars * utf8.UTFMax // 64 KiB per stream
+// streamKeepBytes holds a full MaxInlineChars stream of 4-byte UTF-8 runes plus
+// up to utf8.UTFMax-1 trailing incomplete bytes so a live poll at the exact
+// inline boundary never prematurely overflows into head+tail/spool mode.
+const streamKeepBytes = protocol.MaxInlineChars*utf8.UTFMax + (utf8.UTFMax - 1)
 
 type pendingByte struct {
-	isStdout bool
-	b        byte
+	isStdout    bool
+	b           byte
+	spooled     bool
+	preSpoolOff int // byte offset in preSpool while !spoolAttempt; -1 once flushed
 }
 
 // outputCollector captures stdout and stderr for a single command/session with
@@ -110,14 +115,16 @@ func (c *outputCollector) writeStream(isStdout bool, p []byte) {
 	}
 
 	s.append(p)
-	c.updatePendingOrderLocked(isStdout, p, s.pendingLen)
 
 	if c.spoolAttempt {
-		c.writeSpoolLocked(p)
+		written := c.writeSpoolLocked(p)
+		c.updatePendingOrderLocked(isStdout, p, s.pendingLen, -1, written)
 		return
 	}
 
+	baseOff := len(c.preSpool)
 	c.preSpool = append(c.preSpool, p...)
+	c.updatePendingOrderLocked(isStdout, p, s.pendingLen, baseOff, 0)
 	// Count only completed runes during streaming so a split multibyte UTF-8
 	// sequence does not prematurely open a spool file; final Snapshot still
 	// accounts for any genuinely dangling EOF bytes.
@@ -167,7 +174,7 @@ func (c *outputCollector) Snapshot(maxInlineChars int, final bool) (stdout, stde
 	return stdout, stderr, truncated, spoolPath
 }
 
-func (c *outputCollector) updatePendingOrderLocked(isStdout bool, p []byte, newPending int) {
+func (c *outputCollector) updatePendingOrderLocked(isStdout bool, p []byte, newPending, baseOff, spooledLen int) {
 	oldCount := 0
 	for _, pb := range c.pendingOrder {
 		if pb.isStdout == isStdout {
@@ -193,8 +200,19 @@ func (c *outputCollector) updatePendingOrderLocked(isStdout bool, p []byte, newP
 	}
 
 	addFromP := min(len(p), newPending)
-	for _, b := range p[len(p)-addFromP:] {
-		c.pendingOrder = append(c.pendingOrder, pendingByte{isStdout: isStdout, b: b})
+	start := len(p) - addFromP
+	for j := start; j < len(p); j++ {
+		pb := pendingByte{
+			isStdout:    isStdout,
+			b:           p[j],
+			preSpoolOff: -1,
+		}
+		if baseOff >= 0 {
+			pb.preSpoolOff = baseOff + j
+		} else {
+			pb.spooled = j < spooledLen
+		}
+		c.pendingOrder = append(c.pendingOrder, pb)
 	}
 }
 
@@ -204,14 +222,29 @@ func (c *outputCollector) resetPollLocked(final bool) {
 	c.pollSpooledBytes = 0
 	if final {
 		c.pendingOrder = c.pendingOrder[:0]
+		if !c.spoolAttempt {
+			c.preSpool = nil
+		}
+		return
 	}
+
 	if !c.spoolAttempt {
 		c.preSpool = nil
-		if !final && len(c.pendingOrder) > 0 {
+		if len(c.pendingOrder) > 0 {
 			c.preSpool = make([]byte, len(c.pendingOrder))
-			for i, pb := range c.pendingOrder {
-				c.preSpool[i] = pb.b
+			for i := range c.pendingOrder {
+				c.preSpool[i] = c.pendingOrder[i].b
+				c.pendingOrder[i].preSpoolOff = i
 			}
+		}
+		return
+	}
+
+	// Preserve spool coverage for already-spooled incomplete UTF-8 bytes carried
+	// into the next poll so later truncation still exposes the saved spool path.
+	for _, pb := range c.pendingOrder {
+		if pb.spooled {
+			c.pollSpooledBytes++
 		}
 	}
 }
@@ -238,18 +271,29 @@ func (c *outputCollector) openSpoolLocked() {
 	c.spoolAttempt = true
 	buffered := c.preSpool
 	c.preSpool = nil
+	clearPendingOffsets := func(written int) {
+		for i := range c.pendingOrder {
+			if c.pendingOrder[i].preSpoolOff >= 0 && c.pendingOrder[i].preSpoolOff < written {
+				c.pendingOrder[i].spooled = true
+			}
+			c.pendingOrder[i].preSpoolOff = -1
+		}
+	}
 	if c.ws == nil {
+		clearPendingOffsets(0)
 		return
 	}
 	f, rel, err := c.ws.CreateSpoolFile(c.chatID, c.callID)
 	if err != nil {
 		c.spoolErr = err
+		clearPendingOffsets(0)
 		return
 	}
 	c.spoolFile = f
 	c.spoolPath = rel
 
-	c.writeSpoolLocked(buffered)
+	written := c.writeSpoolLocked(buffered)
+	clearPendingOffsets(written)
 
 	// If Close() already ran (e.g., final Snapshot requested a tighter limit),
 	// close the newly created spool FD immediately after flushing.
@@ -261,20 +305,20 @@ func (c *outputCollector) openSpoolLocked() {
 	}
 }
 
-func (c *outputCollector) writeSpoolLocked(p []byte) {
+func (c *outputCollector) writeSpoolLocked(p []byte) int {
 	if len(p) == 0 {
-		return
+		return 0
 	}
 	if c.spoolFile == nil {
 		if c.spoolErr == nil && c.spoolWritten >= c.maxSpoolBytes {
 			c.spoolCapped = true
 		}
-		return
+		return 0
 	}
 	remaining := c.maxSpoolBytes - c.spoolWritten
 	if remaining <= 0 {
 		c.spoolCapped = true
-		return
+		return 0
 	}
 	toWrite := p
 	capped := false
@@ -291,11 +335,12 @@ func (c *outputCollector) writeSpoolLocked(p []byte) {
 		}
 		_ = c.spoolFile.Close()
 		c.spoolFile = nil
-		return
+		return n
 	}
 	if capped {
 		c.spoolCapped = true
 	}
+	return n
 }
 
 // spoolNoticeLocked returns the honest spoolPath (empty if none of this poll's

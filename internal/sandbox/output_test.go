@@ -357,6 +357,42 @@ func TestOutputCollectorSnapshotLimitsAndCloseSemantics(t *testing.T) {
 			t.Fatalf("expected spool unavailable (not cap reached), got %q", stdout)
 		}
 	})
+
+	t.Run("max inline 4-byte runes plus incomplete trailing byte fits live poll without spooling", func(t *testing.T) {
+		ws := openOutputTestWorkspace(t)
+		c := newOutputCollector(ws, "oc_max4", "call_max4", 0, 1024*1024)
+		defer c.Close()
+
+		full := strings.Repeat("🚀", 16000)
+		c.WriteStdout([]byte(full))
+		c.WriteStdout([]byte{0xf0})
+
+		stdout, _, truncated, spoolPath := c.Snapshot(16000, false)
+		if truncated || spoolPath != "" || stdout != full {
+			t.Fatalf("live poll at 16000 4-byte runes + trailing byte failed: len=%d trunc=%v sp=%q", len(stdout), truncated, spoolPath)
+		}
+		spoolDisk := filepath.Join(ws.RootDir(), "chats", "oc_max4", ".tmp", "tool_call_max4.txt")
+		if _, err := os.Stat(spoolDisk); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected no spool file at exact inline boundary, stat err=%v", err)
+		}
+	})
+
+	t.Run("carried already-spooled pending UTF-8 bytes keep spoolPath on later truncated poll", func(t *testing.T) {
+		ws := openOutputTestWorkspace(t)
+		c := newOutputCollector(ws, "oc_carrysp", "call_carrysp", 100, 4096)
+
+		c.WriteStdout(append(bytes.Repeat([]byte("A"), 101), 0xe2, 0x82))
+		out1, _, trunc1, sp1 := c.Snapshot(200, false)
+		if trunc1 || sp1 != "" || len(out1) != 101 {
+			t.Fatalf("poll 1 unexpected: len=%d trunc=%v sp=%q", len(out1), trunc1, sp1)
+		}
+
+		c.Close()
+		_, _, trunc2, sp2 := c.Snapshot(1, true)
+		if !trunc2 || sp2 != ".tmp/tool_call_carrysp.txt" {
+			t.Fatalf("poll 2 expected truncated with spoolPath, got trunc=%v sp=%q", trunc2, sp2)
+		}
+	})
 }
 
 func TestOutputCollectorConcurrentWriteSnapshotClose(t *testing.T) {
