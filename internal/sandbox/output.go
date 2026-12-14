@@ -93,6 +93,14 @@ func (c *outputCollector) SpoolErr() error {
 	return c.spoolErr
 }
 
+// HasUnread reports whether at least one complete rune of unread stdout or
+// stderr is ready for a live (non-final) Snapshot.
+func (c *outputCollector) HasUnread() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.stdout.snapshotRunes(false)+c.stderr.snapshotRunes(false) > 0
+}
+
 func (c *outputCollector) writeStream(isStdout bool, p []byte) {
 	if len(p) == 0 {
 		return
