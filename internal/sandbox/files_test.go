@@ -965,6 +965,66 @@ func TestSeedFileIfMissing(t *testing.T) {
 	}
 }
 
+func TestSeedNamedFallbackLinksPinnedInode(t *testing.T) {
+	w := newTestWorkspace(t)
+	rootDir, err := w.root.OpenFile(".", os.O_RDONLY|syscall.O_DIRECTORY, 0)
+	if err != nil {
+		t.Fatalf("open rootDir: %v", err)
+	}
+	defer rootDir.Close()
+
+	// Normal fallback seed creates the file and cleans up staging entry.
+	created, err := seedNamedFallback(w.root, rootDir, "AGENTS.md", strings.NewReader("# Fallback\n"), 1024)
+	if err != nil || !created {
+		t.Fatalf("seedNamedFallback first = (%v, %v), want (true, nil)", created, err)
+	}
+	got, err := os.ReadFile(filepath.Join(w.RootDir(), "AGENTS.md"))
+	if err != nil || string(got) != "# Fallback\n" {
+		t.Fatalf("AGENTS.md = %q (err=%v)", string(got), err)
+	}
+
+	// Second seed returns (false, nil) without overwriting.
+	created, err = seedNamedFallback(w.root, rootDir, "AGENTS.md", strings.NewReader("overwrite"), 1024)
+	if err != nil || created {
+		t.Fatalf("seedNamedFallback second = (%v, %v), want (false, nil)", created, err)
+	}
+
+	// Concurrent replacement of the staging entry mid-stream must NOT publish
+	// the replacement file under the target name.
+	swapped := false
+	swapReader := readerFunc(func(p []byte) (int, error) {
+		if !swapped {
+			swapped = true
+			entries, err := os.ReadDir(w.RootDir())
+			if err != nil {
+				return 0, err
+			}
+			for _, e := range entries {
+				if strings.HasPrefix(e.Name(), ".tmp-upload-") {
+					staged := filepath.Join(w.RootDir(), e.Name())
+					if err := os.Remove(staged); err != nil {
+						return 0, err
+					}
+					if err := os.WriteFile(staged, []byte("attacker-content"), 0o644); err != nil {
+						return 0, err
+					}
+				}
+			}
+			n := copy(p, []byte("template-content"))
+			return n, io.EOF
+		}
+		return 0, io.EOF
+	})
+
+	created, err = seedNamedFallback(w.root, rootDir, "REPLACED.md", swapReader, 1024)
+	if err == nil || created {
+		t.Fatalf("seedNamedFallback(replaced staging) = (%v, %v), want (false, error)", created, err)
+	}
+	if _, statErr := os.Lstat(filepath.Join(w.RootDir(), "REPLACED.md")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("REPLACED.md should not exist after staging replacement, err=%v", statErr)
+	}
+}
+
 type readerFunc func([]byte) (int, error)
 
 func (f readerFunc) Read(p []byte) (int, error) { return f(p) }

@@ -239,18 +239,6 @@ func (s *Server) handleExecInput(w http.ResponseWriter, r *http.Request) {
 		s.writeMappedError(w, r, err)
 		return
 	}
-	if err := protocol.ValidateChatID(req.ChatID); err != nil {
-		s.writeMappedError(w, r, fmt.Errorf("%w: %v", ErrInvalidRequest, err))
-		return
-	}
-	if err := protocol.ValidateSessionID(req.SessionID); err != nil {
-		s.writeMappedError(w, r, fmt.Errorf("%w: %v", ErrInvalidRequest, err))
-		return
-	}
-	if err := s.ws.EnsureChatDirs(req.ChatID); err != nil {
-		s.writeMappedError(w, r, err)
-		return
-	}
 	resp, err := s.runner.ExecInput(r.Context(), req)
 	if err != nil {
 		s.writeMappedError(w, r, err)
@@ -265,18 +253,6 @@ func (s *Server) handleExecKill(w http.ResponseWriter, r *http.Request) {
 	}
 	var req protocol.ExecKillRequest
 	if err := s.decodeJSONBody(r, &req); err != nil {
-		s.writeMappedError(w, r, err)
-		return
-	}
-	if err := protocol.ValidateChatID(req.ChatID); err != nil {
-		s.writeMappedError(w, r, fmt.Errorf("%w: %v", ErrInvalidRequest, err))
-		return
-	}
-	if err := protocol.ValidateSessionID(req.SessionID); err != nil {
-		s.writeMappedError(w, r, fmt.Errorf("%w: %v", ErrInvalidRequest, err))
-		return
-	}
-	if err := s.ws.EnsureChatDirs(req.ChatID); err != nil {
 		s.writeMappedError(w, r, err)
 		return
 	}

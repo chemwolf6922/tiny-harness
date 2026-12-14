@@ -653,15 +653,26 @@ func (w *Workspace) SeedFileIfMissing(name string, r io.Reader, maxBytes int64) 
 		return false, mapRootError(tmpErr)
 	}
 
-	tmpFile, tmpName, err := createTempFile(w.root)
+	return seedNamedFallback(w.root, rootDir, name, r, maxBytes)
+}
+
+func seedNamedFallback(root *os.Root, rootDir *os.File, name string, r io.Reader, maxBytes int64) (bool, error) {
+	tmpFile, tmpName, err := createTempFile(root)
 	if err != nil {
 		return false, err
 	}
+	fdInfo, statErr := tmpFile.Stat()
 	defer func() {
 		if tmpFile != nil {
 			_ = tmpFile.Close()
 		}
-		_ = w.root.Remove(tmpName)
+		if statErr == nil {
+			if entryInfo, err := root.Lstat(tmpName); err == nil && os.SameFile(fdInfo, entryInfo) {
+				_ = root.Remove(tmpName)
+			}
+		} else {
+			_ = root.Remove(tmpName)
+		}
 	}()
 
 	if _, err := CopyBounded(tmpFile, r, maxBytes); err != nil {
@@ -670,8 +681,12 @@ func (w *Workspace) SeedFileIfMissing(name string, r io.Reader, maxBytes int64) 
 	if err := tmpFile.Sync(); err != nil {
 		return false, fmt.Errorf("sync seed file: %w", err)
 	}
-	if err := w.root.Link(tmpName, name); err != nil {
-		if errors.Is(err, os.ErrExist) {
+
+	// Link the pinned tmpFile descriptor rather than the mutable staging
+	// pathname so concurrent replacement of tmpName can never publish
+	// unrelated content under name.
+	if err := linkFDIntoDir(tmpFile, rootDir, name); err != nil {
+		if errors.Is(err, syscall.EEXIST) {
 			return false, nil
 		}
 		return false, mapRootError(err)

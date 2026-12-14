@@ -487,6 +487,82 @@ func TestServerCanceledContextReturns503(t *testing.T) {
 	}
 }
 
+func TestServerSessionControlUnaffectedByMutatedChatDirs(t *testing.T) {
+	_, _, srv := newTestServer(t, nil, WithAllowSelf(true))
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	postJSON := func(path string, payload any) (int, []byte) {
+		t.Helper()
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		resp, err := http.Post(ts.URL+path, "application/json", bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("POST %s: %v", path, err)
+		}
+		defer resp.Body.Close()
+		b, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("read body: %v", err)
+		}
+		return resp.StatusCode, b
+	}
+
+	// Start an interactive session that replaces inbox with a regular file.
+	status, body := postJSON("/v1/exec", protocol.ExecRequest{
+		ChatID:  "c1",
+		CallID:  "mutate1",
+		Cmd:     "rmdir inbox && printf blocking > inbox && while IFS= read -r line; do printf 'GOT:%s\\n' \"$line\"; done",
+		YieldMs: 150,
+	})
+	if status != http.StatusOK {
+		t.Fatalf("POST /v1/exec status = %d, want 200 (body=%s)", status, string(body))
+	}
+	var live protocol.ExecResponse
+	if err := json.Unmarshal(body, &live); err != nil {
+		t.Fatalf("decode ExecResponse: %v", err)
+	}
+	if !live.Running || live.SessionID == "" {
+		t.Fatalf("expected running session, got %+v", live)
+	}
+
+	// /v1/exec/input must still succeed even though inbox is now a regular file.
+	status, body = postJSON("/v1/exec/input", protocol.ExecInputRequest{
+		ChatID:    "c1",
+		SessionID: live.SessionID,
+		Input:     "ping\n",
+		YieldMs:   200,
+	})
+	if status != http.StatusOK {
+		t.Fatalf("POST /v1/exec/input status = %d, want 200 (body=%s)", status, string(body))
+	}
+	var inResp protocol.ExecResponse
+	if err := json.Unmarshal(body, &inResp); err != nil {
+		t.Fatalf("decode input ExecResponse: %v", err)
+	}
+	if !inResp.Running || !strings.Contains(inResp.Stdout, "GOT:ping\n") {
+		t.Errorf("unexpected input ExecResponse: %+v", inResp)
+	}
+
+	// /v1/exec/kill must still terminate the session cleanly.
+	status, body = postJSON("/v1/exec/kill", protocol.ExecKillRequest{
+		ChatID:    "c1",
+		SessionID: live.SessionID,
+	})
+	if status != http.StatusOK {
+		t.Fatalf("POST /v1/exec/kill status = %d, want 200 (body=%s)", status, string(body))
+	}
+	var killResp protocol.ExecResponse
+	if err := json.Unmarshal(body, &killResp); err != nil {
+		t.Fatalf("decode kill ExecResponse: %v", err)
+	}
+	if killResp.Running || killResp.ExitCode == nil {
+		t.Errorf("expected exited response after kill, got %+v", killResp)
+	}
+}
+
 func TestServerFilesUploadDownloadAndBoundaries(t *testing.T) {
 	ws, _, srv := newTestServer(t, nil, WithAllowSelf(true))
 	srv.maxUploadBytes = 16
