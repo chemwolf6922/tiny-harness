@@ -275,6 +275,88 @@ func TestOutputCollectorSnapshotLimitsAndCloseSemantics(t *testing.T) {
 			t.Fatalf("expected honest unavailable notice, got %q", stdout)
 		}
 	})
+
+	t.Run("split multibyte rune at inline limit does not prematurely spool", func(t *testing.T) {
+		ws := openOutputTestWorkspace(t)
+		c := newOutputCollector(ws, "oc_split1", "call_split1", 1, 4096)
+
+		c.WriteStdout([]byte{0xe2, 0x82})
+		c.WriteStdout([]byte{0xac})
+		c.Close()
+
+		stdout, _, truncated, spoolPath := c.Snapshot(1, true)
+		if stdout != "€" || truncated || spoolPath != "" {
+			t.Fatalf("got stdout=%q trunc=%v sp=%q, want single rune without spool", stdout, truncated, spoolPath)
+		}
+		spoolDisk := filepath.Join(ws.RootDir(), "chats", "oc_split1", ".tmp", "tool_call_split1.txt")
+		if _, err := os.Stat(spoolDisk); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected no spool file for 1-rune completed UTF-8 output, stat err=%v", err)
+		}
+	})
+
+	t.Run("carried pending UTF-8 across live poll preserves cross-stream arrival order", func(t *testing.T) {
+		ws := openOutputTestWorkspace(t)
+		c := newOutputCollector(ws, "oc_ord", "call_ord", 10, 4096)
+
+		// stderr E2 arrives before stdout F0, followed by a live poll that carries both.
+		c.WriteStderr([]byte{0xe2})
+		c.WriteStdout([]byte{0xf0})
+		out1, err1, trunc1, _ := c.Snapshot(10, false)
+		if out1 != "" || err1 != "" || trunc1 {
+			t.Fatalf("poll 1 unexpected: out=%q err=%q trunc=%v", out1, err1, trunc1)
+		}
+
+		// Complete both runes and overflow inline limit to trigger lazy spooling.
+		c.WriteStderr([]byte{0x82, 0xac})
+		c.WriteStdout([]byte{0x9f, 0x9a, 0x80})
+		c.WriteStdout([]byte("0123456789ABCDEF"))
+		c.Close()
+
+		_, _, truncated, spoolPath := c.Snapshot(10, true)
+		if !truncated || spoolPath != ".tmp/tool_call_ord.txt" {
+			t.Fatalf("expected spool after overflow, got trunc=%v sp=%q", truncated, spoolPath)
+		}
+		spoolDisk := filepath.Join(ws.RootDir(), "chats", "oc_ord", ".tmp", "tool_call_ord.txt")
+		gotDisk, err := os.ReadFile(spoolDisk)
+		if err != nil {
+			t.Fatalf("ReadFile spool: %v", err)
+		}
+		want := append([]byte{0xe2, 0xf0, 0x82, 0xac, 0x9f, 0x9a, 0x80}, []byte("0123456789ABCDEF")...)
+		if !bytes.Equal(gotDisk, want) {
+			t.Fatalf("spool bytes=%x, want %x", gotDisk, want)
+		}
+	})
+
+	t.Run("oversized first spool write failure reports spool unavailable instead of cap reached", func(t *testing.T) {
+		c := newOutputCollector(nil, "oc_ioerr", "call_ioerr", 100, 10)
+		// Attach a read-only file descriptor so Write fails immediately with EBADF (0 bytes written).
+		roPath := filepath.Join(t.TempDir(), "ro.txt")
+		if err := os.WriteFile(roPath, nil, 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		roFile, err := os.Open(roPath)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		c.spoolAttempt = true
+		c.spoolFile = roFile
+		c.spoolPath = ".tmp/tool_call_ioerr.txt"
+
+		// Write exceeds maxSpoolBytes=10, and the underlying Write fails with 0 bytes written.
+		c.WriteStdout(bytes.Repeat([]byte("X"), 300))
+		c.Close()
+
+		if c.SpoolErr() == nil {
+			t.Fatalf("expected non-nil SpoolErr")
+		}
+		stdout, _, truncated, spoolPath := c.Snapshot(100, true)
+		if !truncated || spoolPath != "" {
+			t.Fatalf("expected truncated with empty spoolPath on 0-byte write error, got trunc=%v sp=%q", truncated, spoolPath)
+		}
+		if !strings.Contains(stdout, "spool unavailable") || strings.Contains(stdout, "spool cap reached") {
+			t.Fatalf("expected spool unavailable (not cap reached), got %q", stdout)
+		}
+	})
 }
 
 func TestOutputCollectorConcurrentWriteSnapshotClose(t *testing.T) {

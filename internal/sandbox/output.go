@@ -11,6 +11,11 @@ import (
 
 const streamKeepBytes = protocol.MaxInlineChars * utf8.UTFMax // 64 KiB per stream
 
+type pendingByte struct {
+	isStdout bool
+	b        byte
+}
+
 // outputCollector captures stdout and stderr for a single command/session with
 // strictly bounded memory, lazy B-side spooling to .tmp/tool_<call_id>.txt
 // clamped to maxSpoolBytes, and UTF-8-safe head+tail preview rendering.
@@ -33,7 +38,8 @@ type outputCollector struct {
 	closed           bool
 	stdout           streamCapture
 	stderr           streamCapture
-	preSpool         []byte // arrival-ordered raw bytes for current unread interval before spool opens
+	preSpool         []byte        // arrival-ordered raw bytes for current unread interval before spool opens
+	pendingOrder     []pendingByte // arrival-ordered incomplete trailing UTF-8 bytes across both streams
 	spoolAttempt     bool
 	spoolFile        *os.File
 	spoolPath        string
@@ -104,6 +110,7 @@ func (c *outputCollector) writeStream(isStdout bool, p []byte) {
 	}
 
 	s.append(p)
+	c.updatePendingOrderLocked(isStdout, p, s.pendingLen)
 
 	if c.spoolAttempt {
 		c.writeSpoolLocked(p)
@@ -111,7 +118,10 @@ func (c *outputCollector) writeStream(isStdout bool, p []byte) {
 	}
 
 	c.preSpool = append(c.preSpool, p...)
-	if c.stdout.finalTotalRunes()+c.stderr.finalTotalRunes() > int64(c.inlineLimitRunes) {
+	// Count only completed runes during streaming so a split multibyte UTF-8
+	// sequence does not prematurely open a spool file; final Snapshot still
+	// accounts for any genuinely dangling EOF bytes.
+	if c.stdout.totalRunes+c.stderr.totalRunes > int64(c.inlineLimitRunes) {
 		c.openSpoolLocked()
 	}
 }
@@ -157,18 +167,50 @@ func (c *outputCollector) Snapshot(maxInlineChars int, final bool) (stdout, stde
 	return stdout, stderr, truncated, spoolPath
 }
 
+func (c *outputCollector) updatePendingOrderLocked(isStdout bool, p []byte, newPending int) {
+	oldCount := 0
+	for _, pb := range c.pendingOrder {
+		if pb.isStdout == isStdout {
+			oldCount++
+		}
+	}
+	keepOld := 0
+	if newPending > len(p) {
+		keepOld = newPending - len(p)
+	}
+	dropOld := max(oldCount-keepOld, 0)
+
+	if dropOld > 0 {
+		out := c.pendingOrder[:0]
+		for _, pb := range c.pendingOrder {
+			if pb.isStdout == isStdout && dropOld > 0 {
+				dropOld--
+				continue
+			}
+			out = append(out, pb)
+		}
+		c.pendingOrder = out
+	}
+
+	addFromP := min(len(p), newPending)
+	for _, b := range p[len(p)-addFromP:] {
+		c.pendingOrder = append(c.pendingOrder, pendingByte{isStdout: isStdout, b: b})
+	}
+}
+
 func (c *outputCollector) resetPollLocked(final bool) {
 	c.stdout.resetAfterSnapshot(final)
 	c.stderr.resetAfterSnapshot(final)
 	c.pollSpooledBytes = 0
+	if final {
+		c.pendingOrder = c.pendingOrder[:0]
+	}
 	if !c.spoolAttempt {
 		c.preSpool = nil
-		if !final {
-			if len(c.stdout.raw) > 0 {
-				c.preSpool = append(c.preSpool, c.stdout.raw...)
-			}
-			if len(c.stderr.raw) > 0 {
-				c.preSpool = append(c.preSpool, c.stderr.raw...)
+		if !final && len(c.pendingOrder) > 0 {
+			c.preSpool = make([]byte, len(c.pendingOrder))
+			for i, pb := range c.pendingOrder {
+				c.preSpool[i] = pb.b
 			}
 		}
 	}
@@ -224,7 +266,7 @@ func (c *outputCollector) writeSpoolLocked(p []byte) {
 		return
 	}
 	if c.spoolFile == nil {
-		if c.spoolWritten >= c.maxSpoolBytes {
+		if c.spoolErr == nil && c.spoolWritten >= c.maxSpoolBytes {
 			c.spoolCapped = true
 		}
 		return
@@ -235,9 +277,10 @@ func (c *outputCollector) writeSpoolLocked(p []byte) {
 		return
 	}
 	toWrite := p
+	capped := false
 	if int64(len(toWrite)) > remaining {
 		toWrite = toWrite[:remaining]
-		c.spoolCapped = true
+		capped = true
 	}
 	n, err := c.spoolFile.Write(toWrite)
 	c.spoolWritten += int64(n)
@@ -248,6 +291,10 @@ func (c *outputCollector) writeSpoolLocked(p []byte) {
 		}
 		_ = c.spoolFile.Close()
 		c.spoolFile = nil
+		return
+	}
+	if capped {
+		c.spoolCapped = true
 	}
 }
 
@@ -255,11 +302,11 @@ func (c *outputCollector) writeSpoolLocked(p []byte) {
 // bytes were written to disk) and the marker detail string.
 func (c *outputCollector) spoolNoticeLocked() (spoolPath string, detail string) {
 	if c.spoolPath == "" || c.pollSpooledBytes == 0 {
-		if c.spoolCapped {
-			return "", "; spool cap reached"
-		}
 		if c.spoolErr != nil {
 			return "", "; spool unavailable"
+		}
+		if c.spoolCapped {
+			return "", "; spool cap reached"
 		}
 		return "", ""
 	}
