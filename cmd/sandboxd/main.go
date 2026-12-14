@@ -142,10 +142,17 @@ func runDaemonWithListen(ctx context.Context, cfg daemonConfig, listen func(cont
 	serverCtx, cancelServer := context.WithCancel(ctx)
 	defer cancelServer()
 
-	var activeHandlers sync.WaitGroup
+	var gate handlerGate
 	trackedHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		activeHandlers.Add(1)
-		defer activeHandlers.Done()
+		if !gate.Enter() {
+			w.Header().Set("Connection", "close")
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":"server shutting down","code":"service_unavailable"}` + "\n"))
+			return
+		}
+		defer gate.Leave()
 		rpcSrv.ServeHTTP(w, r)
 	})
 
@@ -176,11 +183,13 @@ func runDaemonWithListen(ctx context.Context, cfg daemonConfig, listen func(cont
 
 	select {
 	case err := <-serveErr:
+		gate.Close()
 		cancelServer()
 		_ = httpSrv.Close()
-		activeHandlers.Wait()
+		gate.Wait()
 		return err
 	case <-ctx.Done():
+		gate.Close()
 		cancelServer()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), defaultShutdownTimeout)
 		defer cancel()
@@ -188,15 +197,45 @@ func runDaemonWithListen(ctx context.Context, cfg daemonConfig, listen func(cont
 		if shutdownErr != nil {
 			_ = httpSrv.Close()
 		}
-		// Wait for Serve and all in-flight handlers (including file upload
-		// cleanup) to finish before closing runner and workspace.
+		// Wait for Serve and all admitted in-flight handlers (including file
+		// upload cleanup) to finish before closing runner and workspace.
 		srvErr := <-serveErr
-		activeHandlers.Wait()
+		gate.Wait()
 		if shutdownErr != nil {
 			return fmt.Errorf("shutdown http server: %w", shutdownErr)
 		}
 		return srvErr
 	}
+}
+
+type handlerGate struct {
+	mu      sync.Mutex
+	closing bool
+	wg      sync.WaitGroup
+}
+
+func (g *handlerGate) Enter() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.closing {
+		return false
+	}
+	g.wg.Add(1)
+	return true
+}
+
+func (g *handlerGate) Leave() {
+	g.wg.Done()
+}
+
+func (g *handlerGate) Close() {
+	g.mu.Lock()
+	g.closing = true
+	g.mu.Unlock()
+}
+
+func (g *handlerGate) Wait() {
+	g.wg.Wait()
 }
 
 func seedAgentsMD(ws *sandbox.Workspace, srcPath string) error {

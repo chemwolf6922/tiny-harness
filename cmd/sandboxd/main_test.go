@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -422,5 +423,52 @@ func TestRunHealthcheckFailures(t *testing.T) {
 	defer tsBig.Close()
 	if err := runHealthcheck(context.Background(), []string{"-addr", tsBig.Listener.Addr().String()}, io.Discard); err == nil || !strings.Contains(err.Error(), "size limit exceeded") {
 		t.Errorf("oversized healthcheck err = %v, want size limit exceeded", err)
+	}
+}
+
+func TestHandlerGateBlocksAdmissionAfterClose(t *testing.T) {
+	var gate handlerGate
+
+	if !gate.Enter() {
+		t.Fatal("initial Enter() = false, want true")
+	}
+
+	gate.Close()
+
+	if gate.Enter() {
+		t.Fatal("Enter() after Close() = true, want false")
+	}
+
+	waitDone := make(chan struct{})
+	go func() {
+		gate.Wait()
+		close(waitDone)
+	}()
+
+	select {
+	case <-waitDone:
+		t.Fatal("Wait() returned while admitted handler was still active")
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	// Concurrent post-Close admissions must all be rejected without racing Wait().
+	var racers sync.WaitGroup
+	for range 16 {
+		racers.Add(1)
+		go func() {
+			defer racers.Done()
+			if gate.Enter() {
+				t.Errorf("concurrent Enter() after Close() returned true")
+				gate.Leave()
+			}
+		}()
+	}
+	racers.Wait()
+
+	gate.Leave()
+	select {
+	case <-waitDone:
+	case <-time.After(time.Second):
+		t.Fatal("Wait() did not return after active handler called Leave()")
 	}
 }
