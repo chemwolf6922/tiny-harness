@@ -402,12 +402,12 @@ func commitNamedUpload(parentRoot *os.Root, base string, r io.Reader, maxBytes i
 	if err != nil {
 		return 0, err
 	}
-	committed := false
+	removeTmp := true
 	defer func() {
 		if tmpFile != nil {
 			_ = tmpFile.Close()
 		}
-		if !committed {
+		if removeTmp {
 			_ = parentRoot.Remove(tmpName)
 		}
 	}()
@@ -419,19 +419,37 @@ func commitNamedUpload(parentRoot *os.Root, base string, r io.Reader, maxBytes i
 	if err := tmpFile.Sync(); err != nil {
 		return 0, fmt.Errorf("sync temp file: %w", err)
 	}
+
+	if err := checkUploadTarget(parentRoot, base); err != nil {
+		return 0, err
+	}
+
+	// Keep tmpFile open through Rename so its inode stays pinned and verify
+	// the staging entry still points to our synced inode before committing.
+	fdInfo, err := tmpFile.Stat()
+	if err != nil {
+		return 0, fmt.Errorf("stat temp file: %w", err)
+	}
+	entryInfo, err := parentRoot.Lstat(tmpName)
+	if err != nil {
+		removeTmp = false
+		return 0, fmt.Errorf("lstat temp file: %w", mapRootError(err))
+	}
+	if !os.SameFile(fdInfo, entryInfo) {
+		removeTmp = false
+		return 0, errors.New("staging file replaced before commit")
+	}
+
+	if err := parentRoot.Rename(tmpName, base); err != nil {
+		return 0, mapRootError(err)
+	}
+	removeTmp = false
+
 	if err := tmpFile.Close(); err != nil {
 		tmpFile = nil
 		return 0, fmt.Errorf("close temp file: %w", err)
 	}
 	tmpFile = nil
-
-	if err := checkUploadTarget(parentRoot, base); err != nil {
-		return 0, err
-	}
-	if err := parentRoot.Rename(tmpName, base); err != nil {
-		return 0, mapRootError(err)
-	}
-	committed = true
 	return written, nil
 }
 

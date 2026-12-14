@@ -847,6 +847,69 @@ func TestIsPathEscapeErrorIgnoresFilename(t *testing.T) {
 	}
 }
 
+func TestCommitNamedUploadDetectsStagingReplacement(t *testing.T) {
+	w := newTestWorkspace(t)
+	if err := w.EnsureChatDirs("c1"); err != nil {
+		t.Fatalf("EnsureChatDirs: %v", err)
+	}
+	inboxDir := filepath.Join(w.RootDir(), "chats", "c1", "inbox")
+	parentRoot, err := w.root.OpenRoot("chats/c1/inbox")
+	if err != nil {
+		t.Fatalf("OpenRoot inbox: %v", err)
+	}
+	defer parentRoot.Close()
+
+	// Seed existing destination file.
+	destPath := filepath.Join(inboxDir, "doc.txt")
+	if err := os.WriteFile(destPath, []byte("original"), 0o644); err != nil {
+		t.Fatalf("seed doc.txt: %v", err)
+	}
+
+	// Custom reader replaces the staged .tmp-upload-* file with a FIFO mid-stream.
+	swapped := false
+	swapReader := readerFunc(func(p []byte) (int, error) {
+		if !swapped {
+			swapped = true
+			entries, err := os.ReadDir(inboxDir)
+			if err != nil {
+				return 0, err
+			}
+			for _, e := range entries {
+				if strings.HasPrefix(e.Name(), ".tmp-upload-") {
+					staged := filepath.Join(inboxDir, e.Name())
+					if err := os.Remove(staged); err != nil {
+						return 0, err
+					}
+					if err := syscall.Mkfifo(staged, 0o600); err != nil {
+						return 0, err
+					}
+				}
+			}
+			n := copy(p, []byte("payload"))
+			return n, io.EOF
+		}
+		return 0, io.EOF
+	})
+
+	if _, err := commitNamedUpload(parentRoot, "doc.txt", swapReader, 1024); err == nil {
+		t.Fatal("commitNamedUpload expected error when staging entry was replaced with FIFO, got nil")
+	}
+
+	// Original destination file must remain intact and NOT replaced by the FIFO.
+	fi, err := os.Lstat(destPath)
+	if err != nil || !fi.Mode().IsRegular() {
+		t.Fatalf("destPath mode corrupted: fi=%v err=%v", fi, err)
+	}
+	data, err := os.ReadFile(destPath)
+	if err != nil || string(data) != "original" {
+		t.Errorf("destPath content = %q (err=%v), want original", string(data), err)
+	}
+}
+
+type readerFunc func([]byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
+
 type errReader struct {
 	err error
 }
