@@ -398,6 +398,9 @@ func (r *Runner) ExecInput(ctx context.Context, req protocol.ExecInputRequest) (
 				case <-s.done:
 					return r.finishExitedResponse(s, maxInline), nil
 				case <-ctx.Done():
+					// Restore output readiness notification for any concurrent
+					// waiter since this canceled poll did not consume output.
+					s.notifyOutput()
 					return nil, ctx.Err()
 				case <-cTimer.C:
 				}
@@ -830,9 +833,15 @@ func (s *execSession) monitor(drainDone <-chan struct{}) {
 		}
 	}
 
-	// Mark exited BEFORE reaping via cmd.Wait() so no concurrent timeout or
-	// kill can ever signal a recycled PID/PGID or flip TimedOut after exit.
+	// Terminate any remaining background children in this process group (e.g.
+	// `sleep 60 >/dev/null 2>&1 & echo done`) while the unreaped leader still
+	// pins the PGID, then mark exited BEFORE reaping via cmd.Wait() so no
+	// concurrent timeout or kill can signal a recycled PID/PGID or flip
+	// TimedOut after exit.
 	s.stateMu.Lock()
+	if !s.leaderReaped && s.pgid > 0 {
+		_ = syscall.Kill(-s.pgid, syscall.SIGKILL)
+	}
 	s.leaderReaped = true
 	s.exited = true
 	timer := s.timeoutTimer
