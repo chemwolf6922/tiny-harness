@@ -1102,3 +1102,157 @@ func TestExecInputPollWakesOnUnreadOutput(t *testing.T) {
 		t.Fatalf("ExecKill: %v", err)
 	}
 }
+
+func TestExecInputBlockedWriteCancelDeadlineAndRecovery(t *testing.T) {
+	t.Parallel()
+	ws, r := newTestRunner(t)
+
+	if err := ws.EnsureChatDirs("oc_blk"); err != nil {
+		t.Fatalf("EnsureChatDirs: %v", err)
+	}
+	goFile := filepath.Join(ws.RootDir(), "chats", "oc_blk", "go")
+
+	// Child does not read stdin until the trigger file exists, then runs cat.
+	s, err := r.Exec(context.Background(), protocol.ExecRequest{
+		ChatID:  "oc_blk",
+		CallID:  "call_blk",
+		Cmd:     fmt.Sprintf(`while [ ! -f %q ]; do sleep 0.02; done; cat`, goFile),
+		YieldMs: 60,
+	})
+	if err != nil || !s.Running {
+		t.Fatalf("start non-reading child: resp=%+v err=%v", s, err)
+	}
+
+	// 512 KiB exceeds Linux's 64 KiB pipe buffer, so Writer 1 deterministically
+	// blocks inside f.Write while holding writeSem.
+	bigPayload := strings.Repeat("x", 512*1024)
+	writeCtx, cancelWrite := context.WithCancel(context.Background())
+	writer1Err := make(chan error, 1)
+	go func() {
+		_, err := r.ExecInput(writeCtx, protocol.ExecInputRequest{
+			ChatID:    "oc_blk",
+			SessionID: s.SessionID,
+			Input:     bigPayload,
+			YieldMs:   5000,
+		})
+		writer1Err <- err
+	}()
+
+	// Wait until Writer 1 has acquired writeSem and is blocked writing the pipe.
+	r.mu.Lock()
+	sess := r.sessions[s.SessionID]
+	r.mu.Unlock()
+	if sess == nil {
+		t.Fatalf("session %s missing from runner", s.SessionID)
+	}
+	acquiredDeadline := time.Now().Add(2 * time.Second)
+	for len(sess.writeSem) != 0 {
+		if time.Now().After(acquiredDeadline) {
+			t.Fatalf("timed out waiting for Writer 1 to acquire writeSem")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Competing queued CloseStdin must hit its yield deadline promptly and must
+	// NOT close stdin after its deadline expires.
+	queuedStart := time.Now()
+	_, err = r.ExecInput(context.Background(), protocol.ExecInputRequest{
+		ChatID:     "oc_blk",
+		SessionID:  s.SessionID,
+		CloseStdin: true,
+		YieldMs:    80,
+	})
+	if !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("queued CloseStdin: expected os.ErrDeadlineExceeded, got %v", err)
+	}
+	if time.Since(queuedStart) > 1*time.Second {
+		t.Fatalf("queued CloseStdin took %v, expected prompt deadline", time.Since(queuedStart))
+	}
+
+	// Cancelling Writer 1 must unblock f.Write promptly and restore write deadline.
+	cancelStart := time.Now()
+	cancelWrite()
+	select {
+	case err := <-writer1Err:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Writer 1: expected context.Canceled, got %v", err)
+		}
+		if time.Since(cancelStart) > 1*time.Second {
+			t.Fatalf("Writer 1 cancel took %v, expected prompt unblock", time.Since(cancelStart))
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("Writer 1 did not unblock after cancel")
+	}
+
+	// Unblock child so it drains the pipe, then verify a subsequent write +
+	// CloseStdin succeeds cleanly (stdin was not closed and write deadline was cleared).
+	if err := os.WriteFile(goFile, []byte("1"), 0o644); err != nil {
+		t.Fatalf("create trigger file: %v", err)
+	}
+
+	finalResp, err := r.ExecInput(context.Background(), protocol.ExecInputRequest{
+		ChatID:     "oc_blk",
+		SessionID:  s.SessionID,
+		Input:      "\nAFTER_RECOVERY\n",
+		CloseStdin: true,
+		YieldMs:    3000,
+	})
+	if err != nil {
+		t.Fatalf("recovery ExecInput: %v", err)
+	}
+	if finalResp.Running || finalResp.ExitCode == nil || *finalResp.ExitCode != 0 {
+		t.Fatalf("expected clean exit 0 after recovery, got %+v", finalResp)
+	}
+	if !strings.Contains(finalResp.Stdout, "AFTER_RECOVERY") {
+		t.Fatalf("expected AFTER_RECOVERY in stdout tail, got %q", finalResp.Stdout)
+	}
+}
+
+func TestExecInputStalePollNeverReturnsRunningAfterFinalResponse(t *testing.T) {
+	t.Parallel()
+	_, r := newTestRunner(t)
+
+	s, err := r.Exec(context.Background(), protocol.ExecRequest{
+		ChatID:  "oc_stale",
+		CallID:  "call_stale",
+		Cmd:     `sleep 0.1; echo final-line; exit 3`,
+		YieldMs: 30,
+	})
+	if err != nil || !s.Running {
+		t.Fatalf("start: resp=%+v err=%v", s, err)
+	}
+
+	r.mu.Lock()
+	sess := r.sessions[s.SessionID]
+	r.mu.Unlock()
+	if sess == nil {
+		t.Fatalf("session %s missing", s.SessionID)
+	}
+
+	// Wait for the process to exit and let one ExecInput reap the final response.
+	<-sess.done
+	winner, err := r.ExecInput(context.Background(), protocol.ExecInputRequest{
+		ChatID:    "oc_stale",
+		SessionID: s.SessionID,
+		YieldMs:   1000,
+	})
+	if err != nil {
+		t.Fatalf("winner ExecInput: %v", err)
+	}
+	if winner.Running || winner.ExitCode == nil || *winner.ExitCode != 3 || winner.Stdout != "final-line\n" {
+		t.Fatalf("unexpected winner response: %+v", winner)
+	}
+
+	// A stale poll that held a reference to sess before removal must NOT return
+	// Running:true; liveOrKilledResponse must return terminal status without stealing output.
+	staleResp, err := r.liveOrKilledResponse(context.Background(), sess, protocol.MaxInlineChars)
+	if err != nil {
+		t.Fatalf("stale liveOrKilledResponse: %v", err)
+	}
+	if staleResp.Running || staleResp.SessionID != "" || staleResp.ExitCode == nil || *staleResp.ExitCode != 3 {
+		t.Fatalf("expected terminal status for stale poll, got %+v", staleResp)
+	}
+	if staleResp.Stdout != "" || staleResp.Stderr != "" {
+		t.Fatalf("expected empty output for stale poll, got stdout=%q stderr=%q", staleResp.Stdout, staleResp.Stderr)
+	}
+}

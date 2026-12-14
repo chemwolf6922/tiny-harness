@@ -604,16 +604,17 @@ func (r *Runner) finishExitedResponse(s *execSession, maxInline int) *protocol.E
 	return s.exitStatusWithoutOutput()
 }
 
-// liveOrKilledResponse returns a live snapshot unless ExecKill has already
-// claimed terminal output ownership for s, in which case it waits for exit
-// without consuming unread output reserved for ExecKill.
+// liveOrKilledResponse returns a live snapshot unless terminal output ownership
+// has been claimed (by ExecKill or another finalResponse) or the session has
+// already exited, in which case it returns terminal status instead of a stale
+// Running:true response.
 func (r *Runner) liveOrKilledResponse(ctx context.Context, s *execSession, maxInline int) (*protocol.ExecResponse, error) {
 	if resp := s.tryLiveResponse(maxInline); resp != nil {
 		return resp, nil
 	}
 	select {
 	case <-s.done:
-		return s.exitStatusWithoutOutput(), nil
+		return r.finishExitedResponse(s, maxInline), nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
@@ -642,10 +643,11 @@ type execSession struct {
 	writeSem    chan struct{}
 	stdinClosed bool
 
-	snapMu      sync.Mutex
-	killClaimed bool
+	snapMu          sync.Mutex
+	terminalClaimed bool
 
 	stateMu      sync.Mutex
+	leaderReaped bool
 	exited       bool
 	killed       bool
 	timedOut     bool
@@ -808,30 +810,15 @@ func startSession(
 }
 
 func (s *execSession) monitor(drainDone <-chan struct{}) {
-	var timer *time.Timer
-
 	// Wait for the leader process to exit WITHOUT reaping its PID yet so the
 	// kernel keeps the PID/PGID pinned while pipes/PTY finish draining (and
 	// while any timeout/kill signals remaining members of -pgid).
 	if err := waitProcessNoReap(s.pgid); err != nil {
-		// Fallback if waitid(2) fails (e.g. restrictive seccomp): wait via
-		// cmd.Wait() first so we never mark exited while the child is still
-		// running after closing stdout/stderr.
-		waitErr := s.cmd.Wait()
-		code := exitCodeFromWaitErr(waitErr)
-
-		select {
-		case <-drainDone:
-		case <-s.killCh:
-			s.waitDrainOrForceClose(drainDone)
-		}
-
-		s.stateMu.Lock()
-		s.exitCode = code
-		s.exited = true
-		timer = s.timeoutTimer
-		s.timeoutTimer = nil
-		s.stateMu.Unlock()
+		// Fail closed if waitid(2) is unavailable: terminate the still-pinned
+		// process group before reaping so signaling can never race with PID
+		// reuse, and bound pipe/PTY draining independently.
+		s.killProcessGroup()
+		s.waitDrainOrForceClose(drainDone)
 	} else {
 		// Wait for pipes/PTY to finish draining. If the session was killed or timed
 		// out (or gets killed while a background process holds stdout open), bound
@@ -841,26 +828,27 @@ func (s *execSession) monitor(drainDone <-chan struct{}) {
 		case <-s.killCh:
 			s.waitDrainOrForceClose(drainDone)
 		}
-
-		// Mark exited BEFORE reaping via cmd.Wait() so no concurrent timeout or
-		// kill can signal a recycled PID or flip TimedOut after clean completion.
-		s.stateMu.Lock()
-		s.exited = true
-		timer = s.timeoutTimer
-		s.timeoutTimer = nil
-		s.stateMu.Unlock()
-
-		waitErr := s.cmd.Wait()
-		code := exitCodeFromWaitErr(waitErr)
-
-		s.stateMu.Lock()
-		s.exitCode = code
-		s.stateMu.Unlock()
 	}
+
+	// Mark exited BEFORE reaping via cmd.Wait() so no concurrent timeout or
+	// kill can ever signal a recycled PID/PGID or flip TimedOut after exit.
+	s.stateMu.Lock()
+	s.leaderReaped = true
+	s.exited = true
+	timer := s.timeoutTimer
+	s.timeoutTimer = nil
+	s.stateMu.Unlock()
 
 	if timer != nil {
 		timer.Stop()
 	}
+
+	waitErr := s.cmd.Wait()
+	code := exitCodeFromWaitErr(waitErr)
+
+	s.stateMu.Lock()
+	s.exitCode = code
+	s.stateMu.Unlock()
 
 	s.closeAllFDs()
 	s.collector.Close()
@@ -884,7 +872,7 @@ func (s *execSession) waitDrainOrForceClose(drainDone <-chan struct{}) {
 
 func (s *execSession) triggerTimeout() {
 	s.stateMu.Lock()
-	if s.exited || s.killed {
+	if s.exited || s.killed || s.leaderReaped {
 		s.stateMu.Unlock()
 		return
 	}
@@ -908,9 +896,8 @@ func (s *execSession) killProcessGroup() {
 		return
 	}
 	s.killed = true
-	pgid := s.pgid
-	if pgid > 0 {
-		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+	if !s.leaderReaped && s.pgid > 0 {
+		_ = syscall.Kill(-s.pgid, syscall.SIGKILL)
 	}
 	s.stateMu.Unlock()
 
@@ -1006,15 +993,20 @@ var errSessionExitedDuringWrite = errors.New("session exited during write")
 
 func (s *execSession) claimForKill() {
 	s.snapMu.Lock()
-	s.killClaimed = true
+	s.terminalClaimed = true
 	s.snapMu.Unlock()
 }
 
 func (s *execSession) tryLiveResponse(maxInline int) *protocol.ExecResponse {
 	s.snapMu.Lock()
 	defer s.snapMu.Unlock()
-	if s.killClaimed {
+	if s.terminalClaimed {
 		return nil
+	}
+	select {
+	case <-s.done:
+		return nil
+	default:
 	}
 	return s.liveResponseLocked(maxInline)
 }
@@ -1047,7 +1039,11 @@ func (s *execSession) liveResponseLocked(maxInline int) *protocol.ExecResponse {
 }
 
 func (s *execSession) finalResponse(maxInline int) *protocol.ExecResponse {
+	s.snapMu.Lock()
+	s.terminalClaimed = true
 	stdout, stderr, truncated, spoolPath := s.collector.Snapshot(maxInline, true)
+	s.snapMu.Unlock()
+
 	s.stateMu.Lock()
 	code := s.exitCode
 	timedOut := s.timedOut
