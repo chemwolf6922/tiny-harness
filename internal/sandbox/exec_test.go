@@ -1264,33 +1264,71 @@ func TestExecCleanExitTerminatesBackgroundProcessGroupChild(t *testing.T) {
 	if err := ws.EnsureChatDirs("oc_bg"); err != nil {
 		t.Fatalf("EnsureChatDirs: %v", err)
 	}
-	pidFile := filepath.Join(ws.RootDir(), "chats", "oc_bg", "bg.pid")
 
-	// Background child redirects stdout/stderr to /dev/null so the leader exits
-	// cleanly and pipes reach EOF immediately while the child would otherwise
-	// remain alive in the process group.
+	// Case 1: Detached background child redirects stdout/stderr to /dev/null.
+	pidFile1 := filepath.Join(ws.RootDir(), "chats", "oc_bg", "bg1.pid")
 	resp, err := r.Exec(context.Background(), protocol.ExecRequest{
 		ChatID: "oc_bg",
-		CallID: "call_bg",
-		Cmd:    fmt.Sprintf(`sleep 60 >/dev/null 2>&1 & echo $! > %q; echo done`, pidFile),
+		CallID: "call_bg1",
+		Cmd:    fmt.Sprintf(`sleep 60 >/dev/null 2>&1 & echo $! > %q; echo done`, pidFile1),
 	})
 	if err != nil {
-		t.Fatalf("Exec: %v", err)
+		t.Fatalf("Exec detached bg: %v", err)
 	}
-	if resp.Running || resp.ExitCode == nil || *resp.ExitCode != 0 {
+	if resp.Running || resp.TimedOut || resp.ExitCode == nil || *resp.ExitCode != 0 {
 		t.Fatalf("expected clean exit 0, got %+v", resp)
 	}
 	if resp.Stdout != "done\n" {
 		t.Fatalf("stdout = %q, want %q", resp.Stdout, "done\n")
 	}
+	waitForPIDDead(t, readPIDFile(t, pidFile1, 2*time.Second), 2*time.Second)
 
-	bgPID := readPIDFile(t, pidFile, 2*time.Second)
-	waitForPIDDead(t, bgPID, 2*time.Second)
+	// Case 2: Background child keeps inherited stdout/stderr pipes open.
+	// Must complete promptly without waiting for TimeoutSec or flipping TimedOut.
+	pidFile2 := filepath.Join(ws.RootDir(), "chats", "oc_bg", "bg2.pid")
+	start := time.Now()
+	resp2, err := r.Exec(context.Background(), protocol.ExecRequest{
+		ChatID:     "oc_bg",
+		CallID:     "call_bg2",
+		Cmd:        fmt.Sprintf(`sleep 600 & echo $! > %q; echo done`, pidFile2),
+		TimeoutSec: 5,
+	})
+	if err != nil {
+		t.Fatalf("Exec open-pipe bg: %v", err)
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("Exec waited %v for background child holding stdout open", time.Since(start))
+	}
+	if resp2.Running || resp2.TimedOut || resp2.ExitCode == nil || *resp2.ExitCode != 0 {
+		t.Fatalf("expected clean non-timed-out exit 0, got %+v", resp2)
+	}
+	if resp2.Stdout != "done\n" {
+		t.Fatalf("stdout = %q, want %q", resp2.Stdout, "done\n")
+	}
+	waitForPIDDead(t, readPIDFile(t, pidFile2, 2*time.Second), 2*time.Second)
 }
 
 func TestExecInputCancelledPollRestoresOutputNotification(t *testing.T) {
 	t.Parallel()
 	_, r := newTestRunner(t)
+
+	// Use a long coalesce window and explicit hooks so Poll 1 is deterministically
+	// canceled while coalescing regardless of goroutine scheduling delays.
+	waiting := make(chan struct{}, 1)
+	coalescing := make(chan struct{}, 1)
+	r.pollCoalesce = 2 * time.Second
+	r.onPollWait = func() {
+		select {
+		case waiting <- struct{}{}:
+		default:
+		}
+	}
+	r.onPollCoalesce = func() {
+		select {
+		case coalescing <- struct{}{}:
+		default:
+		}
+	}
 
 	s, err := r.Exec(context.Background(), protocol.ExecRequest{
 		ChatID:  "oc_renotify",
@@ -1309,8 +1347,6 @@ func TestExecInputCancelledPollRestoresOutputNotification(t *testing.T) {
 		t.Fatalf("session %s missing", s.SessionID)
 	}
 
-	// Start Poll 1 waiting on outputCh, then trigger unread output so Poll 1
-	// consumes the outputCh token and enters the coalesce window.
 	ctx1, cancel1 := context.WithCancel(context.Background())
 	defer cancel1()
 
@@ -1324,21 +1360,23 @@ func TestExecInputCancelledPollRestoresOutputNotification(t *testing.T) {
 		p1Err <- err
 	}()
 
-	// Allow Poll 1 to register on outputCh before delivering output.
-	time.Sleep(30 * time.Millisecond)
-	sess.collector.WriteStdout([]byte("hello-peer\n"))
-	sess.notifyOutput()
-
-	// Wait until Poll 1 has consumed the outputCh token (now inside coalesce window).
-	consumeDeadline := time.Now().Add(1 * time.Second)
-	for len(sess.outputCh) != 0 {
-		if time.Now().After(consumeDeadline) {
-			t.Fatalf("timed out waiting for Poll 1 to consume outputCh")
-		}
-		time.Sleep(1 * time.Millisecond)
+	// Wait until Poll 1 has passed HasUnread() and is entering the outputCh select.
+	select {
+	case <-waiting:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for Poll 1 to enter wait select")
 	}
 
-	// Cancel Poll 1 during coalescing and verify it restores outputCh for peers.
+	// Deliver unread output and wait until Poll 1 explicitly enters coalescing.
+	sess.collector.WriteStdout([]byte("hello-peer\n"))
+	sess.notifyOutput()
+	select {
+	case <-coalescing:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for Poll 1 to enter coalesce window")
+	}
+
+	// Cancel Poll 1 while it is guaranteed to be inside the 2s coalesce select.
 	cancel1()
 	select {
 	case err := <-p1Err:
@@ -1349,14 +1387,15 @@ func TestExecInputCancelledPollRestoresOutputNotification(t *testing.T) {
 		t.Fatalf("Poll 1 did not return after cancel")
 	}
 
+	// Verify Poll 1 restored the outputCh notification token.
 	select {
 	case <-sess.outputCh:
-		// Re-queue notification so a peer poll also observes unread output cleanly.
 		sess.notifyOutput()
 	default:
 		t.Fatalf("expected canceled Poll 1 to restore outputCh notification")
 	}
 
+	// Peer poll must receive the unconsumed output immediately.
 	pollStart := time.Now()
 	p2Resp, err := r.ExecInput(context.Background(), protocol.ExecInputRequest{
 		ChatID:    "oc_renotify",

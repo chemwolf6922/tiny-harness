@@ -87,6 +87,9 @@ type Runner struct {
 	maxSessions     int
 	exitedRetention time.Duration
 	killDrainGrace  time.Duration
+	pollCoalesce    time.Duration
+	onPollWait      func()
+	onPollCoalesce  func()
 
 	mu                 sync.Mutex
 	closed             bool
@@ -106,6 +109,7 @@ func NewRunner(ws *Workspace, opts ...RunnerOption) (*Runner, error) {
 		maxSessions:     defaultMaxActiveSessions,
 		exitedRetention: defaultExitedRetention,
 		killDrainGrace:  defaultKillDrainGrace,
+		pollCoalesce:    pollCoalesceWindow,
 		sessions:        make(map[string]*execSession),
 		live:            make(map[*execSession]struct{}),
 	}
@@ -382,6 +386,9 @@ func (r *Runner) ExecInput(ctx context.Context, req protocol.ExecInputRequest) (
 	defer yieldTimer.Stop()
 
 	if pollOnly {
+		if r.onPollWait != nil {
+			r.onPollWait()
+		}
 		select {
 		case <-s.done:
 			return r.finishExitedResponse(s, maxInline), nil
@@ -390,10 +397,13 @@ func (r *Runner) ExecInput(ctx context.Context, req protocol.ExecInputRequest) (
 		case <-s.outputCh:
 			// Coalesce rapid burst chunks briefly (or return immediately if the
 			// process exits during the coalesce window).
-			coalesce := min(time.Until(yieldDeadline), pollCoalesceWindow)
+			coalesce := min(time.Until(yieldDeadline), r.pollCoalesce)
 			if coalesce > 0 {
 				cTimer := time.NewTimer(coalesce)
 				defer cTimer.Stop()
+				if r.onPollCoalesce != nil {
+					r.onPollCoalesce()
+				}
 				select {
 				case <-s.done:
 					return r.finishExitedResponse(s, maxInline), nil
@@ -657,8 +667,6 @@ type execSession struct {
 	exitCode     int
 	timeoutTimer *time.Timer
 
-	killOnce sync.Once
-	killCh   chan struct{}
 	outputCh chan struct{}
 	done     chan struct{}
 
@@ -696,7 +704,6 @@ func startSession(
 		cmd:       cmd,
 		collector: collector,
 		writeSem:  writeSem,
-		killCh:    make(chan struct{}),
 		outputCh:  make(chan struct{}, 1),
 		done:      make(chan struct{}),
 	}
@@ -814,30 +821,20 @@ func startSession(
 
 func (s *execSession) monitor(drainDone <-chan struct{}) {
 	// Wait for the leader process to exit WITHOUT reaping its PID yet so the
-	// kernel keeps the PID/PGID pinned while pipes/PTY finish draining (and
-	// while any timeout/kill signals remaining members of -pgid).
-	if err := waitProcessNoReap(s.pgid); err != nil {
-		// Fail closed if waitid(2) is unavailable: terminate the still-pinned
-		// process group before reaping so signaling can never race with PID
-		// reuse, and bound pipe/PTY draining independently.
-		s.killProcessGroup()
-		s.waitDrainOrForceClose(drainDone)
-	} else {
-		// Wait for pipes/PTY to finish draining. If the session was killed or timed
-		// out (or gets killed while a background process holds stdout open), bound
-		// the drain wait by killDrainGrace before force-closing parent read FDs.
-		select {
-		case <-drainDone:
-		case <-s.killCh:
-			s.waitDrainOrForceClose(drainDone)
-		}
-	}
+	// kernel keeps the PID/PGID pinned while remaining process-group members
+	// are terminated and pipes/PTY finish draining.
+	//
+	// If waitid(2) fails, we fail closed using the exact same teardown sequence:
+	// terminate the still-pinned process group before reaping so signaling can
+	// never race with PID reuse, and bound draining independently.
+	_ = waitProcessNoReap(s.pgid)
 
-	// Terminate any remaining background children in this process group (e.g.
-	// `sleep 60 >/dev/null 2>&1 & echo done`) while the unreaped leader still
-	// pins the PGID, then mark exited BEFORE reaping via cmd.Wait() so no
-	// concurrent timeout or kill can signal a recycled PID/PGID or flip
-	// TimedOut after exit.
+	// Terminate any remaining background children in this process group (both
+	// detached ones like `sleep 60 >/dev/null 2>&1 & echo done` and children
+	// still holding stdout/stderr open like `sleep 600 & echo done`) while the
+	// unreaped leader still pins the PGID. Stop the lifetime timer and mark
+	// exited BEFORE reaping via cmd.Wait() so no concurrent timeout or kill can
+	// signal a recycled PID/PGID or flip TimedOut after leader exit.
 	s.stateMu.Lock()
 	if !s.leaderReaped && s.pgid > 0 {
 		_ = syscall.Kill(-s.pgid, syscall.SIGKILL)
@@ -851,6 +848,8 @@ func (s *execSession) monitor(drainDone <-chan struct{}) {
 	if timer != nil {
 		timer.Stop()
 	}
+
+	s.waitDrainOrForceClose(drainDone)
 
 	waitErr := s.cmd.Wait()
 	code := exitCodeFromWaitErr(waitErr)
@@ -892,10 +891,6 @@ func (s *execSession) triggerTimeout() {
 		_ = syscall.Kill(-pgid, syscall.SIGKILL)
 	}
 	s.stateMu.Unlock()
-
-	s.killOnce.Do(func() {
-		close(s.killCh)
-	})
 }
 
 func (s *execSession) killProcessGroup() {
@@ -909,10 +904,6 @@ func (s *execSession) killProcessGroup() {
 		_ = syscall.Kill(-s.pgid, syscall.SIGKILL)
 	}
 	s.stateMu.Unlock()
-
-	s.killOnce.Do(func() {
-		close(s.killCh)
-	})
 }
 
 func (s *execSession) writeAndMaybeClose(ctx context.Context, input string, closeStdin bool, deadline time.Time) error {
