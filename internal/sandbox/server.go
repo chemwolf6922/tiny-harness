@@ -337,11 +337,8 @@ func (s *Server) handleFilePut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	relPath, written, err := s.ws.WriteFileAtomic(chatID, rawPath, r.Body, s.maxUploadBytes)
+	relPath, written, err := s.ws.WriteFileAtomic(chatID, rawPath, requestBodyReader{r: r.Body, ctx: r.Context()}, s.maxUploadBytes)
 	if err != nil {
-		if errors.Is(err, os.ErrDeadlineExceeded) {
-			err = fmt.Errorf("%w: %v", errRequestBodyTimeout, err)
-		}
 		s.writeMappedError(w, r, err)
 		return
 	}
@@ -417,17 +414,8 @@ func (s *Server) decodeJSONBody(r *http.Request, dst any) error {
 	}
 
 	var buf bytes.Buffer
-	if _, err := CopyBounded(&buf, r.Body, s.maxJSONBodyBytes); err != nil {
-		if errors.Is(err, os.ErrDeadlineExceeded) {
-			return fmt.Errorf("%w: %v", errRequestBodyTimeout, err)
-		}
-		if errors.Is(err, ErrTooLarge) {
-			return err
-		}
-		if r.Context().Err() != nil {
-			return r.Context().Err()
-		}
-		return fmt.Errorf("%w: read request body: %v", ErrInvalidRequest, err)
+	if _, err := CopyBounded(&buf, requestBodyReader{r: r.Body, ctx: r.Context()}, s.maxJSONBodyBytes); err != nil {
+		return err
 	}
 	if len(bytes.TrimSpace(buf.Bytes())) == 0 {
 		return fmt.Errorf("%w: empty request body", ErrInvalidRequest)
@@ -443,6 +431,28 @@ func (s *Server) decodeJSONBody(r *http.Request, dst any) error {
 		return fmt.Errorf("%w: unexpected trailing data after JSON body", ErrInvalidRequest)
 	}
 	return nil
+}
+
+type requestBodyReader struct {
+	r   io.Reader
+	ctx context.Context
+}
+
+func (b requestBodyReader) Read(p []byte) (int, error) {
+	if b.r == nil {
+		return 0, io.EOF
+	}
+	n, err := b.r.Read(p)
+	if err == nil || errors.Is(err, io.EOF) {
+		return n, err
+	}
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		return n, fmt.Errorf("%w: %v", errRequestBodyTimeout, err)
+	}
+	if b.ctx.Err() != nil {
+		return n, b.ctx.Err()
+	}
+	return n, fmt.Errorf("%w: read request body: %v", ErrInvalidRequest, err)
 }
 
 func parseFileQuery(r *http.Request) (chatID, rawPath string, err error) {

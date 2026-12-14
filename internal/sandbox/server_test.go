@@ -925,4 +925,18 @@ func TestServerBodyReadTimeoutReturns408(t *testing.T) {
 			}
 		})
 	}
+
+	// Malformed upload body framing (e.g. corrupt chunked encoding) -> 400 invalid_request, not 500.
+	reqBadPut := httptest.NewRequest(http.MethodPut, "http://127.0.0.1/v1/files?chat_id=c1&path=inbox/corrupt.bin", errReader{err: errors.New("invalid byte in chunk length")})
+	recBadPut := httptest.NewRecorder()
+	srv.ServeHTTP(recBadPut, reqBadPut)
+	if recBadPut.Code != http.StatusBadRequest {
+		t.Errorf("malformed PUT body status = %d, want 400 (body=%s)", recBadPut.Code, recBadPut.Body.String())
+	}
+	if er := decodeErrorResp(t, recBadPut.Body.Bytes()); er.Code != "invalid_request" {
+		t.Errorf("malformed PUT body code = %q, want invalid_request", er.Code)
+	}
+	if _, err := os.Lstat(filepath.Join(ws.RootDir(), "chats", "c1", "inbox", "corrupt.bin")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("expected no partial file after malformed upload, err=%v", err)
+	}
 }
