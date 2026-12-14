@@ -16,6 +16,8 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"strconv"
+	"strings"
 
 	"github.com/chemwolf6922/tiny-harness/internal/protocol"
 )
@@ -99,7 +101,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !s.allowSelf {
+	if s.allowSelf {
+		if !isAllowSelfRequestAllowed(r) {
+			writeError(w, http.StatusForbidden, "forbidden", "non-loopback Host or browser Origin headers are forbidden in allow-self mode")
+			return
+		}
+	} else {
 		if err := s.checkPeerAllowed(r.RemoteAddr); err != nil {
 			if errors.Is(err, errPeerForbidden) {
 				writeError(w, http.StatusForbidden, "forbidden", "self-originated requests are forbidden")
@@ -148,6 +155,45 @@ func (s *Server) checkPeerAllowed(remoteAddr string) error {
 		}
 	}
 	return nil
+}
+
+// isAllowSelfRequestAllowed guards loopback dev mode against browser CSRF and
+// DNS rebinding by rejecting any Origin header and requiring the Host header to
+// name localhost or a loopback IP literal (with optional valid TCP port).
+func isAllowSelfRequestAllowed(r *http.Request) bool {
+	if len(r.Header.Values("Origin")) > 0 {
+		return false
+	}
+	return isLoopbackHostHeader(r.Host)
+}
+
+func isLoopbackHostHeader(hostHeader string) bool {
+	if hostHeader == "" {
+		return false
+	}
+	host := hostHeader
+	bracketed := false
+	if h, port, err := net.SplitHostPort(hostHeader); err == nil {
+		p, pErr := strconv.Atoi(port)
+		if pErr != nil || p < 1 || p > 65535 {
+			return false
+		}
+		bracketed = strings.HasPrefix(hostHeader, "[")
+		host = h
+	} else if strings.HasPrefix(hostHeader, "[") && strings.HasSuffix(hostHeader, "]") {
+		bracketed = true
+		host = hostHeader[1 : len(hostHeader)-1]
+	}
+
+	if bracketed {
+		ip, err := netip.ParseAddr(host)
+		return err == nil && ip.Is6() && ip.Zone() == "" && ip.Unmap().IsLoopback()
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip, err := netip.ParseAddr(host)
+	return err == nil && ip.Zone() == "" && ip.Unmap().IsLoopback()
 }
 
 func parsePeerAddr(remoteAddr string) (netip.Addr, bool) {

@@ -186,6 +186,60 @@ func TestServerAllowSelfForLocalDev(t *testing.T) {
 	if er.Stdout != "dev" || er.ExitCode == nil || *er.ExitCode != 0 {
 		t.Errorf("ExecResponse = %+v", er)
 	}
+
+	// Valid loopback Host headers without Origin are accepted.
+	for _, host := range []string{
+		"127.0.0.1:7331",
+		"127.0.0.1",
+		"127.0.0.42:7331",
+		"[::1]:7331",
+		"[::1]",
+		"localhost:7331",
+		"LOCALHOST",
+	} {
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/v1/exec", strings.NewReader(`{"chat_id":"c1","call_id":"okhost","cmd":"printf ok"}`))
+		req.Host = host
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Errorf("allow-self valid Host %q status = %d, want 200 (body=%s)", host, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Attacker-controlled or invalid Host headers (DNS rebinding) are rejected with 403.
+	for _, host := range []string{
+		"",
+		"evil.example:7331",
+		"evil.example",
+		"localhost.evil.example:7331",
+		"127.0.0.1.evil.example:7331",
+		"192.0.2.10:7331",
+		"127.0.0.1:0",
+		"127.0.0.1:99999",
+		"[fe80::1%eth0]:7331",
+	} {
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/v1/exec", strings.NewReader(`{"chat_id":"c1","call_id":"badhost","cmd":"printf nope"}`))
+		req.Host = host
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("allow-self bad Host %q status = %d, want 403 (body=%s)", host, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Any Origin header (browser CSRF / same-origin rebind) is rejected with 403.
+	for _, origin := range []string{"http://127.0.0.1:7331", "http://localhost:7331", "http://evil.example", "null", ""} {
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/v1/exec", strings.NewReader(`{"chat_id":"c1","call_id":"badorigin","cmd":"printf nope"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header["Origin"] = []string{origin}
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("allow-self Origin %q status = %d, want 403 (body=%s)", origin, rec.Code, rec.Body.String())
+		}
+	}
 }
 
 func TestServerMethodsRoutesAndJSONValidation(t *testing.T) {
@@ -205,7 +259,7 @@ func TestServerMethodsRoutesAndJSONValidation(t *testing.T) {
 		{http.MethodDelete, "/v1/files?chat_id=c1&path=a.txt", "GET, PUT"},
 	}
 	for _, tc := range methodTests {
-		req := httptest.NewRequest(tc.method, tc.path, nil)
+		req := httptest.NewRequest(tc.method, "http://127.0.0.1"+tc.path, nil)
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
 		if rec.Code != http.StatusMethodNotAllowed {
@@ -218,7 +272,7 @@ func TestServerMethodsRoutesAndJSONValidation(t *testing.T) {
 
 	// Unknown routes (including trailing slashes — never 301 redirect).
 	for _, p := range []string{"/", "/v1/nope", "/v1/exec/", "/v1//exec"} {
-		req := httptest.NewRequest(http.MethodPost, p, strings.NewReader(`{}`))
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1"+p, strings.NewReader(`{}`))
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
 		if rec.Code != http.StatusNotFound {
@@ -228,7 +282,7 @@ func TestServerMethodsRoutesAndJSONValidation(t *testing.T) {
 
 	// Missing or wrong Content-Type -> 415 (prevents simple CORS POSTs in -allow-self mode).
 	for _, ct := range []string{"", "text/plain", "application/x-www-form-urlencoded", "invalid/content/type"} {
-		req := httptest.NewRequest(http.MethodPost, "/v1/exec", strings.NewReader(`{"chat_id":"c1","call_id":"k1","cmd":"true"}`))
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/v1/exec", strings.NewReader(`{"chat_id":"c1","call_id":"k1","cmd":"true"}`))
 		if ct != "" {
 			req.Header.Set("Content-Type", ct)
 		}
@@ -248,7 +302,7 @@ func TestServerMethodsRoutesAndJSONValidation(t *testing.T) {
 		`{"chat_id":"c1","call_id":"k1","cmd":"true"}{"second":true}`,
 	}
 	for _, body := range badBodies {
-		req := httptest.NewRequest(http.MethodPost, "/v1/exec", strings.NewReader(body))
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/v1/exec", strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json; charset=utf-8")
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
@@ -272,7 +326,7 @@ func TestServerJSONBodySizeBoundary(t *testing.T) {
 	}
 
 	// Exact limit passes (even when ContentLength is unknown/-1).
-	reqExact := httptest.NewRequest(http.MethodPost, "/v1/exec", io.NopCloser(strings.NewReader(exact)))
+	reqExact := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/v1/exec", io.NopCloser(strings.NewReader(exact)))
 	reqExact.Header.Set("Content-Type", "application/json")
 	reqExact.ContentLength = -1
 	recExact := httptest.NewRecorder()
@@ -283,7 +337,7 @@ func TestServerJSONBodySizeBoundary(t *testing.T) {
 
 	// Limit + 1 with explicit Content-Length -> 413.
 	over := prefix + strings.Repeat("a", padLen+1) + suffix
-	reqOverCL := httptest.NewRequest(http.MethodPost, "/v1/exec", strings.NewReader(over))
+	reqOverCL := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/v1/exec", strings.NewReader(over))
 	reqOverCL.Header.Set("Content-Type", "application/json")
 	recOverCL := httptest.NewRecorder()
 	srv.ServeHTTP(recOverCL, reqOverCL)
@@ -292,7 +346,7 @@ func TestServerJSONBodySizeBoundary(t *testing.T) {
 	}
 
 	// Limit + 1 with unknown Content-Length (-1) -> 413 via limit+1 probe.
-	reqOverChunked := httptest.NewRequest(http.MethodPost, "/v1/exec", io.NopCloser(strings.NewReader(over)))
+	reqOverChunked := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/v1/exec", io.NopCloser(strings.NewReader(over)))
 	reqOverChunked.Header.Set("Content-Type", "application/json")
 	reqOverChunked.ContentLength = -1
 	recOverChunked := httptest.NewRecorder()
@@ -481,7 +535,7 @@ func TestServerCanceledContextReturns503(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	req := httptest.NewRequest(http.MethodPost, "/v1/exec", strings.NewReader(`{"chat_id":"c1","call_id":"k1","cmd":"true"}`)).WithContext(ctx)
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/v1/exec", strings.NewReader(`{"chat_id":"c1","call_id":"k1","cmd":"true"}`)).WithContext(ctx)
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
