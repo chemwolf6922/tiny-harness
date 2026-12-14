@@ -772,8 +772,11 @@ func startSession(
 			cmd.Stdin = stdinR
 		}
 
+		// Setsid creates both a new session and a new process group
+		// (sid == pgid == pid) without a controlling terminal, preventing the
+		// leader from calling setpgid(2) to leave its process group.
 		cmd.SysProcAttr = &syscall.SysProcAttr{
-			Setpgid: true,
+			Setsid: true,
 		}
 	}
 
@@ -849,9 +852,7 @@ func (s *execSession) monitor(drainDone <-chan struct{}) {
 	// exited BEFORE reaping via cmd.Wait() so no concurrent timeout or kill can
 	// signal a recycled PID/PGID or flip TimedOut after leader exit.
 	s.stateMu.Lock()
-	if !s.leaderReaped && s.pgid > 0 {
-		_ = syscall.Kill(-s.pgid, syscall.SIGKILL)
-	}
+	s.signalProcessGroupLocked()
 	s.leaderReaped = true
 	s.exited = true
 	timer := s.timeoutTimer
@@ -905,10 +906,7 @@ func (s *execSession) triggerTimeout() {
 	}
 	s.timedOut = true
 	s.killed = true
-	pgid := s.pgid
-	if pgid > 0 {
-		_ = syscall.Kill(-pgid, syscall.SIGKILL)
-	}
+	s.signalProcessGroupLocked()
 	s.stateMu.Unlock()
 }
 
@@ -919,10 +917,16 @@ func (s *execSession) killProcessGroup() {
 		return
 	}
 	s.killed = true
-	if !s.leaderReaped && s.pgid > 0 {
-		_ = syscall.Kill(-s.pgid, syscall.SIGKILL)
-	}
+	s.signalProcessGroupLocked()
 	s.stateMu.Unlock()
+}
+
+func (s *execSession) signalProcessGroupLocked() {
+	if s.leaderReaped || s.pgid <= 0 {
+		return
+	}
+	_ = syscall.Kill(-s.pgid, syscall.SIGKILL)
+	_ = syscall.Kill(s.pgid, syscall.SIGKILL)
 }
 
 func (s *execSession) writeAndMaybeClose(ctx context.Context, input string, closeStdin bool, deadline time.Time) error {

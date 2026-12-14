@@ -1563,3 +1563,32 @@ func TestExecKillHoldsSessionSlotUntilTeardownCompletes(t *testing.T) {
 		t.Fatalf("stdout = %q, want %q", s3.Stdout, "slot-freed\n")
 	}
 }
+
+func TestExecNonTTYLeaderIsSessionLeader(t *testing.T) {
+	t.Parallel()
+	_, r := newTestRunner(t)
+
+	// In /proc/$$/stat, fields after ") " are: state($1) ppid($2) pgrp($3) sid($4) tty_nr($5).
+	resp, err := r.Exec(context.Background(), protocol.ExecRequest{
+		ChatID: "oc_sid",
+		CallID: "call_sid",
+		Cmd:    `stat=$(cat /proc/$$/stat); rest=${stat##*) }; set -- $rest; printf "%s %s %s %s\n" "$$" "$3" "$4" "$5"`,
+	})
+	if err != nil {
+		t.Fatalf("Exec: %v", err)
+	}
+	if resp.ExitCode == nil || *resp.ExitCode != 0 {
+		t.Fatalf("expected exit 0, got %+v", resp)
+	}
+	fields := strings.Fields(resp.Stdout)
+	if len(fields) != 4 {
+		t.Fatalf("unexpected /proc/$$/stat output %q", resp.Stdout)
+	}
+	pid, pgrp, sid, ttyNr := fields[0], fields[1], fields[2], fields[3]
+	if pid != pgrp || pid != sid {
+		t.Fatalf("expected non-TTY leader pid==pgrp==sid, got pid=%s pgrp=%s sid=%s", pid, pgrp, sid)
+	}
+	if ttyNr != "0" {
+		t.Fatalf("expected no controlling terminal (tty_nr=0) in non-TTY mode, got %s", ttyNr)
+	}
+}
