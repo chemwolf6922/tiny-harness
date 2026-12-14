@@ -249,6 +249,14 @@ func (h *FileHandle) CopyTo(dst io.Writer) (int64, error) {
 // the unnamed descriptor with zero staging pathname; existing regular files are
 // replaced atomically via os.Root.Rename.
 //
+// Threat model note: Container B runs sandboxd and agent shell processes under
+// the same non-root UID (cap_drop: [ALL], no CAP_SETUID), so any file in
+// /workspace is already writable by the agent before and after WriteFileAtomic.
+// Linux has no atomic linkat-replace primitive for O_TMPFILE, so overwrites and
+// non-O_TMPFILE filesystems stage in the pinned parent os.Root and commit via
+// os.Root.Rename, which guarantees workspace confinement (never following
+// symlinks at source or destination) and crash/overflow atomicity.
+//
 // Limits: maxBytes < 0 returns ErrTooLarge; maxBytes == 0 uses
 // protocol.MaxFileUploadBytes; values above protocol.MaxFileUploadBytes are
 // clamped to protocol.MaxFileUploadBytes. Existing symlinks and non-regular
@@ -478,11 +486,14 @@ func (w *Workspace) OpenFileForRead(chatID, rawPath string, maxBytes int64) (*Fi
 			if target == "" || strings.HasPrefix(target, "/") {
 				return nil, fmt.Errorf("%w: absolute symlink not allowed", ErrInvalidPath)
 			}
-			next := path.Clean(path.Join(path.Dir(cur), target))
-			if next == "" || next == "." || next == ".." || strings.HasPrefix(next, "../") {
-				return nil, fmt.Errorf("%w: symlink escapes workspace", ErrInvalidPath)
+			// Preserve unresolved parent components so os.Root resolves any
+			// symlinked parent directories before applying ".." in target.
+			trimmed := strings.TrimRight(cur, "/")
+			if lastSlash := strings.LastIndexByte(trimmed, '/'); lastSlash >= 0 {
+				cur = trimmed[:lastSlash+1] + target
+			} else {
+				cur = target
 			}
-			cur = next
 			continue
 		}
 

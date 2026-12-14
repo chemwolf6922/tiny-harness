@@ -399,6 +399,49 @@ func TestSymlinkContainment(t *testing.T) {
 		t.Errorf("inside symlink content = %q, want %q", insideBuf.String(), "inside-ok")
 	}
 
+	// 4b. Symlinked parent directory + ".." in leaf symlink target must resolve
+	// parent symlink BEFORE applying ".." (POSIX semantics).
+	if _, _, err := w.WriteFileAtomic("c1", w.RootDir()+"/shared/target.txt", strings.NewReader("shared-target"), 1024); err != nil {
+		t.Fatalf("WriteFileAtomic shared/target.txt: %v", err)
+	}
+	if _, _, err := w.WriteFileAtomic("c1", "target.txt", strings.NewReader("wrong-chat-decoy"), 1024); err != nil {
+		t.Fatalf("WriteFileAtomic chats/c1/target.txt: %v", err)
+	}
+	sharedSub := filepath.Join(w.RootDir(), "shared", "sub")
+	if err := os.MkdirAll(sharedSub, 0o755); err != nil {
+		t.Fatalf("MkdirAll shared/sub: %v", err)
+	}
+	if err := os.Symlink("../target.txt", filepath.Join(sharedSub, "link")); err != nil {
+		t.Fatalf("Symlink shared/sub/link: %v", err)
+	}
+	if err := os.Symlink("../../shared/sub", filepath.Join(chatDir, "alias")); err != nil {
+		t.Fatalf("Symlink chats/c1/alias: %v", err)
+	}
+	hParentSym, err := w.OpenFileForRead("c1", "alias/link", 1024)
+	if err != nil {
+		t.Fatalf("OpenFileForRead(alias/link): %v", err)
+	}
+	var parentSymBuf bytes.Buffer
+	if _, err := hParentSym.CopyTo(&parentSymBuf); err != nil {
+		hParentSym.Close()
+		t.Fatalf("CopyTo alias/link: %v", err)
+	}
+	hParentSym.Close()
+	if parentSymBuf.String() != "shared-target" {
+		t.Errorf("alias/link content = %q, want %q", parentSymBuf.String(), "shared-target")
+	}
+
+	// Escaping leaf symlink through a symlinked parent must still fail with ErrInvalidPath.
+	if err := os.Symlink("../../../etc/passwd", filepath.Join(sharedSub, "escape_link")); err != nil {
+		t.Fatalf("Symlink shared/sub/escape_link: %v", err)
+	}
+	if hEsc, err := w.OpenFileForRead("c1", "alias/escape_link", 1024); !errors.Is(err, ErrInvalidPath) {
+		if hEsc != nil {
+			hEsc.Close()
+		}
+		t.Errorf("OpenFileForRead(alias/escape_link) err = %v, want ErrInvalidPath", err)
+	}
+
 	// 5. WriteFileAtomic rejects existing leaf symlinks (both outside-pointing and inside)
 	// without modifying the symlink or its target.
 	if _, _, err := w.WriteFileAtomic("c1", "inbox/abs_escape.txt", strings.NewReader("nope"), 1024); !errors.Is(err, ErrInvalidPath) {
