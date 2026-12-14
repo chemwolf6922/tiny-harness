@@ -90,6 +90,7 @@ type Runner struct {
 	pollCoalesce    time.Duration
 	onPollWait      func()
 	onPollCoalesce  func()
+	onLeaderExited  func(*execSession)
 
 	mu                 sync.Mutex
 	closed             bool
@@ -458,6 +459,7 @@ func (r *Runner) ExecKill(ctx context.Context, req protocol.ExecKillRequest) (*p
 	if err != nil {
 		return nil, err
 	}
+	defer r.releaseInteractiveSlot()
 
 	s.claimForKill()
 	s.killProcessGroup()
@@ -583,7 +585,15 @@ func (r *Runner) takeSession(chatID, sessionID string) (*execSession, error) {
 	}
 	s.stopExpiryTimerLocked()
 	delete(r.sessions, sessionID)
+	// Keep the session slot occupied until ExecKill's teardown (<-s.done) finishes.
+	r.pendingInteractive++
 	return s, nil
+}
+
+func (r *Runner) releaseInteractiveSlot() {
+	r.mu.Lock()
+	r.pendingInteractive--
+	r.mu.Unlock()
 }
 
 func (r *Runner) removeSession(s *execSession) bool {
@@ -828,6 +838,9 @@ func (s *execSession) monitor(drainDone <-chan struct{}) {
 	// terminate the still-pinned process group before reaping so signaling can
 	// never race with PID reuse, and bound draining independently.
 	_ = waitProcessNoReap(s.pgid)
+	if s.runner.onLeaderExited != nil {
+		s.runner.onLeaderExited(s)
+	}
 
 	// Terminate any remaining background children in this process group (both
 	// detached ones like `sleep 60 >/dev/null 2>&1 & echo done` and children
@@ -852,10 +865,16 @@ func (s *execSession) monitor(drainDone <-chan struct{}) {
 	s.waitDrainOrForceClose(drainDone)
 
 	waitErr := s.cmd.Wait()
-	code := exitCodeFromWaitErr(waitErr)
+	code, killedBySIGKILL := exitInfoFromWaitErr(waitErr)
 
 	s.stateMu.Lock()
 	s.exitCode = code
+	// If triggerTimeout raced after the leader had already exited (or died
+	// from a non-SIGKILL signal like Ctrl-C), clear TimedOut so a completed
+	// command is never misreported as timed out.
+	if !killedBySIGKILL {
+		s.timedOut = false
+	}
 	s.stateMu.Unlock()
 
 	s.closeAllFDs()
@@ -1200,23 +1219,23 @@ func isBrokenInputError(err error) bool {
 		errors.Is(err, os.ErrClosed)
 }
 
-func exitCodeFromWaitErr(err error) int {
+func exitInfoFromWaitErr(err error) (code int, killedBySIGKILL bool) {
 	if err == nil {
-		return 0
+		return 0, false
 	}
 	var exitErr *exec.ExitError
 	if errors.As(err, &exitErr) {
 		if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok {
 			if ws.Exited() {
-				return ws.ExitStatus()
+				return ws.ExitStatus(), false
 			}
 			if ws.Signaled() {
-				return 128 + int(ws.Signal())
+				return 128 + int(ws.Signal()), ws.Signal() == syscall.SIGKILL
 			}
 		}
-		return exitErr.ExitCode()
+		return exitErr.ExitCode(), false
 	}
-	return 1
+	return 1, false
 }
 
 func childEnv(tty bool) []string {

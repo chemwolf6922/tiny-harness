@@ -1419,3 +1419,147 @@ func TestExecInputCancelledPollRestoresOutputNotification(t *testing.T) {
 		t.Fatalf("ExecKill: %v", err)
 	}
 }
+
+func TestMonitorClearsTimedOutOnCleanExitRace(t *testing.T) {
+	t.Parallel()
+	_, r := newTestRunner(t)
+
+	// Deterministically inject triggerTimeout right after waitid reports leader
+	// exit and before monitor marks s.exited = true.
+	r.onLeaderExited = func(s *execSession) {
+		s.triggerTimeout()
+	}
+
+	cases := []struct {
+		name     string
+		cmd      string
+		wantCode int
+	}{
+		{"exit_zero", "echo ok; exit 0", 0},
+		{"exit_nonzero", "exit 7", 7},
+		{"sigterm", "kill -TERM $$", 128 + int(syscall.SIGTERM)},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, err := r.Exec(context.Background(), protocol.ExecRequest{
+				ChatID:     "oc_race",
+				CallID:     "call_" + tc.name,
+				Cmd:        tc.cmd,
+				TimeoutSec: 30,
+			})
+			if err != nil {
+				t.Fatalf("Exec %s: %v", tc.name, err)
+			}
+			if resp.Running {
+				t.Fatalf("expected Running=false, got true")
+			}
+			if resp.TimedOut {
+				t.Fatalf("expected TimedOut=false when leader exited before SIGKILL, got true (resp=%+v)", resp)
+			}
+			if resp.ExitCode == nil || *resp.ExitCode != tc.wantCode {
+				t.Fatalf("exit_code = %v, want %d", resp.ExitCode, tc.wantCode)
+			}
+		})
+	}
+}
+
+func TestExecKillHoldsSessionSlotUntilTeardownCompletes(t *testing.T) {
+	t.Parallel()
+	_, r := newTestRunner(t, WithMaxSessions(1), WithKillDrainGrace(300*time.Millisecond))
+
+	// Spawn a detached sleeper holding stdout open so ExecKill's teardown waits
+	// for killDrainGrace (~300ms) after takeSession removes the session ID.
+	s1, err := r.Exec(context.Background(), protocol.ExecRequest{
+		ChatID:  "oc_slot",
+		CallID:  "call_slot1",
+		Cmd:     `setsid sleep 1 & echo ready; sleep 60`,
+		YieldMs: 120,
+	})
+	if err != nil || !s1.Running {
+		t.Fatalf("start s1: resp=%+v err=%v", s1, err)
+	}
+	if !strings.Contains(s1.Stdout, "ready") {
+		poll, err := r.ExecInput(context.Background(), protocol.ExecInputRequest{
+			ChatID:    "oc_slot",
+			SessionID: s1.SessionID,
+			YieldMs:   1000,
+		})
+		if err != nil || !poll.Running || !strings.Contains(poll.Stdout, "ready") {
+			t.Fatalf("wait for ready: resp=%+v err=%v", poll, err)
+		}
+	}
+
+	r.mu.Lock()
+	sess1 := r.sessions[s1.SessionID]
+	r.mu.Unlock()
+	if sess1 == nil {
+		t.Fatalf("session %s missing", s1.SessionID)
+	}
+
+	killDone := make(chan error, 1)
+	go func() {
+		resp, err := r.ExecKill(context.Background(), protocol.ExecKillRequest{
+			ChatID:    "oc_slot",
+			SessionID: s1.SessionID,
+		})
+		if err == nil && (resp.Running || resp.ExitCode == nil) {
+			err = fmt.Errorf("unexpected kill response: %+v", resp)
+		}
+		killDone <- err
+	}()
+
+	// Wait until takeSession has removed s1 from r.sessions while teardown is still in progress.
+	waitDeadline := time.Now().Add(2 * time.Second)
+	for {
+		r.mu.Lock()
+		_, stillInMap := r.sessions[s1.SessionID]
+		r.mu.Unlock()
+		if !stillInMap {
+			break
+		}
+		if time.Now().After(waitDeadline) {
+			t.Fatalf("timed out waiting for ExecKill to take session")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	select {
+	case <-sess1.done:
+		t.Fatalf("session finished tearing down before concurrent capacity check")
+	default:
+	}
+
+	// While s1 is still tearing down, maxSessions=1 must reject a new interactive session.
+	if _, err := r.Exec(context.Background(), protocol.ExecRequest{
+		ChatID:  "oc_slot",
+		CallID:  "call_slot2",
+		Cmd:     "echo nope",
+		YieldMs: 100,
+	}); !errors.Is(err, ErrTooManySessions) {
+		t.Fatalf("expected ErrTooManySessions during ExecKill teardown, got %v", err)
+	}
+
+	// Once ExecKill finishes, the slot is released and a new interactive session succeeds.
+	select {
+	case err := <-killDone:
+		if err != nil {
+			t.Fatalf("ExecKill: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("ExecKill did not finish promptly")
+	}
+
+	s3, err := r.Exec(context.Background(), protocol.ExecRequest{
+		ChatID:  "oc_slot",
+		CallID:  "call_slot3",
+		Cmd:     "echo slot-freed",
+		YieldMs: 1000,
+	})
+	if err != nil {
+		t.Fatalf("Exec after ExecKill teardown: %v", err)
+	}
+	if s3.Stdout != "slot-freed\n" {
+		t.Fatalf("stdout = %q, want %q", s3.Stdout, "slot-freed\n")
+	}
+}
