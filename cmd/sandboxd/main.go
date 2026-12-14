@@ -94,6 +94,12 @@ func parseDaemonFlags(args []string, stderr io.Writer) (daemonConfig, error) {
 }
 
 func runDaemon(ctx context.Context, cfg daemonConfig, logger *slog.Logger, onReady func(listenAddr string)) error {
+	return runDaemonWithListen(ctx, cfg, func(ctx context.Context, addr string) (net.Listener, error) {
+		return (&net.ListenConfig{}).Listen(ctx, "tcp", addr)
+	}, logger, onReady)
+}
+
+func runDaemonWithListen(ctx context.Context, cfg daemonConfig, listen func(context.Context, string) (net.Listener, error), logger *slog.Logger, onReady func(listenAddr string)) error {
 	ws, err := sandbox.OpenWorkspace(cfg.workspaceDir)
 	if err != nil {
 		return fmt.Errorf("open workspace: %w", err)
@@ -128,10 +134,13 @@ func runDaemon(ctx context.Context, cfg daemonConfig, logger *slog.Logger, onRea
 		return fmt.Errorf("create rpc server: %w", err)
 	}
 
-	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", cfg.addr)
+	ln, err := listen(ctx, cfg.addr)
 	if err != nil {
 		return fmt.Errorf("listen %q: %w", cfg.addr, err)
 	}
+
+	serverCtx, cancelServer := context.WithCancel(ctx)
+	defer cancelServer()
 
 	var activeHandlers sync.WaitGroup
 	trackedHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -147,7 +156,7 @@ func runDaemon(ctx context.Context, cfg daemonConfig, logger *slog.Logger, onRea
 		WriteTimeout:      defaultWriteTimeout,
 		IdleTimeout:       defaultIdleTimeout,
 		MaxHeaderBytes:    defaultMaxHeaderBytes,
-		BaseContext:       func(net.Listener) context.Context { return ctx },
+		BaseContext:       func(net.Listener) context.Context { return serverCtx },
 	}
 
 	serveErr := make(chan error, 1)
@@ -167,9 +176,12 @@ func runDaemon(ctx context.Context, cfg daemonConfig, logger *slog.Logger, onRea
 
 	select {
 	case err := <-serveErr:
+		cancelServer()
+		_ = httpSrv.Close()
 		activeHandlers.Wait()
 		return err
 	case <-ctx.Done():
+		cancelServer()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), defaultShutdownTimeout)
 		defer cancel()
 		shutdownErr := httpSrv.Shutdown(shutdownCtx)

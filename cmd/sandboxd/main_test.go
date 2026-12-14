@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -255,6 +256,106 @@ func TestDaemonShutdownKillsInFlightExec(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatalf("child PID %d survived daemon shutdown", childPID)
+}
+
+type failAfterFirstAcceptListener struct {
+	net.Listener
+	accepted bool
+	failCh   chan error
+}
+
+func (l *failAfterFirstAcceptListener) Accept() (net.Conn, error) {
+	if !l.accepted {
+		l.accepted = true
+		return l.Listener.Accept()
+	}
+	return nil, <-l.failCh
+}
+
+func TestDaemonServeErrorCancelsActiveExec(t *testing.T) {
+	wsDir := t.TempDir()
+	baseLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	failCh := make(chan error, 1)
+	fln := &failAfterFirstAcceptListener{Listener: baseLn, failCh: failCh}
+
+	readyCh := make(chan string, 1)
+	doneCh := make(chan error, 1)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	go func() {
+		doneCh <- runDaemonWithListen(
+			context.Background(),
+			daemonConfig{
+				addr:         "127.0.0.1:0",
+				workspaceDir: wsDir,
+				allowSelf:    true,
+				agentsMDPath: filepath.Join(wsDir, "missing.md"),
+			},
+			func(context.Context, string) (net.Listener, error) { return fln, nil },
+			logger,
+			func(a string) { readyCh <- a },
+		)
+	}()
+
+	listenAddr := <-readyCh
+	pidFile := filepath.Join(wsDir, "chats", "c1", "serveerr.pid")
+	payload, _ := json.Marshal(protocol.ExecRequest{
+		ChatID: "c1",
+		CallID: "serveerr1",
+		Cmd:    fmt.Sprintf("sleep 60 & echo $! > %q; wait", pidFile),
+	})
+
+	reqDone := make(chan struct{})
+	go func() {
+		defer close(reqDone)
+		resp, err := http.Post("http://"+listenAddr+"/v1/exec", "application/json", bytes.NewReader(payload))
+		if err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+		}
+	}()
+
+	var childPID int
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		raw, err := os.ReadFile(pidFile)
+		if err == nil {
+			if p, pErr := strconv.Atoi(strings.TrimSpace(string(raw))); pErr == nil && p > 0 {
+				childPID = p
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if childPID == 0 {
+		t.Fatal("timed out waiting for child PID")
+	}
+
+	// Trigger a permanent Accept error while the exec handler is active.
+	wantErr := errors.New("permanent listener failure")
+	failCh <- wantErr
+
+	select {
+	case err := <-doneCh:
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("runDaemonWithListen err = %v, want %v", err, wantErr)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("daemon hung waiting for active handler after permanent Serve error")
+	}
+	<-reqDone
+
+	killDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(killDeadline) {
+		if isPIDDeadOrZombie(childPID) {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("child PID %d survived permanent Serve error teardown", childPID)
 }
 
 func isPIDDeadOrZombie(pid int) bool {

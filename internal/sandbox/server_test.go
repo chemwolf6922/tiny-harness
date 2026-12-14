@@ -226,13 +226,17 @@ func TestServerMethodsRoutesAndJSONValidation(t *testing.T) {
 		}
 	}
 
-	// Wrong Content-Type -> 415.
-	req := httptest.NewRequest(http.MethodPost, "/v1/exec", strings.NewReader(`{"chat_id":"c1","call_id":"k1","cmd":"true"}`))
-	req.Header.Set("Content-Type", "text/plain")
-	rec := httptest.NewRecorder()
-	srv.ServeHTTP(rec, req)
-	if rec.Code != http.StatusUnsupportedMediaType {
-		t.Errorf("text/plain Content-Type status = %d, want 415", rec.Code)
+	// Missing or wrong Content-Type -> 415 (prevents simple CORS POSTs in -allow-self mode).
+	for _, ct := range []string{"", "text/plain", "application/x-www-form-urlencoded", "invalid/content/type"} {
+		req := httptest.NewRequest(http.MethodPost, "/v1/exec", strings.NewReader(`{"chat_id":"c1","call_id":"k1","cmd":"true"}`))
+		if ct != "" {
+			req.Header.Set("Content-Type", ct)
+		}
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnsupportedMediaType {
+			t.Errorf("Content-Type %q status = %d, want 415", ct, rec.Code)
+		}
 	}
 
 	// Invalid JSON bodies: empty, unknown field, trailing tokens.
@@ -269,6 +273,7 @@ func TestServerJSONBodySizeBoundary(t *testing.T) {
 
 	// Exact limit passes (even when ContentLength is unknown/-1).
 	reqExact := httptest.NewRequest(http.MethodPost, "/v1/exec", io.NopCloser(strings.NewReader(exact)))
+	reqExact.Header.Set("Content-Type", "application/json")
 	reqExact.ContentLength = -1
 	recExact := httptest.NewRecorder()
 	srv.ServeHTTP(recExact, reqExact)
@@ -279,6 +284,7 @@ func TestServerJSONBodySizeBoundary(t *testing.T) {
 	// Limit + 1 with explicit Content-Length -> 413.
 	over := prefix + strings.Repeat("a", padLen+1) + suffix
 	reqOverCL := httptest.NewRequest(http.MethodPost, "/v1/exec", strings.NewReader(over))
+	reqOverCL.Header.Set("Content-Type", "application/json")
 	recOverCL := httptest.NewRecorder()
 	srv.ServeHTTP(recOverCL, reqOverCL)
 	if recOverCL.Code != http.StatusRequestEntityTooLarge {
@@ -287,6 +293,7 @@ func TestServerJSONBodySizeBoundary(t *testing.T) {
 
 	// Limit + 1 with unknown Content-Length (-1) -> 413 via limit+1 probe.
 	reqOverChunked := httptest.NewRequest(http.MethodPost, "/v1/exec", io.NopCloser(strings.NewReader(over)))
+	reqOverChunked.Header.Set("Content-Type", "application/json")
 	reqOverChunked.ContentLength = -1
 	recOverChunked := httptest.NewRecorder()
 	srv.ServeHTTP(recOverChunked, reqOverChunked)
