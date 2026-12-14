@@ -906,6 +906,65 @@ func TestCommitNamedUploadDetectsStagingReplacement(t *testing.T) {
 	}
 }
 
+func TestSeedFileIfMissing(t *testing.T) {
+	w := newTestWorkspace(t)
+
+	// Invalid names are rejected.
+	for _, bad := range []string{"", ".", "..", "a/b", "bad\x00name"} {
+		if _, err := w.SeedFileIfMissing(bad, strings.NewReader("x"), 64); !errors.Is(err, ErrInvalidPath) {
+			t.Errorf("SeedFileIfMissing(%q) err = %v, want ErrInvalidPath", bad, err)
+		}
+	}
+
+	// Negative limit and overflow rejected without leaving file behind.
+	if _, err := w.SeedFileIfMissing("AGENTS.md", strings.NewReader("hello"), -1); !errors.Is(err, ErrTooLarge) {
+		t.Errorf("SeedFileIfMissing(limit=-1) err = %v, want ErrTooLarge", err)
+	}
+	if _, err := w.SeedFileIfMissing("AGENTS.md", strings.NewReader("123456"), 5); !errors.Is(err, ErrTooLarge) {
+		t.Errorf("SeedFileIfMissing(overflow) err = %v, want ErrTooLarge", err)
+	}
+	if _, err := os.Lstat(filepath.Join(w.RootDir(), "AGENTS.md")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("expected AGENTS.md absent after overflow, err=%v", err)
+	}
+
+	// First seed creates the file.
+	created, err := w.SeedFileIfMissing("AGENTS.md", strings.NewReader("# Sandbox Agents\n"), 1024)
+	if err != nil || !created {
+		t.Fatalf("SeedFileIfMissing first = (%v, %v), want (true, nil)", created, err)
+	}
+	got, err := os.ReadFile(filepath.Join(w.RootDir(), "AGENTS.md"))
+	if err != nil || string(got) != "# Sandbox Agents\n" {
+		t.Fatalf("AGENTS.md = %q (err=%v)", string(got), err)
+	}
+
+	// Second seed does NOT overwrite existing file.
+	created, err = w.SeedFileIfMissing("AGENTS.md", strings.NewReader("overwrite"), 1024)
+	if err != nil || created {
+		t.Fatalf("SeedFileIfMissing second = (%v, %v), want (false, nil)", created, err)
+	}
+	got, err = os.ReadFile(filepath.Join(w.RootDir(), "AGENTS.md"))
+	if err != nil || string(got) != "# Sandbox Agents\n" {
+		t.Fatalf("AGENTS.md overwritten: %q (err=%v)", string(got), err)
+	}
+
+	// Planted symlink at destination is never followed or replaced.
+	outside := filepath.Join(t.TempDir(), "outside.md")
+	if err := os.WriteFile(outside, []byte("untouched"), 0o600); err != nil {
+		t.Fatalf("write outside: %v", err)
+	}
+	if err := os.Symlink(outside, filepath.Join(w.RootDir(), "SYM.md")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	created, err = w.SeedFileIfMissing("SYM.md", strings.NewReader("new"), 1024)
+	if err != nil || created {
+		t.Fatalf("SeedFileIfMissing(symlink) = (%v, %v), want (false, nil)", created, err)
+	}
+	outData, err := os.ReadFile(outside)
+	if err != nil || string(outData) != "untouched" {
+		t.Errorf("outside symlink target modified: %q (err=%v)", string(outData), err)
+	}
+}
+
 type readerFunc func([]byte) (int, error)
 
 func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
