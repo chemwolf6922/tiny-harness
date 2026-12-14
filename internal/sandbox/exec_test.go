@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/chemwolf6922/tiny-harness/internal/protocol"
 )
@@ -1422,6 +1423,9 @@ func TestExecInputCancelledPollRestoresOutputNotification(t *testing.T) {
 
 func TestMonitorClearsTimedOutOnCleanExitRace(t *testing.T) {
 	t.Parallel()
+	if got := unsafe.Sizeof(siginfoChild{}); got != 128 {
+		t.Fatalf("sizeof(siginfoChild) = %d, want 128", got)
+	}
 	_, r := newTestRunner(t)
 
 	// Deterministically inject triggerTimeout right after waitid reports leader
@@ -1438,6 +1442,7 @@ func TestMonitorClearsTimedOutOnCleanExitRace(t *testing.T) {
 		{"exit_zero", "echo ok; exit 0", 0},
 		{"exit_nonzero", "exit 7", 7},
 		{"sigterm", "kill -TERM $$", 128 + int(syscall.SIGTERM)},
+		{"sigkill", "kill -KILL $$", 128 + int(syscall.SIGKILL)},
 	}
 
 	for _, tc := range cases {
@@ -1455,7 +1460,7 @@ func TestMonitorClearsTimedOutOnCleanExitRace(t *testing.T) {
 				t.Fatalf("expected Running=false, got true")
 			}
 			if resp.TimedOut {
-				t.Fatalf("expected TimedOut=false when leader exited before SIGKILL, got true (resp=%+v)", resp)
+				t.Fatalf("expected TimedOut=false when leader had already exited before timeout, got true (resp=%+v)", resp)
 			}
 			if resp.ExitCode == nil || *resp.ExitCode != tc.wantCode {
 				t.Fatalf("exit_code = %v, want %d", resp.ExitCode, tc.wantCode)

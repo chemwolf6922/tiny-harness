@@ -904,6 +904,12 @@ func (s *execSession) triggerTimeout() {
 		s.stateMu.Unlock()
 		return
 	}
+	// If the leader has already exited (including via external/self SIGKILL)
+	// before monitor acquires stateMu, do not misclassify it as timed out.
+	if s.pgid > 0 && processAlreadyExitedNoReap(s.pgid) {
+		s.stateMu.Unlock()
+		return
+	}
 	s.timedOut = true
 	s.killed = true
 	s.signalProcessGroupLocked()
@@ -1191,22 +1197,36 @@ func writeAllWithDeadline(ctx context.Context, f *os.File, data []byte, deadline
 	return nil
 }
 
+const is64bit = ^uint(0) >> 63 // 0 on 32-bit Linux, 1 on 64-bit Linux
+
+// siginfoChild mirrors Linux's 128-byte siginfo_t layout for SIGCHLD/waitid(2)
+// across 32-bit and 64-bit Linux architectures.
+type siginfoChild struct {
+	_      [0]uintptr
+	Signo  int32
+	_      [2 + is64bit]int32 // si_errno, si_code (swapped on MIPS), plus 64-bit pad
+	Pid    int32
+	Uid    uint32
+	Status int32
+	_      [128 - (6+is64bit)*4]byte
+}
+
 // waitProcessNoReap blocks until pid exits without reaping its zombie so the
 // PID/PGID remains kernel-pinned during pipe/PTY draining and process-group
 // signaling.
 func waitProcessNoReap(pid int) error {
-	var siginfo [16]uint64 // 128-byte 8-byte-aligned Linux siginfo_t
+	var si siginfoChild
 	for {
 		_, _, errno := syscall.Syscall6(
 			syscall.SYS_WAITID,
 			uintptr(waitidPPID),
 			uintptr(pid),
-			uintptr(unsafe.Pointer(&siginfo[0])),
+			uintptr(unsafe.Pointer(&si)),
 			uintptr(waitidWExited|waitidWNoWait),
 			0,
 			0,
 		)
-		runtime.KeepAlive(&siginfo)
+		runtime.KeepAlive(&si)
 		if errno == 0 {
 			return nil
 		}
@@ -1214,6 +1234,31 @@ func waitProcessNoReap(pid int) error {
 			continue
 		}
 		return errno
+	}
+}
+
+// processAlreadyExitedNoReap polls waitid(P_PID, pid, ..., WEXITED|WNOWAIT|WNOHANG)
+// without reaping pid and reports whether the leader has already exited.
+func processAlreadyExitedNoReap(pid int) bool {
+	var si siginfoChild
+	for {
+		_, _, errno := syscall.Syscall6(
+			syscall.SYS_WAITID,
+			uintptr(waitidPPID),
+			uintptr(pid),
+			uintptr(unsafe.Pointer(&si)),
+			uintptr(waitidWExited|waitidWNoWait|syscall.WNOHANG),
+			0,
+			0,
+		)
+		runtime.KeepAlive(&si)
+		if errno == syscall.EINTR {
+			continue
+		}
+		if errno != 0 {
+			return false
+		}
+		return si.Signo == int32(syscall.SIGCHLD) && si.Pid == int32(pid)
 	}
 }
 
