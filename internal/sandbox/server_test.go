@@ -882,3 +882,47 @@ func TestServerFileDownloadAbortsOnConcurrentGrowth(t *testing.T) {
 		})
 	}
 }
+
+func TestServerBodyReadTimeoutReturns408(t *testing.T) {
+	ws, _, srv := newTestServer(t, nil, WithAllowSelf(true))
+
+	for _, cancelCtx := range []bool{false, true} {
+		name := "active_ctx"
+		if cancelCtx {
+			name = "canceled_ctx"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if cancelCtx {
+				cancel()
+			}
+
+			// Stalled JSON body read -> 408 request_timeout (never masked by 503 or 400).
+			reqJSON := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/v1/exec", errReader{err: os.ErrDeadlineExceeded}).WithContext(ctx)
+			reqJSON.Header.Set("Content-Type", "application/json")
+			recJSON := httptest.NewRecorder()
+			srv.ServeHTTP(recJSON, reqJSON)
+			if recJSON.Code != http.StatusRequestTimeout {
+				t.Errorf("JSON body timeout status = %d, want 408 (body=%s)", recJSON.Code, recJSON.Body.String())
+			}
+			if er := decodeErrorResp(t, recJSON.Body.Bytes()); er.Code != "request_timeout" {
+				t.Errorf("JSON body timeout code = %q, want request_timeout", er.Code)
+			}
+
+			// Stalled file upload read -> 408 request_timeout (not 504 input_timeout or 503), no partial file left behind.
+			reqPut := httptest.NewRequest(http.MethodPut, "http://127.0.0.1/v1/files?chat_id=c1&path=inbox/stalled.bin", errReader{err: os.ErrDeadlineExceeded}).WithContext(ctx)
+			recPut := httptest.NewRecorder()
+			srv.ServeHTTP(recPut, reqPut)
+			if recPut.Code != http.StatusRequestTimeout {
+				t.Errorf("PUT body timeout status = %d, want 408 (body=%s)", recPut.Code, recPut.Body.String())
+			}
+			if er := decodeErrorResp(t, recPut.Body.Bytes()); er.Code != "request_timeout" {
+				t.Errorf("PUT body timeout code = %q, want request_timeout", er.Code)
+			}
+			if _, err := os.Lstat(filepath.Join(ws.RootDir(), "chats", "c1", "inbox", "stalled.bin")); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("expected no partial file after upload timeout, err=%v", err)
+			}
+		})
+	}
+}

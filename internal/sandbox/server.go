@@ -22,7 +22,10 @@ import (
 	"github.com/chemwolf6922/tiny-harness/internal/protocol"
 )
 
-var errPeerForbidden = errors.New("peer forbidden")
+var (
+	errPeerForbidden      = errors.New("peer forbidden")
+	errRequestBodyTimeout = errors.New("request body read timed out")
+)
 
 // ServerOption configures a Server instance.
 type ServerOption func(*Server)
@@ -336,6 +339,9 @@ func (s *Server) handleFilePut(w http.ResponseWriter, r *http.Request) {
 
 	relPath, written, err := s.ws.WriteFileAtomic(chatID, rawPath, r.Body, s.maxUploadBytes)
 	if err != nil {
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			err = fmt.Errorf("%w: %v", errRequestBodyTimeout, err)
+		}
 		s.writeMappedError(w, r, err)
 		return
 	}
@@ -412,6 +418,9 @@ func (s *Server) decodeJSONBody(r *http.Request, dst any) error {
 
 	var buf bytes.Buffer
 	if _, err := CopyBounded(&buf, r.Body, s.maxJSONBodyBytes); err != nil {
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			return fmt.Errorf("%w: %v", errRequestBodyTimeout, err)
+		}
 		if errors.Is(err, ErrTooLarge) {
 			return err
 		}
@@ -481,12 +490,16 @@ func (s *Server) writeMappedError(w http.ResponseWriter, r *http.Request, err er
 		writeError(w, http.StatusTooManyRequests, "too_many_sessions", err.Error())
 	case errors.Is(err, ErrRunnerClosed):
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", err.Error())
+	case errors.Is(err, errRequestBodyTimeout):
+		w.Header().Set("Connection", "close")
+		writeError(w, http.StatusRequestTimeout, "request_timeout", "request timed out")
 	case errors.Is(err, context.Canceled), errors.Is(r.Context().Err(), context.Canceled):
 		// Write an explicit non-200 error so a connected client (e.g., during
 		// daemon shutdown canceling BaseContext) never receives an implicit empty 200 OK.
 		w.Header().Set("Connection", "close")
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "request canceled")
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(r.Context().Err(), context.DeadlineExceeded):
+		w.Header().Set("Connection", "close")
 		writeError(w, http.StatusRequestTimeout, "request_timeout", "request timed out")
 	case errors.Is(err, os.ErrDeadlineExceeded):
 		writeError(w, http.StatusGatewayTimeout, "input_timeout", "timed out writing input to session")
