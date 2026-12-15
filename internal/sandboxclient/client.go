@@ -87,7 +87,7 @@ func (client *Client) Exec(ctx context.Context, req protocol.ExecRequest) (*prot
 		return nil, ErrTooLarge
 	}
 	if err := protocol.ValidateCallID(req.CallID); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
 	}
 	resp, err := client.postExec(ctx, "/v1/exec", req.ChatID, req)
 	if err == nil && resp.Running && !req.TTY && req.YieldMs == 0 {
@@ -101,7 +101,7 @@ func (client *Client) ExecInput(ctx context.Context, req protocol.ExecInputReque
 		return nil, ErrTooLarge
 	}
 	if err := protocol.ValidateSessionID(req.SessionID); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
 	}
 	resp, err := client.postExec(ctx, "/v1/exec/input", req.ChatID, req)
 	if err == nil && resp.Running && resp.SessionID != req.SessionID {
@@ -112,7 +112,7 @@ func (client *Client) ExecInput(ctx context.Context, req protocol.ExecInputReque
 
 func (client *Client) ExecKill(ctx context.Context, req protocol.ExecKillRequest) (*protocol.ExecResponse, error) {
 	if err := protocol.ValidateSessionID(req.SessionID); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
 	}
 	resp, err := client.postExec(ctx, "/v1/exec/kill", req.ChatID, req)
 	if err == nil && resp.Running {
@@ -123,7 +123,7 @@ func (client *Client) ExecKill(ctx context.Context, req protocol.ExecKillRequest
 
 func (client *Client) postExec(ctx context.Context, path, chatID string, payload any) (*protocol.ExecResponse, error) {
 	if err := protocol.ValidateChatID(chatID); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
 	}
 	data, err := json.Marshal(payload)
 	if err != nil {
@@ -148,7 +148,7 @@ func (client *Client) postExec(ctx context.Context, path, chatID string, payload
 
 func fileEndpoint(chatID, path string) (string, error) {
 	if err := protocol.ValidateChatID(chatID); err != nil {
-		return "", err
+		return "", fmt.Errorf("%w: %v", ErrInvalidRequest, err)
 	}
 	if path == "" {
 		return "", ErrInvalidRequest
@@ -171,19 +171,30 @@ func (conn *uploadConn) Close() error {
 	return err
 }
 
-// An HTTP server can respond before the transport finishes reading a PUT.
-// Only trust the byte count after the upload reader has observed clean EOF.
+const (
+	uploadReading uint32 = iota
+	uploadComplete
+	uploadInterrupted
+)
+
+// Closing a blocked source can itself produce EOF. Only the first transition
+// out of uploadReading determines whether the transfer finished normally.
 type uploadBody struct {
-	reader   io.Reader
-	bytes    int64
-	complete atomic.Bool
+	reader io.ReadCloser
+	bytes  int64
+	state  atomic.Uint32
+}
+
+func (body *uploadBody) closeSource() {
+	body.state.CompareAndSwap(uploadReading, uploadInterrupted)
+	body.reader.Close()
 }
 
 func (body *uploadBody) Read(buf []byte) (int, error) {
 	count, err := body.reader.Read(buf)
 	body.bytes += int64(count)
 	if err == io.EOF {
-		body.complete.Store(true)
+		body.state.CompareAndSwap(uploadReading, uploadComplete)
 	}
 	return count, err
 }
@@ -194,19 +205,19 @@ func (client *Client) Upload(ctx context.Context, chatID, path string, src io.Re
 	if src == nil {
 		return nil, ErrInvalidRequest
 	}
-	closeSource := sync.OnceFunc(func() { src.Close() })
+	body := &uploadBody{reader: http.MaxBytesReader(nil, src, protocol.MaxFileUploadBytes)}
+	closeSource := sync.OnceFunc(body.closeSource)
 	defer closeSource()
 	endpoint, err := fileEndpoint(chatID, path)
 	if err != nil {
 		return nil, err
 	}
 	upload := newClient(client.baseURL, closeSource)
-	body := &uploadBody{reader: http.MaxBytesReader(nil, src, protocol.MaxFileUploadBytes)}
 	result, err := requestJSON[protocol.FileUploadResponse](ctx, upload, http.MethodPut, endpoint, body)
 	if err != nil {
 		return nil, err
 	}
-	if !body.complete.Load() || result.Bytes != body.bytes || result.Path == "" {
+	if body.state.Load() != uploadComplete || result.Bytes != body.bytes || result.Path == "" {
 		return nil, ErrInvalidResponse
 	}
 	return result, nil

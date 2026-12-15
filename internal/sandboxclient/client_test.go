@@ -81,6 +81,23 @@ func TestJSONResponseBounds(t *testing.T) {
 	}
 }
 
+func TestInvalidIDs(t *testing.T) {
+	client := testClient(t, func(writer http.ResponseWriter, req *http.Request) {
+		t.Error("sent a request with an invalid ID")
+	})
+	ctx := t.Context()
+	_, call := client.Exec(ctx, protocol.ExecRequest{ChatID: "chat", CallID: "!"})
+	_, chat := client.Exec(ctx, protocol.ExecRequest{ChatID: "!", CallID: "call"})
+	_, input := client.ExecInput(ctx, protocol.ExecInputRequest{ChatID: "chat", SessionID: "!"})
+	_, kill := client.ExecKill(ctx, protocol.ExecKillRequest{ChatID: "chat", SessionID: "!"})
+	_, file := client.Download(ctx, "!", "file", io.Discard, 1)
+	for name, err := range map[string]error{"call": call, "chat": chat, "input": input, "kill": kill, "file": file} {
+		if !errors.Is(err, ErrInvalidRequest) {
+			t.Errorf("%s: got %v, want ErrInvalidRequest", name, err)
+		}
+	}
+}
+
 func TestExecRequestBounds(t *testing.T) {
 	client := testClient(t, func(writer http.ResponseWriter, req *http.Request) {
 		size, err := io.Copy(io.Discard, req.Body)
@@ -258,6 +275,19 @@ func TestUploadBlockedRead(t *testing.T) {
 				t.Fatal("upload blocked on source")
 			}
 		})
+	}
+}
+
+func TestUploadEOFOnClose(t *testing.T) {
+	source, producer := io.Pipe()
+	defer source.Close()
+	body := &uploadBody{reader: struct {
+		io.Reader
+		io.Closer
+	}{source, producer}}
+	body.closeSource()
+	if _, err := body.Read(make([]byte, 1)); err != io.EOF || body.state.Load() != uploadInterrupted {
+		t.Fatalf("EOF after interruption: %v, state %d", err, body.state.Load())
 	}
 }
 
