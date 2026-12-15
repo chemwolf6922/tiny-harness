@@ -41,24 +41,22 @@ jobs:
   docker-and-schema:
     name: Docker Build & Schema Validation
     runs-on: ubuntu-latest
+    env:
+      COMPOSE_FILE: docker-compose.yml
+      COMPOSE_PROJECT_NAME: tiny-harness-ci
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Validate docker-compose.yml
-        run: |
-          set -euo pipefail
-          if [ ! -f docker-compose.yml ]; then
-            echo "docker-compose.yml not present yet; skipping compose check."
-            exit 0
-          fi
-          docker compose config --quiet
+        run: docker compose config --quiet
 
-      - name: Build Docker images
+      - name: Build Docker images and verify non-root defaults
         run: |
           set -euo pipefail
-          docker build -f docker/Dockerfile.harness -t tiny-harness-harness:ci .
-          docker build -f docker/Dockerfile.sandbox -t tiny-harness-sandbox:ci .
+          docker compose build
+          docker image inspect "${COMPOSE_PROJECT_NAME}-harness" "${COMPOSE_PROJECT_NAME}-sandbox" |
+            jq -e 'all(.[]; .Config.User == "1000:1000")'
 
       - name: Verify Docker build context excludes config
         run: |
@@ -68,61 +66,64 @@ jobs:
           cp .dockerignore go.mod "$fixture/"
           touch "$fixture/config.json"
           docker build -f - "$fixture" <<'EOF'
-          FROM tiny-harness-harness:ci
+          FROM tiny-harness-ci-harness
           RUN --network=none --mount=type=bind,target=/context \
               test -f /context/go.mod && test ! -e /context/config.json
           EOF
 
-      - name: Smoke-test sandbox workspace and harness startup
+      - name: Smoke-test Compose startup and workspace persistence
         run: |
           set -euo pipefail
-          network=$(docker network create --internal "tiny-harness-ci-$$")
-          harness=''
-          sandbox=''
-          config=''
+          fixture=$(mktemp -d)
+          cp docker-compose.yml "$fixture/"
+          export COMPOSE_FILE="$fixture/docker-compose.yml"
           cleanup() {
             set +e
-            if [[ -n $harness ]]; then docker rm -fv "$harness"; fi
-            if [[ -n $sandbox ]]; then docker rm -fv "$sandbox"; fi
-            docker network rm "$network"
-            if [[ -n $config ]]; then rm -f "$config"; fi
+            docker compose down --volumes
+            rm -rf -- "$fixture"
           }
           trap cleanup EXIT
 
-          sandbox=$(docker run -d --init --network "$network" --network-alias sandbox --cap-drop ALL \
-            --security-opt no-new-privileges:true --tmpfs /tmp -v /workspace tiny-harness-sandbox:ci)
+          printf '{}\n' > "$fixture/config.json"
+          chmod 600 "$fixture/config.json"
+          if [[ $UID != 1000 ]]; then sudo chown 1000:1000 "$fixture/config.json"; fi
+          docker compose up --no-build --pull never --wait --wait-timeout 75
+          sandbox=$(docker compose ps -q sandbox)
+          harness=$(docker compose ps -q harness)
+          read -r -t 15 ready < <(docker logs --follow "$harness" 2>&1)
+          [[ $ready == *'"msg":"harness ready"'* ]]
 
-          check_ready() {
-            docker exec "$sandbox" curl -fsS --retry 5 --retry-connrefused --retry-delay 1 \
-              --max-time 3 -o /dev/null http://127.0.0.1:7331/health
-            docker exec "$sandbox" sandboxd healthcheck
-          }
-          check_ready
+          docker network inspect "${COMPOSE_PROJECT_NAME}_harness_internal" |
+            jq -e '.[0].Internal and .[0].Options["com.docker.network.bridge.name"] == "br-th-internal"'
+          docker inspect "$harness" "$sandbox" | jq -e '
+            def local_name: ltrimstr(env.COMPOSE_PROJECT_NAME + "_");
+            def networks: .NetworkSettings.Networks | keys | map(local_name);
+            def volumes: [.Mounts[] | select(.Type == "volume") | [.Destination, (.Name | local_name)]];
+            (.[0] | networks) == ["harness_egress", "harness_internal"] and
+            (.[1] | networks) == ["harness_internal", "sandbox_egress"] and
+            all(.[]; (.HostConfig.PortBindings | length) == 0) and
+            (.[0] | volumes) == [["/data", "harness_data"]] and
+            (.[1] | volumes) == [["/workspace", "sandbox_workspace"]] and
+            any(.[0].Mounts[]; .Destination == "/etc/tiny-harness/config.json" and .RW == false) and
+            all(.[1].Mounts[]; .Type == "volume" or .Type == "tmpfs")'
+
+          docker exec "$sandbox" curl -fsS --max-time 3 -o /dev/null http://127.0.0.1:7331/health
           [[ $(docker exec "$sandbox" id -u) == 1000 ]]
           [[ $(docker exec "$sandbox" id -g) == 1000 ]]
           [[ $(docker exec "$sandbox" stat -c %u:%g /workspace) == 1000:1000 ]]
           [[ $(docker exec "$sandbox" stat -c %u:%g:%a /usr/local/bin/sandboxd) == 0:0:755 ]]
           docker exec "$sandbox" cat /workspace/AGENTS.md | cmp - docker/sandbox-agents.md
 
-          printf 'custom instructions\n' | docker exec -i "$sandbox" tee /workspace/AGENTS.md >/dev/null
-          docker restart "$sandbox"
-          check_ready
-          [[ $(docker exec "$sandbox" cat /workspace/AGENTS.md) == 'custom instructions' ]]
-
-          config=$(mktemp "$PWD/config.json.XXXXXXXX")
-          printf '{}\n' > "$config"
-          if [[ $UID != 1000 ]]; then sudo chown 1000:1000 "$config"; fi
-          harness=$(docker run -d --network "$network" --read-only --cap-drop ALL \
-            --security-opt no-new-privileges:true --tmpfs /tmp:size=64m,noexec,nosuid \
-            -v /data -v "$config:/etc/tiny-harness/config.json:ro" tiny-harness-harness:ci)
-          read -r -t 15 ready < <(docker logs --follow "$harness" 2>&1)
-          [[ $ready == *'"msg":"harness ready"'* ]]
           [[ $(docker exec "$harness" id -u) == 1000 ]]
           [[ $(docker exec "$harness" id -g) == 1000 ]]
           [[ $(docker exec "$harness" stat -c %u:%g:%a /data) == 1000:1000:700 ]]
           [[ $(docker exec "$harness" stat -c %u:%g:%a /usr/local/bin/harness) == 0:0:755 ]]
           docker stop --timeout 5 "$harness"
           [[ $(docker inspect -f '{{.State.ExitCode}}' "$harness") == 0 ]]
+
+          printf 'custom instructions\n' | docker exec -i "$sandbox" tee /workspace/AGENTS.md >/dev/null
+          docker compose up --no-build --pull never --wait --wait-timeout 75 --force-recreate sandbox
+          [[ $(docker compose exec -T sandbox cat /workspace/AGENTS.md) == 'custom instructions' ]]
 
       - name: Validate config.schema.json
         run: |

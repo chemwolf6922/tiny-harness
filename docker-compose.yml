@@ -1,0 +1,70 @@
+services:
+  harness:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.harness
+    user: "1000:1000"
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - type: bind
+        source: ./config.json
+        target: /etc/tiny-harness/config.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - harness_data:/data
+    networks:
+      - harness_internal
+      - harness_egress
+    depends_on:
+      sandbox:
+        condition: service_healthy
+
+  sandbox:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.sandbox
+    user: "1000:1000"
+    restart: unless-stopped
+    init: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
+    shm_size: "1gb"
+    volumes:
+      - sandbox_workspace:/workspace
+    networks:
+      - harness_internal
+      - sandbox_egress
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/sandboxd", "healthcheck"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  harness_data:
+  sandbox_workspace:
+
+networks:
+  harness_internal:
+    internal: true
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.name: br-th-internal
+  harness_egress:
+    enable_ipv6: false
+  sandbox_egress:
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.name: br-th-sandbox
