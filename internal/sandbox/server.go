@@ -129,11 +129,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	switch r.URL.Path {
 	case "/v1/exec":
-		s.handleExec(w, r)
+		handleExec(s, w, r, s.runner.Exec)
 	case "/v1/exec/input":
-		s.handleExecInput(w, r)
+		handleExec(s, w, r, s.runner.ExecInput)
 	case "/v1/exec/kill":
-		s.handleExecKill(w, r)
+		handleExec(s, w, r, s.runner.ExecKill)
 	case "/v1/files":
 		s.handleFiles(w, r)
 	default:
@@ -268,55 +268,38 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
+func handleExec[Request any](s *Server, w http.ResponseWriter, r *http.Request, run func(context.Context, Request) (*protocol.ExecResponse, error)) {
 	if !requirePostJSON(w, r) {
 		return
 	}
-	var req protocol.ExecRequest
+	var req Request
 	if err := s.decodeJSONBody(r, &req); err != nil {
 		s.writeMappedError(w, r, err)
 		return
 	}
-	resp, err := s.runner.Exec(r.Context(), req)
+	resp, err := run(r.Context(), req)
 	if err != nil {
 		s.writeMappedError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, resp)
-}
-
-func (s *Server) handleExecInput(w http.ResponseWriter, r *http.Request) {
-	if !requirePostJSON(w, r) {
+	launch, initial := any(req).(protocol.ExecRequest)
+	if !initial || !resp.Running {
+		writeJSON(w, http.StatusOK, resp)
 		return
 	}
-	var req protocol.ExecInputRequest
-	if err := s.decodeJSONBody(r, &req); err != nil {
+	if err = r.Context().Err(); err != nil {
 		s.writeMappedError(w, r, err)
-		return
+	} else if err = writeJSON(w, http.StatusOK, resp); err == nil {
+		err = http.NewResponseController(w).Flush()
+		if errors.Is(err, http.ErrNotSupported) {
+			err = nil
+		}
 	}
-	resp, err := s.runner.ExecInput(r.Context(), req)
-	if err != nil {
-		s.writeMappedError(w, r, err)
-		return
+	if err != nil || r.Context().Err() != nil {
+		_, _ = s.runner.ExecKill(context.WithoutCancel(r.Context()), protocol.ExecKillRequest{
+			ChatID: launch.ChatID, SessionID: resp.SessionID,
+		})
 	}
-	writeJSON(w, http.StatusOK, resp)
-}
-
-func (s *Server) handleExecKill(w http.ResponseWriter, r *http.Request) {
-	if !requirePostJSON(w, r) {
-		return
-	}
-	var req protocol.ExecKillRequest
-	if err := s.decodeJSONBody(r, &req); err != nil {
-		s.writeMappedError(w, r, err)
-		return
-	}
-	resp, err := s.runner.ExecKill(r.Context(), req)
-	if err != nil {
-		s.writeMappedError(w, r, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleFiles(w http.ResponseWriter, r *http.Request) {
@@ -343,7 +326,8 @@ func (s *Server) handleFilePut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	relPath, written, err := s.ws.WriteFileAtomic(chatID, rawPath, requestBodyReader{r: r.Body, ctx: r.Context()}, s.maxUploadBytes)
+	body := requestBodyReader{r: r.Body, ctx: r.Context()}
+	relPath, written, err := s.ws.writeFileAtomic(r.Context(), chatID, rawPath, body, s.maxUploadBytes)
 	if err != nil {
 		s.writeMappedError(w, r, err)
 		return
@@ -450,14 +434,14 @@ func (b requestBodyReader) Read(p []byte) (int, error) {
 		return 0, io.EOF
 	}
 	n, err := b.r.Read(p)
-	if err == nil || errors.Is(err, io.EOF) {
-		return n, err
-	}
 	if errors.Is(err, os.ErrDeadlineExceeded) {
 		return n, fmt.Errorf("%w: %v", errRequestBodyTimeout, err)
 	}
-	if b.ctx.Err() != nil {
-		return n, b.ctx.Err()
+	if ctxErr := b.ctx.Err(); ctxErr != nil {
+		return n, ctxErr
+	}
+	if err == nil || errors.Is(err, io.EOF) {
+		return n, err
 	}
 	return n, fmt.Errorf("%w: read request body: %v", ErrInvalidRequest, err)
 }
@@ -533,21 +517,23 @@ func writeError(w http.ResponseWriter, status int, code, msg string) {
 	})
 }
 
-func writeJSON(w http.ResponseWriter, status int, v any) {
+func writeJSON(w http.ResponseWriter, status int, v any) error {
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(defaultJSONWriteTimeout))
-	data, err := json.Marshal(v)
-	if err != nil {
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.WriteHeader(http.StatusInternalServerError)
-		_, _ = w.Write([]byte(`{"error":"failed to encode response","code":"internal_error"}` + "\n"))
-		return
-	}
-	data = append(data, '\n')
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	data, err := json.Marshal(v)
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":"failed to encode response","code":"internal_error"}` + "\n"))
+		return err
+	}
+	data = append(data, '\n')
 	w.WriteHeader(status)
-	_, _ = w.Write(data)
+	written, err := w.Write(data)
+	if err == nil && written != len(data) {
+		return io.ErrShortWrite
+	}
+	return err
 }
 
 type commitWriter struct {

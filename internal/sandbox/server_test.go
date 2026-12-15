@@ -487,6 +487,42 @@ func TestServerExecOneShotInteractiveAndErrors(t *testing.T) {
 	}
 }
 
+type failedHandoffWriter struct {
+	*httptest.ResponseRecorder
+	buffered bool
+}
+
+func (writer failedHandoffWriter) Write(data []byte) (int, error) {
+	if writer.buffered {
+		return writer.ResponseRecorder.Write(data)
+	}
+	return 0, io.ErrClosedPipe
+}
+
+func (writer failedHandoffWriter) FlushError() error { return io.ErrClosedPipe }
+
+func TestServerFailedSessionHandoffReleasesSlot(t *testing.T) {
+	for _, buffered := range []bool{false, true} {
+		t.Run(fmt.Sprintf("buffered=%t", buffered), func(t *testing.T) {
+			_, runner, srv := newTestServer(t, []RunnerOption{WithMaxSessions(1)}, WithAllowSelf(true))
+			body := strings.NewReader(`{"chat_id":"c1","call_id":"start","cmd":"cat","yield_ms":10}`)
+			req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/v1/exec", body)
+			req.Header.Set("Content-Type", "application/json")
+			writer := failedHandoffWriter{httptest.NewRecorder(), buffered}
+			srv.ServeHTTP(writer, req)
+			if writer.Code != http.StatusOK {
+				t.Fatalf("initial exec status = %d", writer.Code)
+			}
+			resp, err := runner.Exec(t.Context(), protocol.ExecRequest{
+				ChatID: "c1", CallID: "after", Cmd: "echo ok", YieldMs: 1000,
+			})
+			if err != nil || resp.Stdout != "ok\n" {
+				t.Fatalf("exec after failed handoff: resp=%+v err=%v", resp, err)
+			}
+		})
+	}
+}
+
 func TestServerExecDisconnectKillsProcessGroup(t *testing.T) {
 	ws, _, srv := newTestServer(t, nil, WithAllowSelf(true))
 	ts := httptest.NewServer(srv)
@@ -880,6 +916,29 @@ func TestServerFileDownloadAbortsOnConcurrentGrowth(t *testing.T) {
 				t.Fatalf("expected aborted stream error when file grew past maxDownloadBytes, got nil (status=%d)", resp.StatusCode)
 			}
 		})
+	}
+}
+
+func TestServerCanceledUploadPreservesDestination(t *testing.T) {
+	ws, _, srv := newTestServer(t, nil, WithAllowSelf(true))
+	path, _, err := ws.WriteFileAtomic("c1", "inbox/doc", strings.NewReader("original"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	body := readerFunc(func(buf []byte) (int, error) {
+		cancel()
+		return copy(buf, "replacement"), io.EOF
+	})
+	req := httptest.NewRequestWithContext(ctx, http.MethodPut, "http://127.0.0.1/v1/files?chat_id=c1&path=inbox/doc", body)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Errorf("canceled upload status = %d, want 503", rec.Code)
+	}
+	if data, err := ws.root.ReadFile(path); err != nil || string(data) != "original" {
+		t.Errorf("destination = %q, err = %v; want original", data, err)
 	}
 }
 
