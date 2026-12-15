@@ -63,11 +63,31 @@ jobs:
             echo "docker/Dockerfile.harness not present yet; skipping build."
           fi
 
-          if [ -f docker/Dockerfile.sandbox ]; then
-            docker build -f docker/Dockerfile.sandbox -t tiny-harness-sandbox:ci .
-          else
-            echo "docker/Dockerfile.sandbox not present yet; skipping build."
-          fi
+          docker build -f docker/Dockerfile.sandbox -t tiny-harness-sandbox:ci .
+
+      - name: Smoke-test sandbox workspace initialization
+        run: |
+          set -euo pipefail
+          sandbox=$(docker run -d --init --network none --cap-drop ALL \
+            --security-opt no-new-privileges:true --tmpfs /tmp -v /workspace tiny-harness-sandbox:ci)
+          trap 'docker rm -fv "$sandbox"' EXIT
+
+          check_ready() {
+            docker exec "$sandbox" curl -fsS --retry 5 --retry-connrefused --retry-delay 1 \
+              --max-time 3 -o /dev/null http://127.0.0.1:7331/health
+            docker exec "$sandbox" sandboxd healthcheck
+          }
+          check_ready
+          [[ $(docker exec "$sandbox" id -u) == 1000 ]]
+          [[ $(docker exec "$sandbox" id -g) == 1000 ]]
+          [[ $(docker exec "$sandbox" stat -c %u:%g /workspace) == 1000:1000 ]]
+          [[ $(docker exec "$sandbox" stat -c %u:%g:%a /usr/local/bin/sandboxd) == 0:0:755 ]]
+          docker exec "$sandbox" cat /workspace/AGENTS.md | cmp - docker/sandbox-agents.md
+
+          printf 'custom instructions\n' | docker exec -i "$sandbox" tee /workspace/AGENTS.md >/dev/null
+          docker restart "$sandbox"
+          check_ready
+          [[ $(docker exec "$sandbox" cat /workspace/AGENTS.md) == 'custom instructions' ]]
 
       - name: Validate config.schema.json
         run: |

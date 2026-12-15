@@ -1,0 +1,28 @@
+FROM golang:1.25.12-bookworm AS build
+
+WORKDIR /src
+COPY go.mod ./
+COPY cmd/sandboxd/*.go ./cmd/sandboxd/
+COPY internal/protocol/*.go ./internal/protocol/
+COPY internal/sandbox/*.go ./internal/sandbox/
+RUN --network=none CGO_ENABLED=0 go build -trimpath -o /out/sandboxd ./cmd/sandboxd
+
+FROM debian:bookworm-slim
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        bash ca-certificates curl git jq poppler-utils python3 ripgrep tar unzip \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN groupadd --gid 1000 agent \
+    && useradd --uid 1000 --gid agent --create-home --shell /bin/bash agent \
+    && install -d -m 0755 /etc/sandbox \
+    && install -d -o agent -g agent /workspace
+
+COPY --from=build --chmod=0755 /out/sandboxd /usr/local/bin/sandboxd
+COPY --chown=0:0 --chmod=0644 docker/sandbox-agents.md /etc/sandbox/AGENTS.md
+
+USER 1000:1000
+WORKDIR /workspace
+HEALTHCHECK --interval=10s --timeout=3s --retries=5 CMD ["/usr/local/bin/sandboxd", "healthcheck"]
+ENTRYPOINT ["/usr/local/bin/sandboxd"]
