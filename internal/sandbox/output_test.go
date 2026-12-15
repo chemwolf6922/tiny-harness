@@ -211,6 +211,53 @@ func TestOutputCollectorSpoolCapAcrossPolls(t *testing.T) {
 	}
 }
 
+func TestOutputCollectorExactSpoolCapAndRepeatedWrap(t *testing.T) {
+	ws := openOutputTestWorkspace(t)
+	collector := newOutputCollector(ws, "chat", "wrap", 200, int64(streamKeepBytes))
+	defer collector.Close()
+	chunk := bytes.Repeat([]byte("x"), streamKeepBytes)
+	copy(chunk, "first")
+	collector.WriteStdout(chunk)
+	if collector.spoolFile != nil || collector.spoolCapped || collector.SpoolErr() != nil {
+		t.Fatal("exactly full spool should be closed without reporting lost bytes")
+	}
+	collector.WriteStdout([]byte("y"))
+	collector.WriteStdout(chunk)
+	collector.WriteStdout(chunk[:len(chunk)-2])
+	collector.WriteStdout([]byte("last"))
+	stdout, _, truncated, path := collector.Snapshot(200, false)
+	if !truncated || path == "" || !strings.Contains(stdout, "partial output") || !strings.HasPrefix(stdout, "first") || !strings.HasSuffix(stdout, "last") {
+		t.Fatalf("preview after repeated ring wraps = %q, truncated=%v path=%q", stdout, truncated, path)
+	}
+}
+
+func TestOutputCollectorSpoolCapAcrossSplitRune(t *testing.T) {
+	for _, test := range []struct {
+		limit int64
+		path  string
+	}{
+		{3, ""},
+		{4, ".tmp/tool_split.txt"},
+	} {
+		ws := openOutputTestWorkspace(t)
+		collector := newOutputCollector(ws, "chat", "split", 2, test.limit)
+		collector.WriteStdout([]byte("abc\xe2"))
+		collector.WriteStderr([]byte("\xf0\x9f"))
+		collector.Snapshot(3, false)
+		collector.WriteStderr([]byte("\x9a\x80xyz"))
+		if _, _, truncated, path := collector.Snapshot(2, false); !truncated || path != "" {
+			t.Errorf("limit %d: unrelated stderr poll truncated=%v path=%q, want truncated without spool", test.limit, truncated, path)
+		}
+		collector.WriteStdout([]byte("\x82\xac"))
+		collector.WriteStderr([]byte("z"))
+		collector.Close()
+		stdout, _, truncated, path := collector.Snapshot(1, true)
+		if !truncated || stdout != "\u20ac" || path != test.path {
+			t.Errorf("limit %d: stdout=%q truncated=%v path=%q, want first rune and path %q", test.limit, stdout, truncated, path, test.path)
+		}
+	}
+}
+
 func TestOutputCollectorSnapshotLimitsAndCloseSemantics(t *testing.T) {
 	t.Run("tighter snapshot limit after close lazily spools", func(t *testing.T) {
 		ws := openOutputTestWorkspace(t)

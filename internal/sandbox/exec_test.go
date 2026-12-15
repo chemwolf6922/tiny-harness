@@ -13,6 +13,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unsafe"
 
@@ -831,6 +832,29 @@ func TestExecMaxSessionsAndRunnerClose(t *testing.T) {
 	}
 }
 
+func TestRunnerConcurrentCloseWaitsForLaunch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		_, runner := newTestRunner(t)
+		if err := runner.beginExec(false); err != nil {
+			t.Fatal(err)
+		}
+		finished := make(chan error, 2)
+		for range 2 {
+			go func() { finished <- runner.Close() }()
+		}
+		synctest.Wait()
+		if len(finished) != 0 {
+			t.Error("Close returned with a launch still in flight")
+		}
+		runner.inFlight.Done()
+		for range 2 {
+			if err := <-finished; err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+}
+
 func TestExecValidationErrors(t *testing.T) {
 	t.Parallel()
 	if _, err := NewRunner(nil); !errors.Is(err, ErrInvalidRequest) {
@@ -888,6 +912,27 @@ func TestExecValidationErrors(t *testing.T) {
 		SessionID: "bad/id",
 	}); !errors.Is(err, ErrInvalidRequest) {
 		t.Fatalf("expected ErrInvalidRequest for bad kill session_id, got %v", err)
+	}
+}
+
+func TestCanceledHandoffKeepsSlotUntilTeardown(t *testing.T) {
+	_, runner := newTestRunner(t, WithMaxSessions(1))
+	if err := runner.beginExec(true); err != nil {
+		t.Fatal(err)
+	}
+	runner.inFlight.Done()
+	defer runner.releaseInteractiveSlot()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	session := &execSession{id: "pending", done: make(chan struct{})}
+	if _, err := runner.commitInteractiveSession(ctx, session); !errors.Is(err, context.Canceled) {
+		t.Fatalf("handoff error = %v, want cancellation", err)
+	}
+	if err := runner.beginExec(true); err == nil {
+		runner.inFlight.Done()
+		t.Fatal("admitted another session before the canceled command was reaped")
+	} else if !errors.Is(err, ErrTooManySessions) {
+		t.Fatalf("beginExec error = %v, want session limit", err)
 	}
 }
 
@@ -1049,10 +1094,13 @@ func TestStartSessionPinnedCwdSurvivesConcurrentRename(t *testing.T) {
 		t.Fatalf("Symlink: %v", err)
 	}
 
-	collector := newOutputCollector(ws, "oc_pin", "call_pin", protocol.MaxInlineChars, protocol.MaxSpoolBytes)
-	s, err := startSession(r, "", "oc_pin", `pwd; cat marker.txt`, dirFile, false, false, 24, 80, 5*time.Second, collector)
+	s, err := r.startSession(protocol.ExecRequest{
+		ChatID:     "oc_pin",
+		CallID:     "call_pin",
+		Cmd:        `pwd; cat marker.txt`,
+		TimeoutSec: 5,
+	}, "", dirFile)
 	if err != nil {
-		collector.Close()
 		t.Fatalf("startSession: %v", err)
 	}
 	_ = dirFile.Close()
@@ -1213,6 +1261,43 @@ func TestExecInputBlockedWriteCancelDeadlineAndRecovery(t *testing.T) {
 	}
 	if !strings.Contains(finalResp.Stdout, "AFTER_RECOVERY") {
 		t.Fatalf("expected AFTER_RECOVERY in stdout tail, got %q", finalResp.Stdout)
+	}
+}
+
+func TestExecInputCanceledBeforeSnapshotPreservesOutput(t *testing.T) {
+	_, runner := newTestRunner(t)
+	session := &execSession{
+		id:        "pending",
+		chatID:    "chat",
+		collector: newOutputCollector(nil, "chat", "call", 100, 1024),
+		outputCh:  make(chan struct{}, 1),
+		done:      make(chan struct{}),
+	}
+	runner.sessions[session.id] = session
+	session.collector.WriteStdout([]byte("unread"))
+	ctx, cancel := context.WithCancel(t.Context())
+	session.snapMu.Lock()
+	started := make(chan struct{})
+	result := make(chan error, 1)
+	go func() {
+		close(started)
+		_, err := runner.liveOrKilledResponse(ctx, session, 100)
+		result <- err
+	}()
+	<-started
+	cancel()
+	session.snapMu.Unlock()
+	if err := <-result; !errors.Is(err, context.Canceled) {
+		t.Fatalf("snapshot error = %v, want cancellation", err)
+	}
+	if len(session.outputCh) != 1 {
+		t.Fatal("canceled snapshot did not restore output notification")
+	}
+	resp, err := runner.ExecInput(t.Context(), protocol.ExecInputRequest{
+		ChatID: session.chatID, SessionID: session.id, YieldMs: 50,
+	})
+	if err != nil || resp.Stdout != "unread" || session.collector.HasUnread() {
+		t.Fatalf("next poll: resp=%+v err=%v", resp, err)
 	}
 }
 

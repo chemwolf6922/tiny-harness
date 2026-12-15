@@ -3,12 +3,12 @@
 package sandbox
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"os"
 	"os/exec"
@@ -95,7 +95,7 @@ type Runner struct {
 	onLeaderExited  func(*execSession)
 
 	mu                 sync.Mutex
-	closed             bool
+	shutdownDone       chan struct{}
 	pendingInteractive int
 	inFlight           sync.WaitGroup
 	sessions           map[string]*execSession
@@ -129,15 +129,15 @@ func NewRunner(ws *Workspace, opts ...RunnerOption) (*Runner, error) {
 // for process groups and drain goroutines to exit.
 func (r *Runner) Close() error {
 	r.mu.Lock()
-	if r.closed {
+	if done := r.shutdownDone; done != nil {
 		r.mu.Unlock()
+		<-done
 		return nil
 	}
-	r.closed = true
+	r.shutdownDone = make(chan struct{})
+	defer close(r.shutdownDone)
 	r.mu.Unlock()
 
-	// Wait for any Exec admitted before r.closed=true to either register in
-	// r.live or tear down after observing ErrRunnerClosed.
 	r.inFlight.Wait()
 
 	r.mu.Lock()
@@ -175,71 +175,62 @@ func (r *Runner) Exec(ctx context.Context, req protocol.ExecRequest) (*protocol.
 	}
 
 	interactive := req.TTY || req.YieldMs > 0
-	rows := req.Rows
-	if rows == 0 {
-		rows = protocol.DefaultPTYRows
-	}
-	cols := req.Cols
-	if cols == 0 {
-		cols = protocol.DefaultPTYCols
-	}
-
-	yieldMs := req.YieldMs
-	if interactive && yieldMs == 0 {
-		yieldMs = protocol.DefaultExecYieldMs
-	}
-	if yieldMs > protocol.MaxExecYieldMs {
-		yieldMs = protocol.MaxExecYieldMs
-	}
-
-	var timeout time.Duration
-	if req.TimeoutSec > 0 {
-		timeout = time.Duration(req.TimeoutSec) * time.Second
-	}
-
-	maxInline := normalizeInlineLimit(req.MaxInlineChars)
-	maxSpool := req.MaxSpoolBytes
-	if maxSpool == 0 || maxSpool > protocol.MaxSpoolBytes {
-		maxSpool = protocol.MaxSpoolBytes
-	}
-
 	if err := r.beginExec(interactive); err != nil {
 		return nil, err
 	}
-	inFlightActive := true
-	finishLaunch := func() {
-		if !inFlightActive {
-			return
-		}
-		inFlightActive = false
-		r.inFlight.Done()
-	}
-	defer finishLaunch()
-
 	reserved := interactive
-	releaseReservation := func() {
-		if !reserved {
-			return
+	defer func() {
+		if reserved {
+			r.releaseInteractiveSlot()
 		}
-		reserved = false
-		r.mu.Lock()
-		r.pendingInteractive--
-		r.mu.Unlock()
-	}
-	defer releaseReservation()
+	}()
 
+	session, err := r.launch(ctx, req, interactive)
+	if err != nil {
+		return nil, err
+	}
+
+	var yield <-chan time.Time
+	if interactive {
+		yield = time.After(execYield(req.YieldMs))
+	}
+	select {
+	case <-session.done:
+		return session.finalResponse(req.MaxInlineChars), nil
+	case <-ctx.Done():
+		session.killAndWait()
+		return nil, ctx.Err()
+	case <-yield:
+	}
+
+	exited, err := r.commitInteractiveSession(ctx, session)
+	if err != nil {
+		session.killAndWait()
+		return nil, err
+	}
+	if exited {
+		return session.finalResponse(req.MaxInlineChars), nil
+	}
+	reserved = false
+	resp, err := r.liveOrKilledResponse(ctx, session, req.MaxInlineChars)
+	if err != nil {
+		session.killAndWait()
+		r.removeSession(session)
+	}
+	return resp, err
+}
+
+func execYield(ms int) time.Duration {
+	return time.Duration(min(cmp.Or(ms, protocol.DefaultExecYieldMs), protocol.MaxExecYieldMs)) * time.Millisecond
+}
+
+func (r *Runner) launch(ctx context.Context, req protocol.ExecRequest, interactive bool) (*execSession, error) {
+	defer r.inFlight.Done()
 	dirFile, err := r.ws.OpenDirPinned(req.ChatID, req.Cwd)
 	if err != nil {
 		return nil, err
 	}
-	dirClosed := false
-	closeDir := func() {
-		if !dirClosed {
-			dirClosed = true
-			_ = dirFile.Close()
-		}
-	}
-	defer closeDir()
+	defer dirFile.Close()
 
 	sessionID := ""
 	if interactive {
@@ -249,66 +240,18 @@ func (r *Runner) Exec(ctx context.Context, req protocol.ExecRequest) (*protocol.
 		}
 	}
 
-	collector := newOutputCollector(r.ws, req.ChatID, req.CallID, maxInline, maxSpool)
-	s, err := startSession(r, sessionID, req.ChatID, req.Cmd, dirFile, req.TTY, interactive, rows, cols, timeout, collector)
-	runtime.KeepAlive(dirFile)
-	closeDir()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	session, err := r.startSession(req, sessionID, dirFile)
 	if err != nil {
-		collector.Close()
 		return nil, err
 	}
-
-	if err := r.registerLive(s); err != nil {
-		s.killProcessGroup()
-		<-s.done
+	if err := r.registerLive(session); err != nil {
+		session.killAndWait()
 		return nil, err
 	}
-	finishLaunch()
-
-	if !interactive {
-		select {
-		case <-s.done:
-			return s.finalResponse(maxInline), nil
-		default:
-		}
-		select {
-		case <-s.done:
-			return s.finalResponse(maxInline), nil
-		case <-ctx.Done():
-			s.killProcessGroup()
-			<-s.done
-			return nil, ctx.Err()
-		}
-	}
-
-	yieldTimer := time.NewTimer(time.Duration(yieldMs) * time.Millisecond)
-	defer yieldTimer.Stop()
-
-	select {
-	case <-s.done:
-		return s.finalResponse(maxInline), nil
-	case <-ctx.Done():
-		s.killProcessGroup()
-		<-s.done
-		return nil, ctx.Err()
-	case <-yieldTimer.C:
-		select {
-		case <-s.done:
-			return s.finalResponse(maxInline), nil
-		default:
-		}
-		reserved = false
-		alreadyExited, err := r.commitInteractiveSession(s)
-		if err != nil {
-			s.killProcessGroup()
-			<-s.done
-			return nil, err
-		}
-		if alreadyExited {
-			return s.finalResponse(maxInline), nil
-		}
-		return s.liveResponse(maxInline), nil
-	}
+	return session, nil
 }
 
 // ExecInput writes optional input to a running interactive session (or polls
@@ -324,42 +267,25 @@ func (r *Runner) ExecInput(ctx context.Context, req protocol.ExecInputRequest) (
 		return nil, err
 	}
 
-	yieldMs := req.YieldMs
-	if yieldMs == 0 {
-		yieldMs = protocol.DefaultExecYieldMs
-	}
-	if yieldMs > protocol.MaxExecYieldMs {
-		yieldMs = protocol.MaxExecYieldMs
-	}
-	maxInline := normalizeInlineLimit(req.MaxInlineChars)
-
 	s, alreadyExited, err := r.lookupOrReapExited(req.ChatID, req.SessionID, req.CloseStdin)
 	if err != nil {
 		return nil, err
 	}
 	if alreadyExited {
-		return s.finalResponse(maxInline), nil
+		return s.finalResponse(req.MaxInlineChars), nil
 	}
 
-	yieldDur := time.Duration(yieldMs) * time.Millisecond
-	yieldDeadline := time.Now().Add(yieldDur)
-	writeDeadline := yieldDeadline
-	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(writeDeadline) {
-		writeDeadline = ctxDeadline
-	}
-
-	pollOnly := req.Input == "" && !req.CloseStdin
-	if !pollOnly {
+	deadline := time.Now().Add(execYield(req.YieldMs))
+	var output <-chan struct{}
+	if req.Input != "" || req.CloseStdin {
+		writeDeadline := deadline
+		if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+			writeDeadline = ctxDeadline
+		}
 		if err := s.writeAndMaybeClose(ctx, req.Input, req.CloseStdin, writeDeadline); err != nil {
 			return nil, err
 		}
-	}
-
-	if resp := r.tryFinalResponse(s, maxInline); resp != nil {
-		return resp, nil
-	}
-
-	if pollOnly {
+	} else {
 		// Drain any stale wakeup token before checking HasUnread so no new
 		// output arriving concurrently can miss a wakeup.
 		select {
@@ -367,77 +293,36 @@ func (r *Runner) ExecInput(ctx context.Context, req protocol.ExecInputRequest) (
 		default:
 		}
 		if s.collector.HasUnread() {
-			if resp := r.tryFinalResponse(s, maxInline); resp != nil {
-				return resp, nil
-			}
-			return r.liveOrKilledResponse(ctx, s, maxInline)
+			return r.liveOrKilledResponse(ctx, s, req.MaxInlineChars)
 		}
-	}
-
-	remaining := time.Until(yieldDeadline)
-	if remaining <= 0 {
-		if resp := r.tryFinalResponse(s, maxInline); resp != nil {
-			return resp, nil
-		}
-		return r.liveOrKilledResponse(ctx, s, maxInline)
-	}
-
-	yieldTimer := time.NewTimer(remaining)
-	defer yieldTimer.Stop()
-
-	if pollOnly {
+		output = s.outputCh
 		if r.onPollWait != nil {
 			r.onPollWait()
-		}
-		select {
-		case <-s.done:
-			return r.finishExitedResponse(s, maxInline), nil
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-s.outputCh:
-			// Coalesce rapid burst chunks briefly (or return immediately if the
-			// process exits during the coalesce window).
-			coalesce := min(time.Until(yieldDeadline), r.pollCoalesce)
-			if coalesce > 0 {
-				cTimer := time.NewTimer(coalesce)
-				defer cTimer.Stop()
-				if r.onPollCoalesce != nil {
-					r.onPollCoalesce()
-				}
-				select {
-				case <-s.done:
-					return r.finishExitedResponse(s, maxInline), nil
-				case <-ctx.Done():
-					// Restore output readiness notification for any concurrent
-					// waiter since this canceled poll did not consume output.
-					s.notifyOutput()
-					return nil, ctx.Err()
-				case <-cTimer.C:
-				}
-			}
-			if resp := r.tryFinalResponse(s, maxInline); resp != nil {
-				return resp, nil
-			}
-			return r.liveOrKilledResponse(ctx, s, maxInline)
-		case <-yieldTimer.C:
-			if resp := r.tryFinalResponse(s, maxInline); resp != nil {
-				return resp, nil
-			}
-			return r.liveOrKilledResponse(ctx, s, maxInline)
 		}
 	}
 
 	select {
 	case <-s.done:
-		return r.finishExitedResponse(s, maxInline), nil
+		return r.finishExitedResponse(s, req.MaxInlineChars), nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
-	case <-yieldTimer.C:
-		if resp := r.tryFinalResponse(s, maxInline); resp != nil {
-			return resp, nil
+	case <-time.After(time.Until(deadline)):
+	case <-output:
+		if r.onPollCoalesce != nil {
+			r.onPollCoalesce()
 		}
-		return r.liveOrKilledResponse(ctx, s, maxInline)
+		select {
+		case <-s.done:
+			return r.finishExitedResponse(s, req.MaxInlineChars), nil
+		case <-ctx.Done():
+			// Restore output readiness notification for any concurrent
+			// waiter since this canceled poll did not consume output.
+			s.notifyOutput()
+			return nil, ctx.Err()
+		case <-time.After(min(time.Until(deadline), r.pollCoalesce)):
+		}
 	}
+	return r.liveOrKilledResponse(ctx, s, req.MaxInlineChars)
 }
 
 // ExecKill terminates a running (or retained exited) interactive session owned
@@ -461,15 +346,14 @@ func (r *Runner) ExecKill(ctx context.Context, req protocol.ExecKillRequest) (*p
 	defer r.releaseInteractiveSlot()
 
 	s.claimForKill()
-	s.killProcessGroup()
-	<-s.done
+	s.killAndWait()
 	return s.finalResponse(protocol.MaxInlineChars), nil
 }
 
 func (r *Runner) beginExec(interactive bool) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.closed {
+	if r.shutdownDone != nil {
 		return ErrRunnerClosed
 	}
 	if interactive {
@@ -486,7 +370,7 @@ func (r *Runner) beginExec(interactive bool) error {
 func (r *Runner) registerLive(s *execSession) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.closed {
+	if r.shutdownDone != nil {
 		return ErrRunnerClosed
 	}
 	select {
@@ -498,19 +382,21 @@ func (r *Runner) registerLive(s *execSession) error {
 	return nil
 }
 
-func (r *Runner) commitInteractiveSession(s *execSession) (alreadyExited bool, err error) {
+func (r *Runner) commitInteractiveSession(ctx context.Context, s *execSession) (alreadyExited bool, err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.pendingInteractive--
-	if r.closed {
+	if r.shutdownDone != nil {
 		return false, ErrRunnerClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
 	}
 	select {
 	case <-s.done:
 		return true, nil
 	default:
 	}
-	s.yielded = true
+	r.pendingInteractive--
 	r.sessions[s.id] = s
 	return false, nil
 }
@@ -519,10 +405,10 @@ func (r *Runner) onSessionExited(s *execSession) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delete(r.live, s)
-	if r.closed {
+	if r.shutdownDone != nil {
 		return
 	}
-	if s.yielded && r.sessions[s.id] == s {
+	if r.sessions[s.id] == s {
 		s.exitedAt = time.Now()
 		s.expiryTimer = time.AfterFunc(r.exitedRetention, func() {
 			r.expireSession(s.id, s)
@@ -550,7 +436,7 @@ func (r *Runner) pruneExpiredLocked(now time.Time) {
 func (r *Runner) lookupOrReapExited(chatID, sessionID string, closeStdin bool) (*execSession, bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.closed {
+	if r.shutdownDone != nil {
 		return nil, false, ErrRunnerClosed
 	}
 	r.pruneExpiredLocked(time.Now())
@@ -574,7 +460,7 @@ func (r *Runner) lookupOrReapExited(chatID, sessionID string, closeStdin bool) (
 func (r *Runner) takeSession(chatID, sessionID string) (*execSession, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.closed {
+	if r.shutdownDone != nil {
 		return nil, ErrRunnerClosed
 	}
 	r.pruneExpiredLocked(time.Now())
@@ -606,15 +492,6 @@ func (r *Runner) removeSession(s *execSession) bool {
 	return false
 }
 
-func (r *Runner) tryFinalResponse(s *execSession, maxInline int) *protocol.ExecResponse {
-	select {
-	case <-s.done:
-		return r.finishExitedResponse(s, maxInline)
-	default:
-		return nil
-	}
-}
-
 // finishExitedResponse ensures only the caller that claims session removal
 // (e.g. ExecKill via takeSession or the winning ExecInput via removeSession)
 // consumes the final unread output snapshot, preventing concurrent callers
@@ -631,8 +508,8 @@ func (r *Runner) finishExitedResponse(s *execSession, maxInline int) *protocol.E
 // already exited, in which case it returns terminal status instead of a stale
 // Running:true response.
 func (r *Runner) liveOrKilledResponse(ctx context.Context, s *execSession, maxInline int) (*protocol.ExecResponse, error) {
-	if resp := s.tryLiveResponse(maxInline); resp != nil {
-		return resp, nil
+	if resp, err := s.tryLiveResponse(ctx, maxInline); resp != nil || err != nil {
+		return resp, err
 	}
 	select {
 	case <-s.done:
@@ -669,7 +546,6 @@ type execSession struct {
 	terminalClaimed bool
 
 	stateMu      sync.Mutex
-	leaderReaped bool
 	exited       bool
 	killed       bool
 	timedOut     bool
@@ -680,157 +556,102 @@ type execSession struct {
 	done     chan struct{}
 
 	// Guarded by runner.mu.
-	yielded     bool
 	exitedAt    time.Time
 	expiryTimer *time.Timer
 }
 
-func startSession(
-	runner *Runner,
-	sessionID string,
-	chatID string,
-	command string,
-	dirFile *os.File,
-	tty bool,
-	interactive bool,
-	rows int,
-	cols int,
-	timeout time.Duration,
-	collector *outputCollector,
-) (*execSession, error) {
-	cmd := exec.Command("bash", "-c", command)
+func (r *Runner) startSession(req protocol.ExecRequest, sessionID string, dirFile *os.File) (*execSession, error) {
+	cmd := exec.Command("bash", "-c", req.Cmd)
 	cmd.Dir = fmt.Sprintf("/proc/self/fd/%d", dirFile.Fd())
-	cmd.Env = childEnv(tty)
+	cmd.Env = childEnv(req.TTY)
 
 	writeSem := make(chan struct{}, 1)
 	writeSem <- struct{}{}
 
 	s := &execSession{
-		runner:    runner,
-		id:        sessionID,
-		chatID:    chatID,
-		tty:       tty,
-		cmd:       cmd,
-		collector: collector,
-		writeSem:  writeSem,
-		outputCh:  make(chan struct{}, 1),
-		done:      make(chan struct{}),
+		runner:   r,
+		id:       sessionID,
+		chatID:   req.ChatID,
+		tty:      req.TTY,
+		cmd:      cmd,
+		writeSem: writeSem,
+		outputCh: make(chan struct{}, 1),
+		done:     make(chan struct{}),
 	}
 
-	var childFiles []*os.File
-	closeChildFiles := func() {
-		for _, f := range childFiles {
-			_ = f.Close()
-		}
-	}
-	closeParentFiles := func() {
+	if err := s.startChild(req.Rows, req.Cols); err != nil {
 		s.closeAllFDs()
+		return nil, err
 	}
-
-	if tty {
-		ptmx, pts, err := openPTY(rows, cols)
-		if err != nil {
-			return nil, err
-		}
-		s.ptmx = ptmx
-		childFiles = append(childFiles, pts)
-		cmd.Stdin = pts
-		cmd.Stdout = pts
-		cmd.Stderr = pts
-		cmd.SysProcAttr = &syscall.SysProcAttr{
-			Setsid:  true,
-			Setctty: true,
-			Ctty:    0,
-		}
-	} else {
-		stdoutR, stdoutW, err := os.Pipe()
-		if err != nil {
-			return nil, fmt.Errorf("create stdout pipe: %w", err)
-		}
-		stderrR, stderrW, err := os.Pipe()
-		if err != nil {
-			_ = stdoutR.Close()
-			_ = stdoutW.Close()
-			return nil, fmt.Errorf("create stderr pipe: %w", err)
-		}
-		s.stdoutPipe = stdoutR
-		s.stderrPipe = stderrR
-		childFiles = append(childFiles, stdoutW, stderrW)
-		cmd.Stdout = stdoutW
-		cmd.Stderr = stderrW
-
-		if interactive {
-			stdinR, stdinW, err := os.Pipe()
-			if err != nil {
-				closeChildFiles()
-				closeParentFiles()
-				return nil, fmt.Errorf("create stdin pipe: %w", err)
-			}
-			s.stdinPipe = stdinW
-			childFiles = append(childFiles, stdinR)
-			cmd.Stdin = stdinR
-		}
-
-		// Setsid creates both a new session and a new process group
-		// (sid == pgid == pid) without a controlling terminal, preventing the
-		// leader from calling setpgid(2) to leave its process group.
-		cmd.SysProcAttr = &syscall.SysProcAttr{
-			Setsid: true,
-		}
-	}
-
-	if err := cmd.Start(); err != nil {
-		closeChildFiles()
-		closeParentFiles()
-		return nil, fmt.Errorf("start command: %w", err)
-	}
-	// Close child-side descriptors in the parent immediately so EOF/EIO propagates
-	// when the child process exits.
-	closeChildFiles()
-
 	s.pgid = cmd.Process.Pid
+	s.collector = newOutputCollector(r.ws, req.ChatID, req.CallID, req.MaxInlineChars, req.MaxSpoolBytes)
 
-	var drainWG sync.WaitGroup
-	emitStdout := func(p []byte) {
-		s.collector.WriteStdout(p)
-		s.notifyOutput()
-	}
-	emitStderr := func(p []byte) {
-		s.collector.WriteStderr(p)
-		s.notifyOutput()
-	}
-	if tty {
-		drainWG.Add(1)
-		go func() {
-			defer drainWG.Done()
-			drainReader(s.ptmx, emitStdout, true)
-		}()
+	var drains sync.WaitGroup
+	if s.tty {
+		drains.Go(func() { s.drain(s.ptmx, s.collector.WriteStdout) })
 	} else {
-		drainWG.Add(2)
-		go func() {
-			defer drainWG.Done()
-			drainReader(s.stdoutPipe, emitStdout, false)
-		}()
-		go func() {
-			defer drainWG.Done()
-			drainReader(s.stderrPipe, emitStderr, false)
-		}()
+		drains.Go(func() { s.drain(s.stdoutPipe, s.collector.WriteStdout) })
+		drains.Go(func() { s.drain(s.stderrPipe, s.collector.WriteStderr) })
 	}
-
 	drainDone := make(chan struct{})
 	go func() {
-		drainWG.Wait()
+		drains.Wait()
 		close(drainDone)
 	}()
 
-	if timeout > 0 {
+	if req.TimeoutSec > 0 {
 		s.stateMu.Lock()
-		s.timeoutTimer = time.AfterFunc(timeout, s.triggerTimeout)
+		s.timeoutTimer = time.AfterFunc(time.Duration(req.TimeoutSec)*time.Second, s.triggerTimeout)
 		s.stateMu.Unlock()
 	}
 
 	go s.monitor(drainDone)
 	return s, nil
+}
+
+func (s *execSession) startChild(rows, cols int) error {
+	cmd := s.cmd
+	// Setsid creates both a new session and a new process group
+	// (sid == pgid == pid) without a controlling terminal, preventing the
+	// leader from calling setpgid(2) to leave its process group.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: s.tty}
+	if s.tty {
+		ptmx, pts, err := openPTY(cmp.Or(rows, protocol.DefaultPTYRows), cmp.Or(cols, protocol.DefaultPTYCols))
+		if err != nil {
+			return err
+		}
+		defer pts.Close()
+		s.ptmx = ptmx
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = pts, pts, pts
+	} else {
+		stdoutR, stdoutW, err := os.Pipe()
+		if err != nil {
+			return fmt.Errorf("create stdout pipe: %w", err)
+		}
+		defer stdoutW.Close()
+		s.stdoutPipe, cmd.Stdout = stdoutR, stdoutW
+
+		stderrR, stderrW, err := os.Pipe()
+		if err != nil {
+			return fmt.Errorf("create stderr pipe: %w", err)
+		}
+		defer stderrW.Close()
+		s.stderrPipe, cmd.Stderr = stderrR, stderrW
+
+		if s.id != "" {
+			stdinR, stdinW, err := os.Pipe()
+			if err != nil {
+				return fmt.Errorf("create stdin pipe: %w", err)
+			}
+			defer stdinR.Close()
+			s.stdinPipe, cmd.Stdin = stdinW, stdinR
+		}
+	}
+
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("start command: %w", err)
+	}
+	return nil
 }
 
 func (s *execSession) monitor(drainDone <-chan struct{}) {
@@ -854,7 +675,6 @@ func (s *execSession) monitor(drainDone <-chan struct{}) {
 	// signal a recycled PID/PGID or flip TimedOut after leader exit.
 	s.stateMu.Lock()
 	s.signalProcessGroupLocked()
-	s.leaderReaped = true
 	s.exited = true
 	timer := s.timeoutTimer
 	s.timeoutTimer = nil
@@ -901,35 +721,34 @@ func (s *execSession) waitDrainOrForceClose(drainDone <-chan struct{}) {
 
 func (s *execSession) triggerTimeout() {
 	s.stateMu.Lock()
-	if s.exited || s.killed || s.leaderReaped {
-		s.stateMu.Unlock()
+	defer s.stateMu.Unlock()
+	if s.exited || s.killed {
 		return
 	}
 	// If the leader has already exited (including via external/self SIGKILL)
 	// before monitor acquires stateMu, do not misclassify it as timed out.
 	if s.pgid > 0 && processAlreadyExitedNoReap(s.pgid) {
-		s.stateMu.Unlock()
 		return
 	}
 	s.timedOut = true
 	s.killed = true
 	s.signalProcessGroupLocked()
-	s.stateMu.Unlock()
+}
+
+func (s *execSession) killAndWait() {
+	s.killProcessGroup()
+	<-s.done
 }
 
 func (s *execSession) killProcessGroup() {
 	s.stateMu.Lock()
-	if s.exited {
-		s.stateMu.Unlock()
-		return
-	}
+	defer s.stateMu.Unlock()
 	s.killed = true
 	s.signalProcessGroupLocked()
-	s.stateMu.Unlock()
 }
 
 func (s *execSession) signalProcessGroupLocked() {
-	if s.leaderReaped || s.pgid <= 0 {
+	if s.exited || s.pgid <= 0 {
 		return
 	}
 	_ = syscall.Kill(-s.pgid, syscall.SIGKILL)
@@ -1027,18 +846,22 @@ func (s *execSession) claimForKill() {
 	s.snapMu.Unlock()
 }
 
-func (s *execSession) tryLiveResponse(maxInline int) *protocol.ExecResponse {
+func (s *execSession) tryLiveResponse(ctx context.Context, maxInline int) (*protocol.ExecResponse, error) {
 	s.snapMu.Lock()
 	defer s.snapMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		s.notifyOutput()
+		return nil, err
+	}
 	if s.terminalClaimed {
-		return nil
+		return nil, nil
 	}
 	select {
 	case <-s.done:
-		return nil
+		return nil, nil
 	default:
 	}
-	return s.liveResponseLocked(maxInline)
+	return s.liveResponseLocked(maxInline), nil
 }
 
 func (s *execSession) notifyOutput() {
@@ -1048,12 +871,6 @@ func (s *execSession) notifyOutput() {
 		default:
 		}
 	}
-}
-
-func (s *execSession) liveResponse(maxInline int) *protocol.ExecResponse {
-	s.snapMu.Lock()
-	defer s.snapMu.Unlock()
-	return s.liveResponseLocked(maxInline)
 }
 
 func (s *execSession) liveResponseLocked(maxInline int) *protocol.ExecResponse {
@@ -1145,18 +962,15 @@ func (s *execSession) closeAllFDs() {
 	s.closeReadFDs()
 }
 
-func drainReader(r *os.File, emit func([]byte), isPTY bool) {
+func (s *execSession) drain(file *os.File, emit func([]byte)) {
 	buf := make([]byte, readBufferSize)
 	for {
-		n, err := r.Read(buf)
+		n, err := file.Read(buf)
 		if n > 0 {
 			emit(buf[:n])
+			s.notifyOutput()
 		}
 		if err != nil {
-			// On Linux, reading /dev/ptmx returns EIO once all slave FDs close.
-			if err == io.EOF || errors.Is(err, os.ErrClosed) || (isPTY && errors.Is(err, syscall.EIO)) {
-				return
-			}
 			return
 		}
 	}
@@ -1358,13 +1172,6 @@ func validateExecInputRequest(req protocol.ExecInputRequest) error {
 		return fmt.Errorf("%w: max_inline_chars must be non-negative", ErrInvalidRequest)
 	}
 	return nil
-}
-
-func normalizeInlineLimit(limit int) int {
-	if limit <= 0 || limit > protocol.MaxInlineChars {
-		return protocol.MaxInlineChars
-	}
-	return limit
 }
 
 func generateSessionID() (string, error) {

@@ -3,6 +3,7 @@
 package sandbox
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -262,6 +263,10 @@ func (h *FileHandle) CopyTo(dst io.Writer) (int64, error) {
 // clamped to protocol.MaxFileUploadBytes. Existing symlinks and non-regular
 // targets (directories, FIFOs, sockets, devices) are rejected.
 func (w *Workspace) WriteFileAtomic(chatID, rawPath string, r io.Reader, maxBytes int64) (string, int64, error) {
+	return w.writeFileAtomic(context.Background(), chatID, rawPath, r, maxBytes)
+}
+
+func (w *Workspace) writeFileAtomic(ctx context.Context, chatID, rawPath string, r io.Reader, maxBytes int64) (string, int64, error) {
 	if err := w.EnsureChatDirs(chatID); err != nil {
 		return "", 0, err
 	}
@@ -300,29 +305,11 @@ func (w *Workspace) WriteFileAtomic(chatID, rawPath string, r io.Reader, maxByte
 		return "", 0, err
 	}
 
-	parentDir, err := parentRoot.OpenFile(".", os.O_RDONLY|syscall.O_DIRECTORY, 0)
+	tmp, err := openStagedFile(parentRoot)
 	if err != nil {
-		return "", 0, mapRootError(err)
+		return "", 0, err
 	}
-	defer parentDir.Close()
-
-	// Prefer Linux O_TMPFILE so the in-progress upload has no directory entry
-	// during streaming/Sync and new files commit directly from the pinned inode.
-	tmpFD, tmpErr := syscall.Openat(int(parentDir.Fd()), ".", os.O_WRONLY|oTmpfile|syscall.O_CLOEXEC, uint32(filePerm))
-	runtime.KeepAlive(parentDir)
-	if tmpErr == nil {
-		written, err := commitUnnamedUpload(tmpFD, parentRoot, parentDir, base, r, maxBytes)
-		if err != nil {
-			return "", 0, err
-		}
-		return rel, written, nil
-	}
-	if !isTmpfileUnsupported(tmpErr) {
-		return "", 0, mapRootError(tmpErr)
-	}
-
-	// Fallback for filesystems without O_TMPFILE support.
-	written, err := commitNamedUpload(parentRoot, base, r, maxBytes)
+	written, err := tmp.upload(ctx, base, r, maxBytes)
 	if err != nil {
 		return "", 0, err
 	}
@@ -353,103 +340,100 @@ func isTmpfileUnsupported(err error) bool {
 		errors.Is(err, syscall.ENOSYS)
 }
 
-func commitUnnamedUpload(tmpFD int, parentRoot *os.Root, parentDir *os.File, base string, r io.Reader, maxBytes int64) (int64, error) {
-	tmpFile := os.NewFile(uintptr(tmpFD), "upload-tmpfile")
-	defer func() {
-		if tmpFile != nil {
-			_ = tmpFile.Close()
-		}
-	}()
+type stagedFile struct {
+	root *os.Root
+	dir  *os.File
+	file *os.File
+	name string
+}
 
-	written, err := CopyBounded(tmpFile, r, maxBytes)
+func openStagedFile(root *os.Root) (*stagedFile, error) {
+	dir, err := root.OpenFile(".", os.O_RDONLY|syscall.O_DIRECTORY, 0)
+	if err != nil {
+		return nil, mapRootError(err)
+	}
+	fd, err := syscall.Openat(int(dir.Fd()), ".", os.O_WRONLY|oTmpfile|syscall.O_CLOEXEC, uint32(filePerm))
+	if err == nil {
+		return &stagedFile{root: root, dir: dir, file: os.NewFile(uintptr(fd), "tmpfile")}, nil
+	}
+	if !isTmpfileUnsupported(err) {
+		_ = dir.Close()
+		return nil, mapRootError(err)
+	}
+	return openNamedStagedFile(root, dir)
+}
+
+func (tmp *stagedFile) copyAndSync(src io.Reader, limit int64) (int64, error) {
+	written, err := CopyBounded(tmp.file, src, limit)
 	if err != nil {
 		return 0, err
 	}
-	if err := tmpFile.Sync(); err != nil {
+	if err := tmp.file.Sync(); err != nil {
 		return 0, fmt.Errorf("sync temp file: %w", err)
 	}
-
-	// Fast path for new files: atomically link the unnamed inode straight to base.
-	linkErr := linkFDIntoDir(tmpFile, parentDir, base)
-	if linkErr != nil {
-		if !errors.Is(linkErr, syscall.EEXIST) {
-			return 0, mapRootError(linkErr)
-		}
-		// Destination exists: re-verify it is a regular file before replacing.
-		if err := checkUploadTarget(parentRoot, base); err != nil {
-			return 0, err
-		}
-		tmpName, err := linkFDUnique(tmpFile, parentDir)
-		if err != nil {
-			return 0, err
-		}
-		if err := parentRoot.Rename(tmpName, base); err != nil {
-			_ = parentRoot.Remove(tmpName)
-			return 0, mapRootError(err)
-		}
-	}
-
-	if err := tmpFile.Close(); err != nil {
-		tmpFile = nil
-		return 0, fmt.Errorf("close temp file: %w", err)
-	}
-	tmpFile = nil
 	return written, nil
 }
 
-func commitNamedUpload(parentRoot *os.Root, base string, r io.Reader, maxBytes int64) (int64, error) {
-	tmpFile, tmpName, err := createTempFile(parentRoot)
+func (tmp *stagedFile) verify() error {
+	pinned, err := tmp.file.Stat()
+	if err != nil {
+		return fmt.Errorf("stat temp file: %w", err)
+	}
+	entry, err := tmp.root.Lstat(tmp.name)
+	if err != nil {
+		return fmt.Errorf("lstat temp file: %w", mapRootError(err))
+	}
+	if !os.SameFile(pinned, entry) {
+		return errors.New("staging file replaced before commit")
+	}
+	return nil
+}
+
+func (tmp *stagedFile) finish(result *error) {
+	if tmp.name != "" && tmp.verify() == nil {
+		_ = tmp.root.Remove(tmp.name)
+	}
+	if err := tmp.file.Close(); err != nil && *result == nil {
+		*result = fmt.Errorf("close temp file: %w", err)
+	}
+	_ = tmp.dir.Close()
+}
+
+func (tmp *stagedFile) upload(ctx context.Context, base string, src io.Reader, limit int64) (written int64, err error) {
+	defer tmp.finish(&err)
+	written, err = tmp.copyAndSync(src, limit)
 	if err != nil {
 		return 0, err
 	}
-	removeTmp := true
-	defer func() {
-		if tmpFile != nil {
-			_ = tmpFile.Close()
+	if tmp.name == "" {
+		if err := ctx.Err(); err != nil {
+			return 0, err
 		}
-		if removeTmp {
-			_ = parentRoot.Remove(tmpName)
+		err = linkFDIntoDir(tmp.file, tmp.dir, base)
+		if err == nil {
+			return written, nil
 		}
-	}()
-
-	written, err := CopyBounded(tmpFile, r, maxBytes)
-	if err != nil {
+		if !errors.Is(err, syscall.EEXIST) {
+			return 0, mapRootError(err)
+		}
+		tmp.name, err = linkFDUnique(tmp.file, tmp.dir)
+		if err != nil {
+			return 0, err
+		}
+	}
+	if err := checkUploadTarget(tmp.root, base); err != nil {
 		return 0, err
 	}
-	if err := tmpFile.Sync(); err != nil {
-		return 0, fmt.Errorf("sync temp file: %w", err)
-	}
-
-	if err := checkUploadTarget(parentRoot, base); err != nil {
+	if err := tmp.verify(); err != nil {
 		return 0, err
 	}
-
-	// Keep tmpFile open through Rename so its inode stays pinned and verify
-	// the staging entry still points to our synced inode before committing.
-	fdInfo, err := tmpFile.Stat()
-	if err != nil {
-		return 0, fmt.Errorf("stat temp file: %w", err)
+	if err := ctx.Err(); err != nil {
+		return 0, err
 	}
-	entryInfo, err := parentRoot.Lstat(tmpName)
-	if err != nil {
-		removeTmp = false
-		return 0, fmt.Errorf("lstat temp file: %w", mapRootError(err))
-	}
-	if !os.SameFile(fdInfo, entryInfo) {
-		removeTmp = false
-		return 0, errors.New("staging file replaced before commit")
-	}
-
-	if err := parentRoot.Rename(tmpName, base); err != nil {
+	if err := tmp.root.Rename(tmp.name, base); err != nil {
 		return 0, mapRootError(err)
 	}
-	removeTmp = false
-
-	if err := tmpFile.Close(); err != nil {
-		tmpFile = nil
-		return 0, fmt.Errorf("close temp file: %w", err)
-	}
-	tmpFile = nil
+	tmp.name = ""
 	return written, nil
 }
 
@@ -615,87 +599,24 @@ func (w *Workspace) SeedFileIfMissing(name string, r io.Reader, maxBytes int64) 
 		return false, mapRootError(err)
 	}
 
-	rootDir, err := w.root.OpenFile(".", os.O_RDONLY|syscall.O_DIRECTORY, 0)
+	tmp, err := openStagedFile(w.root)
 	if err != nil {
-		return false, mapRootError(err)
+		return false, err
 	}
-	defer rootDir.Close()
-
-	tmpFD, tmpErr := syscall.Openat(int(rootDir.Fd()), ".", os.O_WRONLY|oTmpfile|syscall.O_CLOEXEC, uint32(filePerm))
-	runtime.KeepAlive(rootDir)
-	if tmpErr == nil {
-		tmpFile := os.NewFile(uintptr(tmpFD), "seed-tmpfile")
-		defer func() {
-			if tmpFile != nil {
-				_ = tmpFile.Close()
-			}
-		}()
-		if _, err := CopyBounded(tmpFile, r, maxBytes); err != nil {
-			return false, err
-		}
-		if err := tmpFile.Sync(); err != nil {
-			return false, fmt.Errorf("sync seed file: %w", err)
-		}
-		if err := linkFDIntoDir(tmpFile, rootDir, name); err != nil {
-			if errors.Is(err, syscall.EEXIST) {
-				return false, nil
-			}
-			return false, mapRootError(err)
-		}
-		if err := tmpFile.Close(); err != nil {
-			tmpFile = nil
-			return false, fmt.Errorf("close seed file: %w", err)
-		}
-		tmpFile = nil
-		return true, nil
-	}
-	if !isTmpfileUnsupported(tmpErr) {
-		return false, mapRootError(tmpErr)
-	}
-
-	return seedNamedFallback(w.root, rootDir, name, r, maxBytes)
+	return tmp.seed(name, r, maxBytes)
 }
 
-func seedNamedFallback(root *os.Root, rootDir *os.File, name string, r io.Reader, maxBytes int64) (bool, error) {
-	tmpFile, tmpName, err := createTempFile(root)
-	if err != nil {
+func (tmp *stagedFile) seed(name string, src io.Reader, limit int64) (created bool, err error) {
+	defer tmp.finish(&err)
+	if _, err := tmp.copyAndSync(src, limit); err != nil {
 		return false, err
 	}
-	fdInfo, statErr := tmpFile.Stat()
-	defer func() {
-		if tmpFile != nil {
-			_ = tmpFile.Close()
-		}
-		if statErr == nil {
-			if entryInfo, err := root.Lstat(tmpName); err == nil && os.SameFile(fdInfo, entryInfo) {
-				_ = root.Remove(tmpName)
-			}
-		} else {
-			_ = root.Remove(tmpName)
-		}
-	}()
-
-	if _, err := CopyBounded(tmpFile, r, maxBytes); err != nil {
-		return false, err
-	}
-	if err := tmpFile.Sync(); err != nil {
-		return false, fmt.Errorf("sync seed file: %w", err)
-	}
-
-	// Link the pinned tmpFile descriptor rather than the mutable staging
-	// pathname so concurrent replacement of tmpName can never publish
-	// unrelated content under name.
-	if err := linkFDIntoDir(tmpFile, rootDir, name); err != nil {
+	if err := linkFDIntoDir(tmp.file, tmp.dir, name); err != nil {
 		if errors.Is(err, syscall.EEXIST) {
 			return false, nil
 		}
 		return false, mapRootError(err)
 	}
-	if err := tmpFile.Close(); err != nil {
-		tmpFile = nil
-		return false, fmt.Errorf("close seed file: %w", err)
-	}
-	tmpFile = nil
 	return true, nil
 }
 
@@ -762,23 +683,25 @@ func CopyBounded(dst io.Writer, src io.Reader, maxBytes int64) (int64, error) {
 	return n, nil
 }
 
-func createTempFile(parentRoot *os.Root) (*os.File, string, error) {
+func openNamedStagedFile(root *os.Root, dir *os.File) (*stagedFile, error) {
 	var rnd [12]byte
 	for range maxTempCreateAttempts {
 		if _, err := rand.Read(rnd[:]); err != nil {
-			return nil, "", fmt.Errorf("generate temp filename: %w", err)
+			_ = dir.Close()
+			return nil, fmt.Errorf("generate temp filename: %w", err)
 		}
 		name := ".tmp-upload-" + hex.EncodeToString(rnd[:])
-		f, err := parentRoot.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, filePerm)
+		file, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, filePerm)
 		if err == nil {
-			return f, name, nil
+			return &stagedFile{root: root, dir: dir, file: file, name: name}, nil
 		}
-		if errors.Is(err, os.ErrExist) {
-			continue
+		if !errors.Is(err, os.ErrExist) {
+			_ = dir.Close()
+			return nil, mapRootError(err)
 		}
-		return nil, "", mapRootError(err)
 	}
-	return nil, "", errors.New("failed to allocate unique temp file")
+	_ = dir.Close()
+	return nil, errors.New("failed to allocate unique temp file")
 }
 
 func linkFDIntoDir(srcFile *os.File, parentDir *os.File, name string) error {

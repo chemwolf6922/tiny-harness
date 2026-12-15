@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -847,62 +848,97 @@ func TestIsPathEscapeErrorIgnoresFilename(t *testing.T) {
 	}
 }
 
-func TestCommitNamedUploadDetectsStagingReplacement(t *testing.T) {
-	w := newTestWorkspace(t)
-	if err := w.EnsureChatDirs("c1"); err != nil {
-		t.Fatalf("EnsureChatDirs: %v", err)
-	}
-	inboxDir := filepath.Join(w.RootDir(), "chats", "c1", "inbox")
-	parentRoot, err := w.root.OpenRoot("chats/c1/inbox")
+func namedStage(t *testing.T, root *os.Root) *stagedFile {
+	t.Helper()
+	dir, err := root.Open(".")
 	if err != nil {
-		t.Fatalf("OpenRoot inbox: %v", err)
+		t.Fatal(err)
 	}
-	defer parentRoot.Close()
-
-	// Seed existing destination file.
-	destPath := filepath.Join(inboxDir, "doc.txt")
-	if err := os.WriteFile(destPath, []byte("original"), 0o644); err != nil {
-		t.Fatalf("seed doc.txt: %v", err)
+	tmp, err := openNamedStagedFile(root, dir)
+	if err != nil {
+		t.Fatal(err)
 	}
+	return tmp
+}
 
-	// Custom reader replaces the staged .tmp-upload-* file with a FIFO mid-stream.
-	swapped := false
-	swapReader := readerFunc(func(p []byte) (int, error) {
-		if !swapped {
-			swapped = true
-			entries, err := os.ReadDir(inboxDir)
-			if err != nil {
-				return 0, err
-			}
-			for _, e := range entries {
-				if strings.HasPrefix(e.Name(), ".tmp-upload-") {
-					staged := filepath.Join(inboxDir, e.Name())
-					if err := os.Remove(staged); err != nil {
-						return 0, err
-					}
-					if err := syscall.Mkfifo(staged, 0o600); err != nil {
-						return 0, err
+func TestCanceledUploadBeforePublication(t *testing.T) {
+	for _, named := range []bool{false, true} {
+		for _, existing := range []bool{false, true} {
+			t.Run(fmt.Sprintf("named=%t/existing=%t", named, existing), func(t *testing.T) {
+				ws := newTestWorkspace(t)
+				if existing {
+					if err := ws.root.WriteFile("doc", []byte("original"), filePerm); err != nil {
+						t.Fatal(err)
 					}
 				}
-			}
-			n := copy(p, []byte("payload"))
-			return n, io.EOF
+				var tmp *stagedFile
+				if named {
+					tmp = namedStage(t, ws.root)
+				} else {
+					var err error
+					tmp, err = openStagedFile(ws.root)
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				src := readerFunc(func(buf []byte) (int, error) {
+					cancel()
+					return copy(buf, "replacement"), io.EOF
+				})
+				if _, err := tmp.upload(ctx, "doc", src, 1024); !errors.Is(err, context.Canceled) {
+					t.Fatalf("upload error = %v, want cancellation", err)
+				}
+				data, err := ws.root.ReadFile("doc")
+				if existing && (err != nil || string(data) != "original") || !existing && !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("unexpected destination: data=%q err=%v", data, err)
+				}
+				if matches, err := filepath.Glob(filepath.Join(ws.RootDir(), ".tmp-upload-*")); err != nil || len(matches) != 0 {
+					t.Errorf("remaining staging paths = %v, err = %v", matches, err)
+				}
+			})
 		}
-		return 0, io.EOF
-	})
-
-	if _, err := commitNamedUpload(parentRoot, "doc.txt", swapReader, 1024); err == nil {
-		t.Fatal("commitNamedUpload expected error when staging entry was replaced with FIFO, got nil")
 	}
+}
 
-	// Original destination file must remain intact and NOT replaced by the FIFO.
-	fi, err := os.Lstat(destPath)
-	if err != nil || !fi.Mode().IsRegular() {
-		t.Fatalf("destPath mode corrupted: fi=%v err=%v", fi, err)
-	}
-	data, err := os.ReadFile(destPath)
-	if err != nil || string(data) != "original" {
-		t.Errorf("destPath content = %q (err=%v), want original", string(data), err)
+func TestCommitNamedUploadDetectsStagingReplacement(t *testing.T) {
+	for _, readErr := range []error{io.EOF, io.ErrUnexpectedEOF} {
+		t.Run(readErr.Error(), func(t *testing.T) {
+			ws := newTestWorkspace(t)
+			if err := ws.root.WriteFile("doc.txt", []byte("original"), filePerm); err != nil {
+				t.Fatal(err)
+			}
+			var staged string
+			swapReader := readerFunc(func(buf []byte) (int, error) {
+				matches, err := filepath.Glob(filepath.Join(ws.RootDir(), ".tmp-upload-*"))
+				if err != nil || len(matches) != 1 {
+					t.Fatalf("staging paths = %v, err = %v", matches, err)
+				}
+				staged = matches[0]
+				if err := os.Remove(staged); err != nil {
+					t.Fatal(err)
+				}
+				if err := syscall.Mkfifo(staged, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				return copy(buf, "payload"), readErr
+			})
+
+			_, err := namedStage(t, ws.root).upload(t.Context(), "doc.txt", swapReader, 1024)
+			if err == nil || (readErr != io.EOF && !errors.Is(err, readErr)) {
+				t.Fatalf("upload after staging replacement: %v", err)
+			}
+			if info, err := os.Lstat(staged); err != nil || info.Mode()&os.ModeNamedPipe == 0 {
+				t.Fatalf("replacement removed or changed: info=%v err=%v", info, err)
+			}
+			if info, err := ws.root.Lstat("doc.txt"); err != nil || !info.Mode().IsRegular() {
+				t.Fatalf("destination changed: info=%v err=%v", info, err)
+			}
+			if data, err := ws.root.ReadFile("doc.txt"); err != nil || string(data) != "original" {
+				t.Fatalf("doc.txt = %q, err = %v; want original", data, err)
+			}
+		})
 	}
 }
 
@@ -967,16 +1003,11 @@ func TestSeedFileIfMissing(t *testing.T) {
 
 func TestSeedNamedFallbackLinksPinnedInode(t *testing.T) {
 	w := newTestWorkspace(t)
-	rootDir, err := w.root.OpenFile(".", os.O_RDONLY|syscall.O_DIRECTORY, 0)
-	if err != nil {
-		t.Fatalf("open rootDir: %v", err)
-	}
-	defer rootDir.Close()
 
 	// Normal fallback seed creates the file and cleans up staging entry.
-	created, err := seedNamedFallback(w.root, rootDir, "AGENTS.md", strings.NewReader("# Fallback\n"), 1024)
+	created, err := namedStage(t, w.root).seed("AGENTS.md", strings.NewReader("# Fallback\n"), 1024)
 	if err != nil || !created {
-		t.Fatalf("seedNamedFallback first = (%v, %v), want (true, nil)", created, err)
+		t.Fatalf("first seed = (%v, %v), want (true, nil)", created, err)
 	}
 	got, err := os.ReadFile(filepath.Join(w.RootDir(), "AGENTS.md"))
 	if err != nil || string(got) != "# Fallback\n" {
@@ -984,9 +1015,9 @@ func TestSeedNamedFallbackLinksPinnedInode(t *testing.T) {
 	}
 
 	// Second seed returns (false, nil) without overwriting.
-	created, err = seedNamedFallback(w.root, rootDir, "AGENTS.md", strings.NewReader("overwrite"), 1024)
+	created, err = namedStage(t, w.root).seed("AGENTS.md", strings.NewReader("overwrite"), 1024)
 	if err != nil || created {
-		t.Fatalf("seedNamedFallback second = (%v, %v), want (false, nil)", created, err)
+		t.Fatalf("second seed = (%v, %v), want (false, nil)", created, err)
 	}
 
 	// Concurrent replacement of the staging entry mid-stream must NOT publish
@@ -1016,9 +1047,9 @@ func TestSeedNamedFallbackLinksPinnedInode(t *testing.T) {
 		return 0, io.EOF
 	})
 
-	created, err = seedNamedFallback(w.root, rootDir, "REPLACED.md", swapReader, 1024)
+	created, err = namedStage(t, w.root).seed("REPLACED.md", swapReader, 1024)
 	if err == nil || created {
-		t.Fatalf("seedNamedFallback(replaced staging) = (%v, %v), want (false, error)", created, err)
+		t.Fatalf("seed(replaced staging) = (%v, %v), want (false, error)", created, err)
 	}
 	if _, statErr := os.Lstat(filepath.Join(w.RootDir(), "REPLACED.md")); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("REPLACED.md should not exist after staging replacement, err=%v", statErr)
