@@ -1,0 +1,134 @@
+//go:build linux
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/chemwolf6922/tiny-harness/internal/protocol"
+)
+
+func TestCheckConfig(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(path, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkConfig(path, os.Getuid()); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(path, link); err != nil {
+		t.Fatal(err)
+	}
+	fifo := filepath.Join(dir, "fifo")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, invalid := range []string{filepath.Join(dir, "missing"), dir, link, fifo} {
+		if err := checkConfig(invalid, os.Getuid()); err == nil {
+			t.Errorf("accepted invalid config %q", invalid)
+		}
+	}
+	if err := checkConfig(path, os.Getuid()+1); err == nil {
+		t.Error("accepted config with wrong owner")
+	}
+	if err := os.Chmod(path, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkConfig(path, os.Getuid()); err == nil {
+		t.Error("accepted group-readable config")
+	}
+}
+
+func TestCheckDataDir(t *testing.T) {
+	dir := t.TempDir()
+	if err := checkDataDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("data directory after probe: %v, %v", entries, err)
+	}
+	if err := checkDataDir(filepath.Join(dir, "missing")); err == nil {
+		t.Error("accepted missing data directory")
+	}
+}
+
+func TestSandboxStartup(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		status *protocol.HealthResponse
+		err    error
+	}{
+		{name: "unhealthy", status: &protocol.HealthResponse{Version: "untrusted"}},
+		{name: "transport", err: errors.New("untrusted")},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			logger := slog.New(slog.NewJSONHandler(&logs, nil))
+			err := serve(t.Context(), logger, func(ctx context.Context) (*protocol.HealthResponse, error) {
+				deadline, ok := ctx.Deadline()
+				if !ok || time.Until(deadline) > 5*time.Second {
+					t.Fatal("expected bounded health check")
+				}
+				return test.status, test.err
+			})
+			if err == nil || strings.Contains(err.Error(), "untrusted") || logs.Len() != 0 {
+				t.Fatalf("unexpected startup error or logs: %v, %q", err, &logs)
+			}
+		})
+	}
+}
+
+func TestReadyUntilCanceled(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var logs bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&logs, nil))
+		done := make(chan error, 1)
+		go func() {
+			done <- serve(ctx, logger, func(context.Context) (*protocol.HealthResponse, error) {
+				return &protocol.HealthResponse{OK: true, Version: "untrusted", DiskFreeMB: 42}, nil
+			})
+		}()
+		synctest.Wait()
+		if logs.Len() == 0 || strings.Contains(logs.String(), "untrusted") {
+			t.Fatalf("unexpected readiness log: %q", &logs)
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("exited before cancellation: %v", err)
+		default:
+		}
+		cancel()
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestCancelDuringHealthCheck(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logs, nil))
+	err := serve(ctx, logger, func(probe context.Context) (*protocol.HealthResponse, error) {
+		cancel()
+		return nil, probe.Err()
+	})
+	if err != nil || logs.Len() != 0 {
+		t.Fatalf("canceled startup: %v, %q", err, &logs)
+	}
+}
