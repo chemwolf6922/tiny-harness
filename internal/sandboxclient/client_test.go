@@ -211,33 +211,53 @@ func TestUploadErrors(t *testing.T) {
 	}
 }
 
-func TestUploadCancelBlockedRead(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	client := testClient(t, func(writer http.ResponseWriter, req *http.Request) {
-		if _, err := io.CopyN(io.Discard, req.Body, 1); err != nil {
-			t.Error(err)
-		}
-		cancel()
-		io.Copy(io.Discard, req.Body)
-	})
-	source, producer := io.Pipe()
-	defer producer.Close()
-	result := make(chan error, 1)
-	go func() {
-		_, err := client.Upload(ctx, "chat", "file", source)
-		result <- err
-	}()
-	if _, err := producer.Write([]byte("x")); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case err := <-result:
-		if err != context.Canceled {
-			t.Fatalf("canceled upload: %v", err)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("upload blocked on source after cancellation")
+func TestUploadBlockedRead(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		want error
+	}{
+		{"cancel", context.Canceled},
+		{"disconnect", ErrTransport},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			client := testClient(t, func(writer http.ResponseWriter, req *http.Request) {
+				if _, err := io.CopyN(io.Discard, req.Body, 1); err != nil {
+					t.Error(err)
+					return
+				}
+				if test.want == context.Canceled {
+					cancel()
+					io.Copy(io.Discard, req.Body)
+					return
+				}
+				conn, _, err := http.NewResponseController(writer).Hijack()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				conn.Close()
+			})
+			source, producer := io.Pipe()
+			defer producer.Close()
+			result := make(chan error, 1)
+			go func() {
+				_, err := client.Upload(ctx, "chat", "file", source)
+				result <- err
+			}()
+			if _, err := producer.Write([]byte("x")); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case err := <-result:
+				if err != test.want {
+					t.Fatalf("upload error: %v; want %v", err, test.want)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("upload blocked on source")
+			}
+		})
 	}
 }
 

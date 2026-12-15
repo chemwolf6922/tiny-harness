@@ -46,15 +46,31 @@ type Client struct {
 // New returns a reusable, direct client for Container B. Callers control
 // operation deadlines via context, including for long-running commands.
 func New() *Client {
+	return newClient(protocol.DefaultSandboxURL, nil)
+}
+
+func newClient(baseURL string, closeSource func()) *Client {
+	dialer := &net.Dialer{Timeout: 10 * time.Second}
+	transport := &http.Transport{
+		DialContext:            dialer.DialContext,
+		IdleConnTimeout:        90 * time.Second,
+		MaxResponseHeaderBytes: 64 << 10,
+		DisableCompression:     true,
+	}
+	if closeSource != nil {
+		transport.DisableKeepAlives = true
+		transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := dialer.DialContext(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			return &uploadConn{Conn: conn, closeSource: closeSource}, nil
+		}
+	}
 	return &Client{
-		baseURL: protocol.DefaultSandboxURL,
+		baseURL: baseURL,
 		http: &http.Client{
-			Transport: &http.Transport{
-				DialContext:            (&net.Dialer{Timeout: 10 * time.Second}).DialContext,
-				IdleConnTimeout:        90 * time.Second,
-				MaxResponseHeaderBytes: 64 << 10,
-				DisableCompression:     true,
-			},
+			Transport: transport,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
@@ -141,6 +157,20 @@ func fileEndpoint(chatID, path string) (string, error) {
 	return "/v1/files?" + query.Encode(), nil
 }
 
+// On disconnect the HTTP/1 transport waits for its writer before returning
+// from Do. Give each PUT its own connection so closing it unblocks src.Read
+// even if the caller's context is still active.
+type uploadConn struct {
+	net.Conn
+	closeSource func()
+}
+
+func (conn *uploadConn) Close() error {
+	err := conn.Conn.Close()
+	go conn.closeSource()
+	return err
+}
+
 // An HTTP server can respond before the transport finishes reading a PUT.
 // Only trust the byte count after the upload reader has observed clean EOF.
 type uploadBody struct {
@@ -166,14 +196,13 @@ func (client *Client) Upload(ctx context.Context, chatID, path string, src io.Re
 	}
 	closeSource := sync.OnceFunc(func() { src.Close() })
 	defer closeSource()
-	stop := context.AfterFunc(ctx, closeSource)
-	defer stop()
 	endpoint, err := fileEndpoint(chatID, path)
 	if err != nil {
 		return nil, err
 	}
+	upload := newClient(client.baseURL, closeSource)
 	body := &uploadBody{reader: http.MaxBytesReader(nil, src, protocol.MaxFileUploadBytes)}
-	result, err := requestJSON[protocol.FileUploadResponse](ctx, client, http.MethodPut, endpoint, body)
+	result, err := requestJSON[protocol.FileUploadResponse](ctx, upload, http.MethodPut, endpoint, body)
 	if err != nil {
 		return nil, err
 	}
