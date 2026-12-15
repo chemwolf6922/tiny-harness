@@ -854,8 +854,9 @@ func TestExecValidationErrors(t *testing.T) {
 		{ChatID: "oc_ok", CallID: "c1", Cmd: "echo hi", MaxSpoolBytes: -1},
 	}
 	if int64(math.MaxInt) > maxRepresentableTimeoutS {
+		overflowTimeout := int64(maxRepresentableTimeoutS) + 1
 		badExecs = append(badExecs, protocol.ExecRequest{
-			ChatID: "oc_ok", CallID: "c1", Cmd: "echo hi", TimeoutSec: int(maxRepresentableTimeoutS + 1),
+			ChatID: "oc_ok", CallID: "c1", Cmd: "echo hi", TimeoutSec: int(overflowTimeout),
 		})
 	}
 	for i, req := range badExecs {
