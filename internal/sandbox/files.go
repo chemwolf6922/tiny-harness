@@ -50,7 +50,7 @@ var (
 )
 
 // Workspace provides symlink-safe, kernel-confined access to Container B's
-// /workspace directory tree backed by Go 1.25+ os.Root.
+// /workspace directory tree backed by os.Root.
 type Workspace struct {
 	rootDir string
 	root    *os.Root
