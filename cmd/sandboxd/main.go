@@ -33,7 +33,6 @@ const (
 	defaultHealthcheckTimeout = 2 * time.Second
 	defaultReadHeaderTimeout  = 10 * time.Second
 	defaultReadTimeout        = 5 * time.Minute
-	defaultWriteTimeout       = defaultReadTimeout + time.Duration(protocol.MaxExecTimeoutSec+30)*time.Second
 	defaultIdleTimeout        = 60 * time.Second
 	defaultShutdownTimeout    = 5 * time.Second
 	defaultMaxHeaderBytes     = 64 << 10
@@ -145,6 +144,7 @@ func runDaemonWithListen(ctx context.Context, cfg daemonConfig, listen func(cont
 	var gate handlerGate
 	trackedHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !gate.Enter() {
+			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(defaultShutdownTimeout))
 			w.Header().Set("Connection", "close")
 			w.Header().Set("Content-Type", "application/json")
 			w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -156,11 +156,13 @@ func runDaemonWithListen(ctx context.Context, cfg daemonConfig, listen func(cont
 		rpcSrv.ServeHTTP(w, r)
 	})
 
+	// WriteTimeout is intentionally left unset so long-running /v1/exec calls
+	// with no timeout_sec are not aborted mid-execution; per-response write
+	// deadlines are enforced right before writing via http.ResponseController.
 	httpSrv := &http.Server{
 		Handler:           trackedHandler,
 		ReadHeaderTimeout: defaultReadHeaderTimeout,
 		ReadTimeout:       defaultReadTimeout,
-		WriteTimeout:      defaultWriteTimeout,
 		IdleTimeout:       defaultIdleTimeout,
 		MaxHeaderBytes:    defaultMaxHeaderBytes,
 		BaseContext:       func(net.Listener) context.Context { return serverCtx },

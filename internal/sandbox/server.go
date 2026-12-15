@@ -18,8 +18,14 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/chemwolf6922/tiny-harness/internal/protocol"
+)
+
+const (
+	defaultJSONWriteTimeout = 30 * time.Second
+	defaultFileWriteTimeout = 5 * time.Minute
 )
 
 var (
@@ -366,6 +372,7 @@ func (s *Server) handleFileGet(w http.ResponseWriter, r *http.Request) {
 		s.onAfterOpenRead()
 	}
 
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(defaultFileWriteTimeout))
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 
@@ -527,6 +534,7 @@ func writeError(w http.ResponseWriter, status int, code, msg string) {
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(defaultJSONWriteTimeout))
 	data, err := json.Marshal(v)
 	if err != nil {
 		w.Header().Set("Content-Type", "application/json")

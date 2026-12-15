@@ -940,3 +940,37 @@ func TestServerBodyReadTimeoutReturns408(t *testing.T) {
 		t.Errorf("expected no partial file after malformed upload, err=%v", err)
 	}
 }
+
+func TestServerExecOptionalTimeout(t *testing.T) {
+	_, _, srv := newTestServer(t, nil, WithAllowSelf(true))
+
+	// Omitted timeout_sec (default: no timeout) succeeds.
+	reqDefault := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/v1/exec", strings.NewReader(`{"chat_id":"c1","call_id":"to_none","cmd":"printf ok"}`))
+	reqDefault.Header.Set("Content-Type", "application/json")
+	recDefault := httptest.NewRecorder()
+	srv.ServeHTTP(recDefault, reqDefault)
+	if recDefault.Code != http.StatusOK {
+		t.Fatalf("default timeout status = %d, want 200 (body=%s)", recDefault.Code, recDefault.Body.String())
+	}
+
+	// Large optional timeout_sec (e.g. 86400s) is accepted without a max cap.
+	reqLarge := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/v1/exec", strings.NewReader(`{"chat_id":"c1","call_id":"to_large","cmd":"printf ok","timeout_sec":86400}`))
+	reqLarge.Header.Set("Content-Type", "application/json")
+	recLarge := httptest.NewRecorder()
+	srv.ServeHTTP(recLarge, reqLarge)
+	if recLarge.Code != http.StatusOK {
+		t.Fatalf("large timeout status = %d, want 200 (body=%s)", recLarge.Code, recLarge.Body.String())
+	}
+
+	// Overflowing timeout_sec -> 400 invalid_request.
+	reqOverflow := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/v1/exec", strings.NewReader(`{"chat_id":"c1","call_id":"to_over","cmd":"printf ok","timeout_sec":9223372036854775807}`))
+	reqOverflow.Header.Set("Content-Type", "application/json")
+	recOverflow := httptest.NewRecorder()
+	srv.ServeHTTP(recOverflow, reqOverflow)
+	if recOverflow.Code != http.StatusBadRequest {
+		t.Fatalf("overflow timeout status = %d, want 400 (body=%s)", recOverflow.Code, recOverflow.Body.String())
+	}
+	if er := decodeErrorResp(t, recOverflow.Body.Bytes()); er.Code != "invalid_request" {
+		t.Errorf("overflow timeout code = %q, want invalid_request", er.Code)
+	}
+}

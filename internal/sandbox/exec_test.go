@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -852,6 +853,11 @@ func TestExecValidationErrors(t *testing.T) {
 		{ChatID: "oc_ok", CallID: "c1", Cmd: "echo hi", MaxInlineChars: -1},
 		{ChatID: "oc_ok", CallID: "c1", Cmd: "echo hi", MaxSpoolBytes: -1},
 	}
+	if int64(math.MaxInt) > maxRepresentableTimeoutS {
+		badExecs = append(badExecs, protocol.ExecRequest{
+			ChatID: "oc_ok", CallID: "c1", Cmd: "echo hi", TimeoutSec: int(maxRepresentableTimeoutS + 1),
+		})
+	}
 	for i, req := range badExecs {
 		if _, err := r.Exec(context.Background(), req); !errors.Is(err, ErrInvalidRequest) {
 			t.Fatalf("badExecs[%d]: expected ErrInvalidRequest, got %v", i, err)
@@ -1595,5 +1601,101 @@ func TestExecNonTTYLeaderIsSessionLeader(t *testing.T) {
 	}
 	if ttyNr != "0" {
 		t.Fatalf("expected no controlling terminal (tty_nr=0) in non-TTY mode, got %s", ttyNr)
+	}
+}
+
+func TestExecOptionalTimeoutDefaultsToNoneAndAllowsLargeValues(t *testing.T) {
+	t.Parallel()
+	_, r := newTestRunner(t)
+
+	// One-shot default (TimeoutSec == 0): arms no timeout timer.
+	oneShotSawTimer := false
+	r.onLeaderExited = func(s *execSession) {
+		s.stateMu.Lock()
+		oneShotSawTimer = s.timeoutTimer != nil
+		s.stateMu.Unlock()
+	}
+	oneShotResp, err := r.Exec(context.Background(), protocol.ExecRequest{
+		ChatID: "oc_oneshot_noto",
+		CallID: "call_oneshot_noto",
+		Cmd:    "printf ok",
+	})
+	r.onLeaderExited = nil
+	if err != nil {
+		t.Fatalf("Exec(one-shot no timeout): %v", err)
+	}
+	if oneShotSawTimer {
+		t.Errorf("expected no timeoutTimer for one-shot Exec when TimeoutSec == 0")
+	}
+	if oneShotResp.TimedOut || oneShotResp.Stdout != "ok" {
+		t.Errorf("unexpected one-shot response: %+v", oneShotResp)
+	}
+
+	// Default (TimeoutSec == 0): interactive session arms no timeout timer.
+	respNoTimeout, err := r.Exec(context.Background(), protocol.ExecRequest{
+		ChatID:  "oc_notimeout",
+		CallID:  "call_notimeout",
+		Cmd:     "sleep 30",
+		YieldMs: 50,
+	})
+	if err != nil {
+		t.Fatalf("Exec(no timeout): %v", err)
+	}
+	if !respNoTimeout.Running || respNoTimeout.SessionID == "" {
+		t.Fatalf("expected running session, got %+v", respNoTimeout)
+	}
+
+	r.mu.Lock()
+	sessNoTimeout := r.sessions[respNoTimeout.SessionID]
+	r.mu.Unlock()
+	if sessNoTimeout == nil {
+		t.Fatal("expected session registered in runner")
+	}
+	sessNoTimeout.stateMu.Lock()
+	hasTimer := sessNoTimeout.timeoutTimer != nil
+	sessNoTimeout.stateMu.Unlock()
+	if hasTimer {
+		t.Errorf("expected no timeoutTimer when TimeoutSec == 0, got non-nil timer")
+	}
+	if _, err := r.ExecKill(context.Background(), protocol.ExecKillRequest{
+		ChatID:    "oc_notimeout",
+		SessionID: respNoTimeout.SessionID,
+	}); err != nil {
+		t.Fatalf("ExecKill(no timeout): %v", err)
+	}
+
+	// Large optional TimeoutSec (e.g. 24h, well above any 600s cap) is accepted
+	// and arms a timer without error or clamping.
+	respLargeTimeout, err := r.Exec(context.Background(), protocol.ExecRequest{
+		ChatID:     "oc_largeto",
+		CallID:     "call_largeto",
+		Cmd:        "sleep 30",
+		YieldMs:    50,
+		TimeoutSec: 86400,
+	})
+	if err != nil {
+		t.Fatalf("Exec(large timeout): %v", err)
+	}
+	if !respLargeTimeout.Running || respLargeTimeout.SessionID == "" {
+		t.Fatalf("expected running session, got %+v", respLargeTimeout)
+	}
+
+	r.mu.Lock()
+	sessLarge := r.sessions[respLargeTimeout.SessionID]
+	r.mu.Unlock()
+	if sessLarge == nil {
+		t.Fatal("expected large-timeout session registered in runner")
+	}
+	sessLarge.stateMu.Lock()
+	hasLargeTimer := sessLarge.timeoutTimer != nil
+	sessLarge.stateMu.Unlock()
+	if !hasLargeTimer {
+		t.Errorf("expected non-nil timeoutTimer when TimeoutSec == 86400")
+	}
+	if _, err := r.ExecKill(context.Background(), protocol.ExecKillRequest{
+		ChatID:    "oc_largeto",
+		SessionID: respLargeTimeout.SessionID,
+	}); err != nil {
+		t.Fatalf("ExecKill(large timeout): %v", err)
 	}
 }
