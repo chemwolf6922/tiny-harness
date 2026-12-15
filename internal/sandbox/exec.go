@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"runtime"
@@ -28,6 +29,7 @@ const (
 	pollCoalesceWindow       = 25 * time.Millisecond
 	maxPTYDimension          = 65535
 	readBufferSize           = 32 * 1024
+	maxRepresentableTimeoutS = math.MaxInt64 / int64(time.Second)
 
 	// Linux waitid(2) constants (not all exported by stdlib syscall).
 	waitidPPID    = 1
@@ -190,12 +192,9 @@ func (r *Runner) Exec(ctx context.Context, req protocol.ExecRequest) (*protocol.
 		yieldMs = protocol.MaxExecYieldMs
 	}
 
-	timeoutSec := req.TimeoutSec
-	if timeoutSec == 0 {
-		timeoutSec = protocol.DefaultExecTimeoutSec
-	}
-	if timeoutSec > protocol.MaxExecTimeoutSec {
-		timeoutSec = protocol.MaxExecTimeoutSec
+	var timeout time.Duration
+	if req.TimeoutSec > 0 {
+		timeout = time.Duration(req.TimeoutSec) * time.Second
 	}
 
 	maxInline := normalizeInlineLimit(req.MaxInlineChars)
@@ -251,7 +250,7 @@ func (r *Runner) Exec(ctx context.Context, req protocol.ExecRequest) (*protocol.
 	}
 
 	collector := newOutputCollector(r.ws, req.ChatID, req.CallID, maxInline, maxSpool)
-	s, err := startSession(r, sessionID, req.ChatID, req.Cmd, dirFile, req.TTY, interactive, rows, cols, time.Duration(timeoutSec)*time.Second, collector)
+	s, err := startSession(r, sessionID, req.ChatID, req.Cmd, dirFile, req.TTY, interactive, rows, cols, timeout, collector)
 	runtime.KeepAlive(dirFile)
 	closeDir()
 	if err != nil {
@@ -824,9 +823,11 @@ func startSession(
 		close(drainDone)
 	}()
 
-	s.stateMu.Lock()
-	s.timeoutTimer = time.AfterFunc(timeout, s.triggerTimeout)
-	s.stateMu.Unlock()
+	if timeout > 0 {
+		s.stateMu.Lock()
+		s.timeoutTimer = time.AfterFunc(timeout, s.triggerTimeout)
+		s.stateMu.Unlock()
+	}
 
 	go s.monitor(drainDone)
 	return s, nil
@@ -1330,6 +1331,9 @@ func validateExecRequest(req protocol.ExecRequest) error {
 	}
 	if req.TimeoutSec < 0 {
 		return fmt.Errorf("%w: timeout_sec must be non-negative", ErrInvalidRequest)
+	}
+	if int64(req.TimeoutSec) > maxRepresentableTimeoutS {
+		return fmt.Errorf("%w: timeout_sec overflows duration", ErrInvalidRequest)
 	}
 	if req.MaxInlineChars < 0 {
 		return fmt.Errorf("%w: max_inline_chars must be non-negative", ErrInvalidRequest)

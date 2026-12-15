@@ -906,6 +906,125 @@ func TestCommitNamedUploadDetectsStagingReplacement(t *testing.T) {
 	}
 }
 
+func TestSeedFileIfMissing(t *testing.T) {
+	w := newTestWorkspace(t)
+
+	// Invalid names are rejected.
+	for _, bad := range []string{"", ".", "..", "a/b", "bad\x00name"} {
+		if _, err := w.SeedFileIfMissing(bad, strings.NewReader("x"), 64); !errors.Is(err, ErrInvalidPath) {
+			t.Errorf("SeedFileIfMissing(%q) err = %v, want ErrInvalidPath", bad, err)
+		}
+	}
+
+	// Negative limit and overflow rejected without leaving file behind.
+	if _, err := w.SeedFileIfMissing("AGENTS.md", strings.NewReader("hello"), -1); !errors.Is(err, ErrTooLarge) {
+		t.Errorf("SeedFileIfMissing(limit=-1) err = %v, want ErrTooLarge", err)
+	}
+	if _, err := w.SeedFileIfMissing("AGENTS.md", strings.NewReader("123456"), 5); !errors.Is(err, ErrTooLarge) {
+		t.Errorf("SeedFileIfMissing(overflow) err = %v, want ErrTooLarge", err)
+	}
+	if _, err := os.Lstat(filepath.Join(w.RootDir(), "AGENTS.md")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("expected AGENTS.md absent after overflow, err=%v", err)
+	}
+
+	// First seed creates the file.
+	created, err := w.SeedFileIfMissing("AGENTS.md", strings.NewReader("# Sandbox Agents\n"), 1024)
+	if err != nil || !created {
+		t.Fatalf("SeedFileIfMissing first = (%v, %v), want (true, nil)", created, err)
+	}
+	got, err := os.ReadFile(filepath.Join(w.RootDir(), "AGENTS.md"))
+	if err != nil || string(got) != "# Sandbox Agents\n" {
+		t.Fatalf("AGENTS.md = %q (err=%v)", string(got), err)
+	}
+
+	// Second seed does NOT overwrite existing file.
+	created, err = w.SeedFileIfMissing("AGENTS.md", strings.NewReader("overwrite"), 1024)
+	if err != nil || created {
+		t.Fatalf("SeedFileIfMissing second = (%v, %v), want (false, nil)", created, err)
+	}
+	got, err = os.ReadFile(filepath.Join(w.RootDir(), "AGENTS.md"))
+	if err != nil || string(got) != "# Sandbox Agents\n" {
+		t.Fatalf("AGENTS.md overwritten: %q (err=%v)", string(got), err)
+	}
+
+	// Planted symlink at destination is never followed or replaced.
+	outside := filepath.Join(t.TempDir(), "outside.md")
+	if err := os.WriteFile(outside, []byte("untouched"), 0o600); err != nil {
+		t.Fatalf("write outside: %v", err)
+	}
+	if err := os.Symlink(outside, filepath.Join(w.RootDir(), "SYM.md")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	created, err = w.SeedFileIfMissing("SYM.md", strings.NewReader("new"), 1024)
+	if err != nil || created {
+		t.Fatalf("SeedFileIfMissing(symlink) = (%v, %v), want (false, nil)", created, err)
+	}
+	outData, err := os.ReadFile(outside)
+	if err != nil || string(outData) != "untouched" {
+		t.Errorf("outside symlink target modified: %q (err=%v)", string(outData), err)
+	}
+}
+
+func TestSeedNamedFallbackLinksPinnedInode(t *testing.T) {
+	w := newTestWorkspace(t)
+	rootDir, err := w.root.OpenFile(".", os.O_RDONLY|syscall.O_DIRECTORY, 0)
+	if err != nil {
+		t.Fatalf("open rootDir: %v", err)
+	}
+	defer rootDir.Close()
+
+	// Normal fallback seed creates the file and cleans up staging entry.
+	created, err := seedNamedFallback(w.root, rootDir, "AGENTS.md", strings.NewReader("# Fallback\n"), 1024)
+	if err != nil || !created {
+		t.Fatalf("seedNamedFallback first = (%v, %v), want (true, nil)", created, err)
+	}
+	got, err := os.ReadFile(filepath.Join(w.RootDir(), "AGENTS.md"))
+	if err != nil || string(got) != "# Fallback\n" {
+		t.Fatalf("AGENTS.md = %q (err=%v)", string(got), err)
+	}
+
+	// Second seed returns (false, nil) without overwriting.
+	created, err = seedNamedFallback(w.root, rootDir, "AGENTS.md", strings.NewReader("overwrite"), 1024)
+	if err != nil || created {
+		t.Fatalf("seedNamedFallback second = (%v, %v), want (false, nil)", created, err)
+	}
+
+	// Concurrent replacement of the staging entry mid-stream must NOT publish
+	// the replacement file under the target name.
+	swapped := false
+	swapReader := readerFunc(func(p []byte) (int, error) {
+		if !swapped {
+			swapped = true
+			entries, err := os.ReadDir(w.RootDir())
+			if err != nil {
+				return 0, err
+			}
+			for _, e := range entries {
+				if strings.HasPrefix(e.Name(), ".tmp-upload-") {
+					staged := filepath.Join(w.RootDir(), e.Name())
+					if err := os.Remove(staged); err != nil {
+						return 0, err
+					}
+					if err := os.WriteFile(staged, []byte("attacker-content"), 0o644); err != nil {
+						return 0, err
+					}
+				}
+			}
+			n := copy(p, []byte("template-content"))
+			return n, io.EOF
+		}
+		return 0, io.EOF
+	})
+
+	created, err = seedNamedFallback(w.root, rootDir, "REPLACED.md", swapReader, 1024)
+	if err == nil || created {
+		t.Fatalf("seedNamedFallback(replaced staging) = (%v, %v), want (false, error)", created, err)
+	}
+	if _, statErr := os.Lstat(filepath.Join(w.RootDir(), "REPLACED.md")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("REPLACED.md should not exist after staging replacement, err=%v", statErr)
+	}
+}
+
 type readerFunc func([]byte) (int, error)
 
 func (f readerFunc) Read(p []byte) (int, error) { return f(p) }

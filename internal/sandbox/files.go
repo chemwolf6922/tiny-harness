@@ -595,6 +595,110 @@ func (w *Workspace) CreateSpoolFile(chatID, callID string) (*os.File, string, er
 	return f, chatRel, nil
 }
 
+// SeedFileIfMissing atomically creates a top-level file in the workspace root
+// (such as AGENTS.md) from r if no entry currently exists at name. Existing
+// files, directories, and symlinks are never overwritten or followed.
+func (w *Workspace) SeedFileIfMissing(name string, r io.Reader, maxBytes int64) (bool, error) {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\x00") {
+		return false, fmt.Errorf("%w: invalid top-level filename", ErrInvalidPath)
+	}
+	if maxBytes < 0 {
+		return false, fmt.Errorf("%w: negative seed limit", ErrTooLarge)
+	}
+	if maxBytes == 0 || maxBytes > protocol.MaxFileUploadBytes {
+		maxBytes = protocol.MaxFileUploadBytes
+	}
+
+	if _, err := w.root.Lstat(name); err == nil {
+		return false, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, mapRootError(err)
+	}
+
+	rootDir, err := w.root.OpenFile(".", os.O_RDONLY|syscall.O_DIRECTORY, 0)
+	if err != nil {
+		return false, mapRootError(err)
+	}
+	defer rootDir.Close()
+
+	tmpFD, tmpErr := syscall.Openat(int(rootDir.Fd()), ".", os.O_WRONLY|oTmpfile|syscall.O_CLOEXEC, uint32(filePerm))
+	runtime.KeepAlive(rootDir)
+	if tmpErr == nil {
+		tmpFile := os.NewFile(uintptr(tmpFD), "seed-tmpfile")
+		defer func() {
+			if tmpFile != nil {
+				_ = tmpFile.Close()
+			}
+		}()
+		if _, err := CopyBounded(tmpFile, r, maxBytes); err != nil {
+			return false, err
+		}
+		if err := tmpFile.Sync(); err != nil {
+			return false, fmt.Errorf("sync seed file: %w", err)
+		}
+		if err := linkFDIntoDir(tmpFile, rootDir, name); err != nil {
+			if errors.Is(err, syscall.EEXIST) {
+				return false, nil
+			}
+			return false, mapRootError(err)
+		}
+		if err := tmpFile.Close(); err != nil {
+			tmpFile = nil
+			return false, fmt.Errorf("close seed file: %w", err)
+		}
+		tmpFile = nil
+		return true, nil
+	}
+	if !isTmpfileUnsupported(tmpErr) {
+		return false, mapRootError(tmpErr)
+	}
+
+	return seedNamedFallback(w.root, rootDir, name, r, maxBytes)
+}
+
+func seedNamedFallback(root *os.Root, rootDir *os.File, name string, r io.Reader, maxBytes int64) (bool, error) {
+	tmpFile, tmpName, err := createTempFile(root)
+	if err != nil {
+		return false, err
+	}
+	fdInfo, statErr := tmpFile.Stat()
+	defer func() {
+		if tmpFile != nil {
+			_ = tmpFile.Close()
+		}
+		if statErr == nil {
+			if entryInfo, err := root.Lstat(tmpName); err == nil && os.SameFile(fdInfo, entryInfo) {
+				_ = root.Remove(tmpName)
+			}
+		} else {
+			_ = root.Remove(tmpName)
+		}
+	}()
+
+	if _, err := CopyBounded(tmpFile, r, maxBytes); err != nil {
+		return false, err
+	}
+	if err := tmpFile.Sync(); err != nil {
+		return false, fmt.Errorf("sync seed file: %w", err)
+	}
+
+	// Link the pinned tmpFile descriptor rather than the mutable staging
+	// pathname so concurrent replacement of tmpName can never publish
+	// unrelated content under name.
+	if err := linkFDIntoDir(tmpFile, rootDir, name); err != nil {
+		if errors.Is(err, syscall.EEXIST) {
+			return false, nil
+		}
+		return false, mapRootError(err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		tmpFile = nil
+		return false, fmt.Errorf("close seed file: %w", err)
+	}
+	tmpFile = nil
+	return true, nil
+}
+
 // DiskFreeMB reports available space in MiB on the filesystem hosting the
 // workspace root, using an Fstatfs call pinned to the open os.Root directory.
 func (w *Workspace) DiskFreeMB() (int64, error) {
