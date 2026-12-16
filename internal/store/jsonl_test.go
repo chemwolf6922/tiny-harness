@@ -1,0 +1,334 @@
+//go:build linux
+
+package store
+
+import (
+	"bytes"
+	"encoding/json/jsontext"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+)
+
+func openStore(t *testing.T, dir string) *Store {
+	t.Helper()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return s
+}
+
+func TestOpenRequiresWritableDirectories(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := Open(filepath.Join(dir, "missing")); err == nil {
+		t.Fatal("accepted missing data directory")
+	}
+	if err := openStore(t, dir).Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{dir, filepath.Join(dir, "sessions")} {
+		entries, err := os.ReadDir(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), ".startup-") {
+				t.Fatal("write probe was not removed")
+			}
+		}
+		if os.Geteuid() == 0 {
+			continue // Root bypasses directory write permissions.
+		}
+		if err := os.Chmod(path, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		s, err := Open(dir)
+		if restoreErr := os.Chmod(path, 0o700); restoreErr != nil {
+			t.Fatal(restoreErr)
+		}
+		if err == nil {
+			s.Close()
+			t.Fatalf("accepted unwritable directory: %s", path)
+		}
+	}
+	openStore(t, dir)
+}
+
+func TestReplayAfterRestart(t *testing.T) {
+	dir := t.TempDir()
+	s := openStore(t, dir)
+	messages := []Message{
+		{TurnID: "t1", Role: "user", Text: "first line\nsecond line"},
+		{
+			TurnID: "t1", Role: "assistant", Model: "model-a", Text: "checking",
+			ToolCalls: []ToolCall{
+				{CallID: "a", Name: "view_image", Arguments: `{"path":"photo.png"}`},
+				{CallID: "b", Name: "shell", Arguments: `{"cmd":"pwd"}`},
+			},
+			OpaqueItems: []jsontext.Value{
+				[]byte(`{"type":"reasoning","encrypted_content":"a\u002fb+==","extra":1.2300e+4}`),
+				[]byte(`{"type":"message","content":[{"type":"output_text","text":"checking"}]}`),
+				[]byte(`{"type":"function_call","call_id":"a","id":"fc_1"}`),
+				[]byte(`{"type":"function_call","call_id":"b","id":"fc_2"}`),
+			},
+			Usage: []byte(`{"input_tokens":123,"input_tokens_details":{"cached_tokens":64}}`),
+		},
+		{TurnID: "t1", Role: "tool", ToolResults: []ToolResult{
+			{CallID: "a", Output: `{"media_ref":"image.png"}`},
+			{CallID: "b", Output: "/workspace/chats/oc_one"},
+		}},
+		{TurnID: "t1", Role: "user", MediaRefs: []string{"image.png"}},
+	}
+	for i, msg := range messages {
+		if seq, err := s.Append("oc_one", msg); err != nil || seq != uint64(i+1) {
+			t.Fatalf("append %d: seq=%d, err=%v", i, seq, err)
+		}
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	s = openStore(t, dir)
+	for _, model := range []string{"model-b", "model-a"} {
+		count := 0
+		err := s.Replay("oc_one", model, func(rec Record) error {
+			want := messages[count]
+			if model == "model-b" {
+				want.OpaqueItems = nil
+			}
+			count++
+			if rec.Seq != uint64(count) || rec.TS <= 0 || !reflect.DeepEqual(rec.Message, want) {
+				t.Fatalf("record %d changed on replay for %s: %+v", count, model, rec)
+			}
+			return nil
+		})
+		if err != nil || count != len(messages) {
+			t.Fatalf("replay: count=%d, err=%v", count, err)
+		}
+	}
+}
+
+func TestConcurrentAppendAndSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	s := openStore(t, dir)
+	const writers = 16
+	chats := []string{"oc_one", "oc_two"}
+	var wg sync.WaitGroup
+	for _, chat := range chats {
+		for n := range writers {
+			wg.Go(func() {
+				msg := Message{Role: "user", TurnID: fmt.Sprintf("%s_%d", chat, n)}
+				if _, err := s.Append(chat, msg); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+	}
+	wg.Wait()
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = openStore(t, dir)
+	for _, chat := range chats {
+		seen := make(map[string]bool)
+		err := s.Replay(chat, "model", func(rec Record) error {
+			if rec.Seq != uint64(len(seen)+1) || seen[rec.TurnID] || !strings.HasPrefix(rec.TurnID, chat+"_") {
+				t.Fatalf("wrong sequence, duplicate or cross-chat record: %+v", rec)
+			}
+			seen[rec.TurnID] = true
+			if len(seen) == 1 {
+				seq, err := s.Append(chat, Message{Role: "user", TurnID: "next"})
+				if err != nil || seq != writers+1 {
+					t.Fatalf("append during replay: seq=%d, err=%v", seq, err)
+				}
+			}
+			return nil
+		})
+		if err != nil || len(seen) != writers {
+			t.Fatalf("snapshot: count=%d, err=%v", len(seen), err)
+		}
+	}
+}
+
+const firstLine = `{"type":"message","seq":1,"ts":123,"turn_id":"a","role":"user","text":"hello"}` + "\n"
+
+func TestRecoverOnlyUnterminatedTail(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "sessions"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "sessions", "oc_one.jsonl")
+	partial := `{"type":"message","seq":2,"text":"` + strings.Repeat("x", 128<<10)
+	if err := os.WriteFile(path, []byte(firstLine+partial), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := openStore(t, dir)
+	if got, err := os.ReadFile(path); err != nil || string(got) != firstLine {
+		t.Fatalf("recovered prefix changed: %d bytes, err=%v", len(got), err)
+	}
+	if seq, err := s.Append("oc_one", Message{Role: "user", TurnID: "b"}); err != nil || seq != 2 {
+		t.Fatalf("append after repair: seq=%d, err=%v", seq, err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Append("oc_one", Message{Role: "user", TurnID: "c"}); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("write after close: %v", err)
+	}
+	openStore(t, dir)
+}
+
+func TestCorruptCommittedRecordIsNotTrimmed(t *testing.T) {
+	for name, line := range map[string]string{
+		"malformed": `{"secret-fixture":`,
+		"duplicate": `{"type":"message","seq":2,"seq":3,"ts":123,"turn_id":"b","role":"user"}`,
+		"gap":       `{"type":"message","seq":3,"ts":123,"turn_id":"b","role":"user"}`,
+		"role":      `{"type":"message","seq":2,"ts":123,"turn_id":"b","role":"secret-fixture"}`,
+		"repeated":  strings.TrimSuffix(firstLine, "\n"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.Mkdir(filepath.Join(dir, "sessions"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, "sessions", "oc_one.jsonl")
+			data := []byte(firstLine + line + "\npartial")
+			if err := os.WriteFile(path, data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if s, err := Open(dir); s != nil || err == nil || strings.Contains(err.Error(), "secret-fixture") {
+				t.Fatalf("expected sanitized startup failure, got %v", err)
+			}
+			if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, data) {
+				t.Fatal("corrupt journal was modified")
+			}
+			if err := os.Truncate(path, int64(len(firstLine))); err != nil {
+				t.Fatal(err)
+			}
+			openStore(t, dir)
+		})
+	}
+}
+
+func TestRecordLimit(t *testing.T) {
+	dir := t.TempDir()
+	s := openStore(t, dir)
+	msg := Message{Role: "user", TurnID: "a", Text: "x"}
+	if _, err := s.Append("oc_one", msg); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "sessions", "oc_one.jsonl")
+	first, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg.Text = strings.Repeat("x", maxRecordBytes-int(first.Size())+1)
+	if _, err := s.Append("oc_one", msg); err != nil {
+		t.Fatalf("at limit: %v", err)
+	}
+	msg.Text += "x"
+	if _, err := s.Append("oc_one", msg); err == nil {
+		t.Fatal("accepted record one byte over limit")
+	}
+	if info, err := os.Stat(path); err != nil || info.Size() != first.Size()+maxRecordBytes {
+		t.Fatalf("unexpected journal size: %v, %v", info, err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = openStore(t, dir)
+	if seq, err := s.Append("oc_one", Message{Role: "user", TurnID: "b"}); err != nil || seq != 3 {
+		t.Fatalf("append after limit: seq=%d, err=%v", seq, err)
+	}
+}
+
+func TestJournalRequiresPrivatePermissions(t *testing.T) {
+	dir := t.TempDir()
+	s := openStore(t, dir)
+	msg := Message{TurnID: "a", Role: "user", Text: "private"}
+	if _, err := s.Append("oc_one", msg); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "sessions", "oc_one.jsonl")
+	first, err := os.Stat(path)
+	if err != nil || first.Mode().Perm() != 0o600 {
+		t.Fatalf("unexpected journal permissions: %v, %v", first, err)
+	}
+	if err := os.Chmod(path, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Append("oc_one", msg); err == nil {
+		t.Error("appended to a group-readable journal")
+	}
+	if err := s.Replay("oc_one", "model", func(Record) error { return nil }); err == nil {
+		t.Error("replayed a group-readable journal")
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o602); err != nil {
+		t.Fatal(err)
+	}
+	if reopened, err := Open(dir); err == nil {
+		reopened.Close()
+		t.Error("recovered a world-writable journal")
+	}
+	if got, err := os.Stat(path); err != nil || got.Size() != first.Size() || got.Mode().Perm() != 0o602 {
+		t.Error("modified the journal or its permissions")
+	}
+}
+
+func TestRejectUnsafeFilesAndInvalidInput(t *testing.T) {
+	dir := t.TempDir()
+	s := openStore(t, dir)
+	for path, mode := range map[string]os.FileMode{".harness.lock": 0o600, "sessions": 0o700} {
+		if info, err := os.Stat(filepath.Join(dir, path)); err != nil || info.Mode().Perm() != mode {
+			t.Fatalf("unexpected permissions: %v, %v", info, err)
+		}
+	}
+	if _, err := s.Append("../outside", Message{TurnID: "a", Role: "user"}); err == nil {
+		t.Fatal("accepted invalid chat ID")
+	}
+	msg := Message{TurnID: "a", Role: "assistant", Model: "m", OpaqueItems: []jsontext.Value{[]byte(`{"secret-fixture":`)}}
+	if _, err := s.Append("oc_one", msg); err == nil || strings.Contains(err.Error(), "secret-fixture") {
+		t.Fatalf("expected sanitized encoding failure, got %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(dir, "target")
+	if err := os.WriteFile(target, []byte("private"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "sessions", "oc_one.jsonl")
+	for _, create := range []func() error{
+		func() error { return os.Symlink(target, path) },
+		func() error { return os.Link(target, path) },
+		func() error { return syscall.Mkfifo(path, 0o600) },
+	} {
+		if err := create(); err != nil {
+			t.Fatal(err)
+		}
+		if s, err := Open(dir); err == nil || s != nil {
+			t.Fatal("accepted unsafe journal")
+		}
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := os.ReadFile(target); err != nil || string(got) != "private" {
+		t.Fatal("modified link target")
+	}
+}
