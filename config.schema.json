@@ -1,0 +1,76 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "tiny-harness configuration",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["feishu", "llm"],
+  "properties": {
+    "$schema": { "type": "string" },
+    "feishu": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["app_id", "app_secret"],
+      "properties": {
+        "domain": { "enum": ["feishu", "lark"], "default": "feishu" },
+        "app_id": { "$ref": "#/$defs/nonempty" },
+        "app_secret": { "$ref": "#/$defs/secret" }
+      }
+    },
+    "llm": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["endpoint", "api_key", "model"],
+      "properties": {
+        "endpoint": {
+          "type": "string",
+          "description": "Azure OpenAI v1 or OpenAI v1 base URL.",
+          "anyOf": [
+            { "$ref": "#/$defs/azureEndpoint", "pattern": "/openai/v1/?$" },
+            { "pattern": "^[Hh][Tt][Tt][Pp][Ss]://[Aa][Pp][Ii]\\.[Oo][Pp][Ee][Nn][Aa][Ii]\\.[Cc][Oo][Mm]/v1/?$", "not": { "pattern": "\\s" } }
+          ]
+        },
+        "api_key": { "$ref": "#/$defs/secret" },
+        "model": { "$ref": "#/$defs/nonempty" },
+        "reasoning_effort": { "enum": ["", "low", "medium", "high", "xhigh"] },
+        "context_window": {
+          "type": "integer",
+          "minimum": 32769,
+          "default": 1050000,
+          "description": "Must exceed max_output_tokens by at least 32768 tokens. Checked at startup."
+        },
+        "max_output_tokens": { "type": "integer", "minimum": 1, "default": 128000 }
+      }
+    },
+    "search": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tavily_api_key": {
+          "anyOf": [{ "const": "" }, { "$ref": "#/$defs/secret" }],
+          "default": "",
+          "description": "Omit or leave empty to disable web search."
+        }
+      }
+    },
+    "image_gen": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["endpoint", "api_key", "deployment"],
+      "properties": {
+        "endpoint": { "$ref": "#/$defs/azureEndpoint" },
+        "api_key": { "$ref": "#/$defs/secret" },
+        "deployment": { "$ref": "#/$defs/nonempty" }
+      }
+    }
+  },
+  "$defs": {
+    "azureEndpoint": {
+      "type": "string",
+      "description": "Azure OpenAI origin or v1 base URL.",
+      "not": { "pattern": "\\s" },
+      "pattern": "^[Hh][Tt][Tt][Pp][Ss]://(?=[^/]{1,253}(?:/|$))(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\\.)*(?:[Oo][Pp][Ee][Nn][Aa][Ii]|[Ss][Ee][Rr][Vv][Ii][Cc][Ee][Ss]\\.[Aa][Ii]|[Cc][Oo][Gg][Nn][Ii][Tt][Ii][Vv][Ee][Ss][Ee][Rr][Vv][Ii][Cc][Ee][Ss])\\.[Aa][Zz][Uu][Rr][Ee]\\.[Cc][Oo][Mm](?:/openai/v1)?/?$"
+    },
+    "secret": { "$ref": "#/$defs/nonempty", "not": { "pattern": "[\\r\\n]" } },
+    "nonempty": { "type": "string", "pattern": "\\S" }
+  }
+}

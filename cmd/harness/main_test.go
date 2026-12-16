@@ -24,6 +24,16 @@ func TestCheckConfig(t *testing.T) {
 	if err := os.WriteFile(path, []byte("{}"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	if err := checkConfig(path, os.Getuid()); err == nil {
+		t.Fatal("accepted empty config despite missing credentials")
+	}
+	const valid = `{
+		"feishu":{"app_id":"fixture","app_secret":"fixture"},
+		"llm":{"endpoint":"https://api.openai.com/v1","api_key":"fixture","model":"test"}
+	}`
+	if err := os.WriteFile(path, []byte(valid), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if err := checkConfig(path, os.Getuid()); err != nil {
 		t.Fatal(err)
 	}

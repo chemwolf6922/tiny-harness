@@ -3,6 +3,7 @@ FROM golang:1.27.5-bookworm AS build
 WORKDIR /src
 COPY go.mod ./
 COPY cmd/harness/*.go ./cmd/harness/
+COPY internal/config/*.go ./internal/config/
 COPY internal/protocol/*.go ./internal/protocol/
 COPY internal/sandboxclient/*.go ./internal/sandboxclient/
 RUN --network=none CGO_ENABLED=0 go build -trimpath -o /out/harness ./cmd/harness
