@@ -1,0 +1,236 @@
+//go:build linux
+
+package llm
+
+import (
+	"bytes"
+	"context"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"testing/iotest"
+
+	"github.com/chemwolf6922/tiny-harness/internal/config"
+	"github.com/chemwolf6922/tiny-harness/internal/store"
+)
+
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func settings() config.LLM {
+	return config.LLM{
+		Endpoint: "https://api.openai.com/v1", Model: "deployment", APIKey: "private-key",
+		ContextWindow: 4000, MaxOutputTokens: 1000,
+	}
+}
+
+func question() Request {
+	return Request{
+		ChatID: "oc_private-chat", EstimatedInputTokens: 200,
+		Messages: []store.Message{{TurnID: "private-turn", Role: "user", Text: "hello"}},
+	}
+}
+
+const completed = `{"status":"completed","usage":{"input_tokens":200,"output_tokens":2},"output":[
+	{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hello"}]}]}`
+
+func TestResponsesWire(t *testing.T) {
+	for _, test := range []struct {
+		endpoint, path, effort, auth, key string
+	}{
+		{"api.openai.com/v1", "/v1/responses", "", "Bearer private-key", ""},
+		{"example.services.ai.azure.com/openai/v1", "/openai/v1/responses", "high", "", "private-key"},
+	} {
+		t.Run(test.endpoint, func(t *testing.T) {
+			cfg := settings()
+			cfg.Endpoint, cfg.ReasoningEffort = "https://"+test.endpoint+"/", test.effort
+			c, err := NewOpenAI(cfg, "fixed", nil, nil, slog.New(slog.DiscardHandler))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var keys []string
+			var budgets []int
+			c.transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+				defer r.Body.Close()
+				if r.Method != "POST" || r.URL.String() != cfg.Endpoint+"responses" || r.URL.RequestURI() != test.path ||
+					r.Header.Get("Content-Type") != "application/json" || r.Header.Get("Authorization") != test.auth ||
+					r.Header.Get("api-key") != test.key {
+					t.Fatal("wrong Responses endpoint, method or credentials")
+				}
+				data, err := io.ReadAll(r.Body)
+				var fields map[string]jsontext.Value
+				if err != nil || json.Unmarshal(data, &fields) != nil || bytes.Contains(data, []byte("private-")) {
+					t.Fatal("invalid request or leaked local identifiers")
+				}
+				if string(fields["store"]) != "false" || string(fields["include"]) != `["reasoning.encrypted_content"]` ||
+					string(fields["model"]) != `"deployment"` || string(fields["instructions"]) != `"fixed"` ||
+					fields["previous_response_id"] != nil || fields["prompt_cache_options"] != nil {
+					t.Fatal("incorrect stateless request options")
+				}
+				if test.effort == "" && fields["reasoning"] != nil || test.effort != "" && string(fields["reasoning"]) != `{"effort":"high"}` {
+					t.Fatal("incorrect reasoning option")
+				}
+				var key string
+				var budget int
+				if json.Unmarshal(fields["prompt_cache_key"], &key) != nil || !strings.HasPrefix(key, "th:") || len(key) > 64 ||
+					json.Unmarshal(fields["max_output_tokens"], &budget) != nil {
+					t.Fatal("invalid cache key or output budget")
+				}
+				keys = append(keys, key)
+				budgets = append(budgets, budget)
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(completed))}, nil
+			})
+			req := question()
+			for _, chat := range []string{req.ChatID, req.ChatID, strings.Repeat("a", 64)} {
+				req.ChatID = chat
+				result, err := c.Respond(t.Context(), req)
+				if err != nil || result.Message.Text != "hello" || result.Usage.CacheWriteTokens != nil {
+					t.Fatalf("unexpected result: %v", err)
+				}
+				req.EstimatedInputTokens = cfg.ContextWindow - 16
+			}
+			if keys[0] != keys[1] || keys[0] == keys[2] || budgets[0] != cfg.MaxOutputTokens || budgets[1] != 16 {
+				t.Fatalf("cache routing or output budget changed: %v, %v", keys, budgets)
+			}
+			req.EstimatedInputTokens = cfg.ContextWindow - 15
+			if _, err := c.Respond(t.Context(), req); !errors.Is(err, ErrInvalidRequest) || len(keys) != 3 {
+				t.Fatal("sent request below the provider's output minimum")
+			}
+		})
+	}
+}
+
+func TestEndpointAndRedirects(t *testing.T) {
+	cfg := settings()
+	cfg.Endpoint = "https://api.openai.com.example.org/v1"
+	logger := slog.New(slog.DiscardHandler)
+	if _, err := NewOpenAI(cfg, "", nil, nil, logger); err == nil {
+		t.Fatal("client accepted an untrusted endpoint")
+	}
+	for _, location := range []string{"/next", "http://api.openai.com/downgrade", "https://example.org/?private-token"} {
+		t.Run(location, func(t *testing.T) {
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/v1/responses" {
+					t.Error("followed redirect")
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
+				w.Header().Set("Location", location)
+				w.WriteHeader(http.StatusTemporaryRedirect)
+			}))
+			defer server.Close()
+			c, err := NewOpenAI(settings(), "", nil, nil, logger)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+				local := r.Clone(r.Context())
+				local.URL.Host = server.Listener.Addr().String()
+				return server.Client().Transport.RoundTrip(local)
+			})
+			_, err = c.Respond(t.Context(), question())
+			var status *HTTPError
+			if !errors.As(err, &status) || status.StatusCode != 307 || strings.Contains(err.Error(), "private-") {
+				t.Fatalf("redirect: %v", err)
+			}
+		})
+	}
+}
+
+func TestProviderFailures(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		status int
+		body   string
+		want   error
+	}{
+		{"input", 400, `{"error":{"code":"context_length_exceeded","message":"private-message"}}`, ErrContextLength},
+		{"unrelated", 400, `{"error":{"code":"private-code","message":"context_length_exceeded"}}`, nil},
+		{"oversized", 413, `private-body`, nil},
+		{"unavailable", 503, `{"error":{"code":"private-code"}}`, nil},
+		{"failed", 200, `{"status":"failed","error":{"code":"private-code"}}`, nil},
+		{"failed input", 200, `{"status":"failed","error":{"code":"context_length_exceeded"}}`, ErrContextLength},
+		{"cancelled", 200, `{"status":"cancelled"}`, nil},
+		{"filtered", 200, `{"status":"incomplete","incomplete_details":{"reason":"content_filter"},"usage":{"input_tokens":47,"output_tokens":8,"extra":"private-value"}}`, nil},
+		{"trailing data", 200, completed + `private-junk`, ErrInvalidResponse},
+		{"bad usage", 200, strings.Replace(completed, `"input_tokens":200`, `"input_tokens":"private-count"`, 1), ErrInvalidResponse},
+		{"missing text", 200, strings.Replace(completed, `"text":"hello"`, `"other":"private-text"`, 1), ErrInvalidResponse},
+		{"unknown item", 200, strings.Replace(completed, `"message"`, `"private-type"`, 1), ErrInvalidResponse},
+		{"transport", 0, "", ErrTransport},
+		{"interrupted body", 200, completed, ErrTransport},
+		{"cancel", 0, "", context.Canceled},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			c, err := NewOpenAI(settings(), "", nil, nil, slog.New(slog.NewJSONHandler(&logs, nil)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			calls := 0
+			c.transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+				r.Body.Close()
+				calls++
+				if test.want == context.Canceled {
+					cancel()
+				}
+				if test.status == 0 {
+					return nil, errors.New("private-transport")
+				}
+				var body io.Reader = strings.NewReader(test.body)
+				if test.name == "interrupted body" {
+					body = iotest.DataErrReader(iotest.TimeoutReader(body))
+				}
+				return &http.Response{
+					StatusCode: test.status, Status: "private-status",
+					Header: http.Header{"X-Error": {"private-header"}}, Body: io.NopCloser(body),
+				}, nil
+			})
+			result, err := c.Respond(ctx, question())
+			if err == nil || result != nil || calls != 1 || (test.want != nil && !errors.Is(err, test.want)) ||
+				errors.Is(err, ErrContextLength) != (test.want == ErrContextLength) || errors.Is(err, ErrOutputLimit) {
+				t.Fatalf("unexpected error classification or retry: %v", err)
+			}
+			var status *HTTPError
+			if test.status >= 400 && (!errors.As(err, &status) || status.StatusCode != test.status) {
+				t.Fatal("lost HTTP status")
+			}
+			if strings.Contains(fmt.Sprint(err, logs.String()), "private-") {
+				t.Fatal("failure exposed private data")
+			}
+			if test.name == "filtered" && !strings.Contains(logs.String(), `"input_tokens":47`) {
+				t.Fatal("lost usage for filtered output")
+			}
+		})
+	}
+}
+
+func TestOutputExhaustion(t *testing.T) {
+	const body = `{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},
+		"usage":{"input_tokens":4,"output_tokens":10,"output_tokens_details":{"reasoning_tokens":7}},
+		"output":[{"type":"message","role":"assistant","status":"incomplete","content":[{"type":"output_text","text":"so far"}]},
+		{"type":"function_call","call_id":"a","name":"shell","arguments":"{\"cmd\":"}]}`
+	c, err := NewOpenAI(settings(), "", nil, nil, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		r.Body.Close()
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	result, err := c.Respond(t.Context(), question())
+	if !errors.Is(err, ErrOutputLimit) || errors.Is(err, ErrContextLength) || result == nil ||
+		result.Message.Text != "so far" || len(result.Message.ToolCalls) != 0 || len(result.Message.OpaqueItems) != 0 ||
+		result.Usage.ReasoningTokens != 7 {
+		t.Fatalf("partial output discarded or incomplete call admitted: %v", err)
+	}
+}

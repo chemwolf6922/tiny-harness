@@ -110,20 +110,8 @@ func (cfg *Config) validate() error {
 	if cfg.Feishu.Domain != "feishu" && cfg.Feishu.Domain != "lark" {
 		return errors.New("feishu.domain must be feishu or lark")
 	}
-	if strings.TrimSpace(cfg.LLM.Model) == "" || !cfg.LLM.APIKey.valid() {
-		return errors.New("llm.model and llm.api_key are required")
-	}
-	cfg.LLM.Endpoint = normalizeEndpoint(cfg.LLM.Endpoint, false)
-	if cfg.LLM.Endpoint == "" {
-		return errors.New("llm.endpoint must be an HTTPS Azure OpenAI or OpenAI v1 URL")
-	}
-	switch cfg.LLM.ReasoningEffort {
-	case "", "low", "medium", "high", "xhigh":
-	default:
-		return errors.New("invalid llm.reasoning_effort")
-	}
-	if cfg.LLM.MaxOutputTokens <= 0 || cfg.LLM.ContextWindow <= cfg.LLM.MaxOutputTokens {
-		return errors.New("llm.max_output_tokens must be positive and less than llm.context_window")
+	if err := cfg.LLM.Validate(); err != nil {
+		return err
 	}
 	if key := cfg.Search.TavilyAPIKey; key != "" && !key.valid() {
 		return errors.New("invalid search.tavily_api_key")
@@ -136,6 +124,26 @@ func (cfg *Config) validate() error {
 		if image.Endpoint == "" {
 			return errors.New("image_gen.endpoint must be an HTTPS Azure OpenAI origin or v1 URL")
 		}
+	}
+	return nil
+}
+
+// Validate checks the model settings and normalizes the trusted v1 endpoint.
+func (cfg *LLM) Validate() error {
+	if strings.TrimSpace(cfg.Model) == "" || !cfg.APIKey.valid() {
+		return errors.New("llm.model and llm.api_key are required")
+	}
+	cfg.Endpoint = normalizeEndpoint(cfg.Endpoint, false)
+	if cfg.Endpoint == "" {
+		return errors.New("llm.endpoint must be an HTTPS Azure OpenAI or OpenAI v1 URL")
+	}
+	switch cfg.ReasoningEffort {
+	case "", "low", "medium", "high", "xhigh":
+	default:
+		return errors.New("invalid llm.reasoning_effort")
+	}
+	if cfg.MaxOutputTokens <= 0 || cfg.ContextWindow <= cfg.MaxOutputTokens {
+		return errors.New("llm.max_output_tokens must be positive and less than llm.context_window")
 	}
 	return nil
 }
