@@ -101,7 +101,8 @@ func TestInvalidFields(t *testing.T) {
 		{"chat URL", `https://Chat.Services.AI.Azure.com/openai/v1/`, `https://secret-query@api.openai.com/v1`},
 		{"effort", `"xhigh"`, `"secret-bad"`},
 		{"zero window", `65536`, `0`},
-		{"small prompt budget", `65536`, `65535`},
+		{"no prompt budget", `65536`, `32768`},
+		{"output exceeds context", `65536`, `32767`},
 		{"negative window", `65536`, `-9223372036854775808`},
 		{"quoted window", `65536`, `"65536"`},
 		{"fractional window", `65536`, `65536.00000000000000001`},
@@ -152,14 +153,21 @@ func TestEndpoints(t *testing.T) {
 	}
 }
 
-func TestLoadBounded(t *testing.T) {
-	atLimit := minimal + strings.Repeat(" ", maxConfigBytes-len(minimal))
-	if _, err := Load(strings.NewReader(atLimit)); err != nil {
-		t.Fatalf("at limit: %v", err)
+func TestLoadLargeConfigWithSmallPromptBudget(t *testing.T) {
+	input := strings.NewReplacer("65536", "2", "32768", "1").Replace(full) + strings.Repeat(" ", 1<<20)
+	cfg, err := Load(strings.NewReader(input))
+	if err != nil || cfg.LLM.ContextWindow != 2 || cfg.LLM.MaxOutputTokens != 1 {
+		t.Fatalf("expected one input and one output token: %v", err)
 	}
-	checkRejected(t, atLimit+" ")
+	checkRejected(t, input+`{}`)
+}
+
+func TestConfigReadError(t *testing.T) {
 	if cfg, err := Load(iotest.ErrReader(errors.New("secret-read"))); err == nil || cfg != nil || strings.Contains(err.Error(), "secret-") {
 		t.Error("expected sanitized read error")
+	}
+	if cfg, err := Load(iotest.DataErrReader(iotest.TimeoutReader(strings.NewReader(minimal)))); err == nil || cfg != nil {
+		t.Error("accepted a read failure delivered with the last bytes of valid JSON")
 	}
 }
 

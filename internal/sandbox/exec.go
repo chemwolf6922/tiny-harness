@@ -23,10 +23,11 @@ import (
 )
 
 const (
-	defaultMaxActiveSessions = 32
-	defaultExitedRetention   = 5 * time.Minute
-	defaultKillDrainGrace    = 500 * time.Millisecond
-	pollCoalesceWindow       = 25 * time.Millisecond
+	// Keep the final result available for half an hour between agent calls.
+	defaultExitedRetention = 30 * time.Minute
+	defaultKillDrainGrace  = 500 * time.Millisecond
+	// Group nearby writes without delaying an interactive prompt by more than 0.1s.
+	pollCoalesceWindow       = 100 * time.Millisecond
 	maxPTYDimension          = 65535
 	readBufferSize           = 32 * 1024
 	maxRepresentableTimeoutS = math.MaxInt64 / int64(time.Second)
@@ -42,24 +43,12 @@ var (
 	ErrInvalidRequest = errors.New("invalid request")
 	// ErrSessionNotFound indicates an unknown, expired, reaped, or cross-chat session_id.
 	ErrSessionNotFound = errors.New("session not found")
-	// ErrTooManySessions indicates the active/retained interactive session cap was reached.
-	ErrTooManySessions = errors.New("too many active sessions")
 	// ErrRunnerClosed indicates the Runner has been shut down.
 	ErrRunnerClosed = errors.New("runner closed")
 )
 
 // RunnerOption configures a Runner instance.
 type RunnerOption func(*Runner)
-
-// WithMaxSessions overrides the maximum number of concurrent interactive
-// sessions (including retained exited sessions awaiting reap).
-func WithMaxSessions(n int) RunnerOption {
-	return func(r *Runner) {
-		if n > 0 {
-			r.maxSessions = n
-		}
-	}
-}
 
 // WithExitedRetention overrides how long an exited interactive session retains
 // unread output and terminal status before automatic expiry.
@@ -86,7 +75,6 @@ func WithKillDrainGrace(d time.Duration) RunnerOption {
 // spooling, and chat-scoped interactive session management.
 type Runner struct {
 	ws              *Workspace
-	maxSessions     int
 	exitedRetention time.Duration
 	killDrainGrace  time.Duration
 	pollCoalesce    time.Duration
@@ -94,12 +82,11 @@ type Runner struct {
 	onPollCoalesce  func()
 	onLeaderExited  func(*execSession)
 
-	mu                 sync.Mutex
-	shutdownDone       chan struct{}
-	pendingInteractive int
-	inFlight           sync.WaitGroup
-	sessions           map[string]*execSession
-	live               map[*execSession]struct{}
+	mu           sync.Mutex
+	shutdownDone chan struct{}
+	inFlight     sync.WaitGroup
+	sessions     map[string]*execSession
+	live         map[*execSession]struct{}
 }
 
 // NewRunner constructs a Runner bound to ws.
@@ -109,7 +96,6 @@ func NewRunner(ws *Workspace, opts ...RunnerOption) (*Runner, error) {
 	}
 	r := &Runner{
 		ws:              ws,
-		maxSessions:     defaultMaxActiveSessions,
 		exitedRetention: defaultExitedRetention,
 		killDrainGrace:  defaultKillDrainGrace,
 		pollCoalesce:    pollCoalesceWindow,
@@ -145,9 +131,8 @@ func (r *Runner) Close() error {
 	for s := range r.live {
 		live = append(live, s)
 	}
-	for id, s := range r.sessions {
-		s.stopExpiryTimerLocked()
-		delete(r.sessions, id)
+	for _, s := range r.sessions {
+		r.removeSessionLocked(s)
 	}
 	r.mu.Unlock()
 
@@ -175,16 +160,6 @@ func (r *Runner) Exec(ctx context.Context, req protocol.ExecRequest) (*protocol.
 	}
 
 	interactive := req.TTY || req.YieldMs > 0
-	if err := r.beginExec(interactive); err != nil {
-		return nil, err
-	}
-	reserved := interactive
-	defer func() {
-		if reserved {
-			r.releaseInteractiveSlot()
-		}
-	}()
-
 	session, err := r.launch(ctx, req, interactive)
 	if err != nil {
 		return nil, err
@@ -211,7 +186,6 @@ func (r *Runner) Exec(ctx context.Context, req protocol.ExecRequest) (*protocol.
 	if exited {
 		return session.finalResponse(req.MaxInlineChars), nil
 	}
-	reserved = false
 	resp, err := r.liveOrKilledResponse(ctx, session, req.MaxInlineChars)
 	if err != nil {
 		session.killAndWait()
@@ -221,10 +195,13 @@ func (r *Runner) Exec(ctx context.Context, req protocol.ExecRequest) (*protocol.
 }
 
 func execYield(ms int) time.Duration {
-	return time.Duration(min(cmp.Or(ms, protocol.DefaultExecYieldMs), protocol.MaxExecYieldMs)) * time.Millisecond
+	return time.Duration(cmp.Or(ms, protocol.DefaultExecYieldMs)) * time.Millisecond
 }
 
 func (r *Runner) launch(ctx context.Context, req protocol.ExecRequest, interactive bool) (*execSession, error) {
+	if err := r.beginExec(); err != nil {
+		return nil, err
+	}
 	defer r.inFlight.Done()
 	dirFile, err := r.ws.OpenDirPinned(req.ChatID, req.Cwd)
 	if err != nil {
@@ -343,25 +320,16 @@ func (r *Runner) ExecKill(ctx context.Context, req protocol.ExecKillRequest) (*p
 	if err != nil {
 		return nil, err
 	}
-	defer r.releaseInteractiveSlot()
-
 	s.claimForKill()
 	s.killAndWait()
 	return s.finalResponse(protocol.MaxInlineChars), nil
 }
 
-func (r *Runner) beginExec(interactive bool) error {
+func (r *Runner) beginExec() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.shutdownDone != nil {
 		return ErrRunnerClosed
-	}
-	if interactive {
-		r.pruneExpiredLocked(time.Now())
-		if len(r.sessions)+r.pendingInteractive >= r.maxSessions {
-			return ErrTooManySessions
-		}
-		r.pendingInteractive++
 	}
 	r.inFlight.Add(1)
 	return nil
@@ -396,7 +364,6 @@ func (r *Runner) commitInteractiveSession(ctx context.Context, s *execSession) (
 		return true, nil
 	default:
 	}
-	r.pendingInteractive--
 	r.sessions[s.id] = s
 	return false, nil
 }
@@ -405,52 +372,43 @@ func (r *Runner) onSessionExited(s *execSession) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delete(r.live, s)
-	if r.shutdownDone != nil {
-		return
-	}
-	if r.sessions[s.id] == s {
+	if r.shutdownDone == nil && r.sessions[s.id] == s {
 		s.exitedAt = time.Now()
 		s.expiryTimer = time.AfterFunc(r.exitedRetention, func() {
-			r.expireSession(s.id, s)
+			r.removeSession(s)
 		})
 	}
 }
 
-func (r *Runner) expireSession(id string, target *execSession) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.sessions[id] == target {
-		delete(r.sessions, id)
+func (r *Runner) sessionLocked(chatID, sessionID string) (*execSession, error) {
+	if r.shutdownDone != nil {
+		return nil, ErrRunnerClosed
 	}
-}
-
-func (r *Runner) pruneExpiredLocked(now time.Time) {
-	for id, s := range r.sessions {
-		if !s.exitedAt.IsZero() && now.Sub(s.exitedAt) >= r.exitedRetention {
-			s.stopExpiryTimerLocked()
-			delete(r.sessions, id)
-		}
+	s := r.sessions[sessionID]
+	if s == nil || s.chatID != chatID {
+		return nil, ErrSessionNotFound
 	}
+	// The timer may still be waiting for the lock at the retention deadline.
+	if !s.exitedAt.IsZero() && time.Since(s.exitedAt) >= r.exitedRetention {
+		r.removeSessionLocked(s)
+		return nil, ErrSessionNotFound
+	}
+	return s, nil
 }
 
 func (r *Runner) lookupOrReapExited(chatID, sessionID string, closeStdin bool) (*execSession, bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.shutdownDone != nil {
-		return nil, false, ErrRunnerClosed
-	}
-	r.pruneExpiredLocked(time.Now())
-	s, ok := r.sessions[sessionID]
-	if !ok || s.chatID != chatID {
-		return nil, false, ErrSessionNotFound
+	s, err := r.sessionLocked(chatID, sessionID)
+	if err != nil {
+		return nil, false, err
 	}
 	if s.tty && closeStdin {
 		return nil, false, fmt.Errorf("%w: close_stdin is invalid on TTY sessions; send \\x04 for Ctrl-D", ErrInvalidRequest)
 	}
 	select {
 	case <-s.done:
-		s.stopExpiryTimerLocked()
-		delete(r.sessions, sessionID)
+		r.removeSessionLocked(s)
 		return s, true, nil
 	default:
 		return s, false, nil
@@ -460,36 +418,30 @@ func (r *Runner) lookupOrReapExited(chatID, sessionID string, closeStdin bool) (
 func (r *Runner) takeSession(chatID, sessionID string) (*execSession, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.shutdownDone != nil {
-		return nil, ErrRunnerClosed
+	s, err := r.sessionLocked(chatID, sessionID)
+	if err != nil {
+		return nil, err
 	}
-	r.pruneExpiredLocked(time.Now())
-	s, ok := r.sessions[sessionID]
-	if !ok || s.chatID != chatID {
-		return nil, ErrSessionNotFound
-	}
-	s.stopExpiryTimerLocked()
-	delete(r.sessions, sessionID)
-	// Keep the session slot occupied until ExecKill's teardown (<-s.done) finishes.
-	r.pendingInteractive++
+	r.removeSessionLocked(s)
 	return s, nil
-}
-
-func (r *Runner) releaseInteractiveSlot() {
-	r.mu.Lock()
-	r.pendingInteractive--
-	r.mu.Unlock()
 }
 
 func (r *Runner) removeSession(s *execSession) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.sessions[s.id] == s {
-		s.stopExpiryTimerLocked()
-		delete(r.sessions, s.id)
-		return true
+	if r.sessions[s.id] != s {
+		return false
 	}
-	return false
+	r.removeSessionLocked(s)
+	return true
+}
+
+func (r *Runner) removeSessionLocked(s *execSession) {
+	if s.expiryTimer != nil {
+		s.expiryTimer.Stop()
+		s.expiryTimer = nil
+	}
+	delete(r.sessions, s.id)
 }
 
 // finishExitedResponse ensures only the caller that claims session removal
@@ -920,13 +872,6 @@ func (s *execSession) exitStatusWithoutOutput() *protocol.ExecResponse {
 	}
 }
 
-func (s *execSession) stopExpiryTimerLocked() {
-	if s.expiryTimer != nil {
-		s.expiryTimer.Stop()
-		s.expiryTimer = nil
-	}
-}
-
 func (s *execSession) closePTMX() {
 	if s.ptmx != nil {
 		s.ptmxCloseOnce.Do(func() {
@@ -1140,22 +1085,16 @@ func validateExecRequest(req protocol.ExecRequest) error {
 	if req.Cols < 0 || req.Cols > maxPTYDimension {
 		return fmt.Errorf("%w: cols must be between 0 and %d", ErrInvalidRequest, maxPTYDimension)
 	}
-	if req.YieldMs < 0 {
-		return fmt.Errorf("%w: yield_ms must be non-negative", ErrInvalidRequest)
-	}
 	if req.TimeoutSec < 0 {
 		return fmt.Errorf("%w: timeout_sec must be non-negative", ErrInvalidRequest)
 	}
 	if int64(req.TimeoutSec) > maxRepresentableTimeoutS {
 		return fmt.Errorf("%w: timeout_sec overflows duration", ErrInvalidRequest)
 	}
-	if req.MaxInlineChars < 0 {
-		return fmt.Errorf("%w: max_inline_chars must be non-negative", ErrInvalidRequest)
-	}
 	if req.MaxSpoolBytes < 0 {
 		return fmt.Errorf("%w: max_spool_bytes must be non-negative", ErrInvalidRequest)
 	}
-	return nil
+	return validatePoll(req.YieldMs, req.MaxInlineChars)
 }
 
 func validateExecInputRequest(req protocol.ExecInputRequest) error {
@@ -1165,10 +1104,17 @@ func validateExecInputRequest(req protocol.ExecInputRequest) error {
 	if err := protocol.ValidateSessionID(req.SessionID); err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidRequest, err)
 	}
-	if req.YieldMs < 0 {
+	return validatePoll(req.YieldMs, req.MaxInlineChars)
+}
+
+func validatePoll(yieldMs, maxInlineChars int) error {
+	if yieldMs < 0 {
 		return fmt.Errorf("%w: yield_ms must be non-negative", ErrInvalidRequest)
 	}
-	if req.MaxInlineChars < 0 {
+	if int64(yieldMs) > math.MaxInt64/int64(time.Millisecond) {
+		return fmt.Errorf("%w: yield_ms overflows duration", ErrInvalidRequest)
+	}
+	if maxInlineChars < 0 {
 		return fmt.Errorf("%w: max_inline_chars must be non-negative", ErrInvalidRequest)
 	}
 	return nil

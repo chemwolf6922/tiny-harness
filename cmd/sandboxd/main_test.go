@@ -83,7 +83,8 @@ func TestHealthcheckURL(t *testing.T) {
 func TestDaemonLifecycleHealthcheckAndSelfRejection(t *testing.T) {
 	wsDir := t.TempDir()
 	templatePath := filepath.Join(t.TempDir(), "AGENTS.md")
-	if err := os.WriteFile(templatePath, []byte("# Default Agents\n"), 0o644); err != nil {
+	template := []byte("# Default Agents\n" + strings.Repeat("a", 1<<20))
+	if err := os.WriteFile(templatePath, template, 0o644); err != nil {
 		t.Fatalf("write template: %v", err)
 	}
 
@@ -116,8 +117,8 @@ func TestDaemonLifecycleHealthcheckAndSelfRejection(t *testing.T) {
 
 	// AGENTS.md was seeded into workspace root.
 	seeded, err := os.ReadFile(filepath.Join(wsDir, "AGENTS.md"))
-	if err != nil || string(seeded) != "# Default Agents\n" {
-		t.Fatalf("seeded AGENTS.md = %q (err=%v)", string(seeded), err)
+	if err != nil || !bytes.Equal(seeded, template) {
+		t.Fatalf("seeded %d of %d bytes (err=%v)", len(seeded), len(template), err)
 	}
 
 	// Built-in healthcheck subcommand succeeds over loopback.
@@ -372,7 +373,7 @@ func isPIDDeadOrZombie(pid int) bool {
 	return idx >= 0 && idx+2 < len(s) && s[idx+2] == 'Z'
 }
 
-func TestRunHealthcheckFailures(t *testing.T) {
+func TestRunHealthcheckResponses(t *testing.T) {
 	// Invalid flags.
 	if err := runHealthcheck(context.Background(), []string{"-timeout", "0s"}, io.Discard); err == nil {
 		t.Error("expected error for zero timeout")
@@ -413,16 +414,12 @@ func TestRunHealthcheckFailures(t *testing.T) {
 		t.Errorf("redirect healthcheck err = %v, want redirect error", err)
 	}
 
-	// Oversized but otherwise valid ok=true JSON response rejected via limit+1 cap.
 	tsBig := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		prefix := `{"ok":true,"version":"`
-		suffix := `","disk_free_mb":100}`
-		pad := strings.Repeat("a", maxHealthResponseBytes-len(prefix)-len(suffix)+1)
-		_, _ = w.Write([]byte(prefix + pad + suffix))
+		io.WriteString(w, `{"ok":true}`+strings.Repeat(" ", 64<<10))
 	}))
 	defer tsBig.Close()
-	if err := runHealthcheck(context.Background(), []string{"-addr", tsBig.Listener.Addr().String()}, io.Discard); err == nil || !strings.Contains(err.Error(), "size limit exceeded") {
-		t.Errorf("oversized healthcheck err = %v, want size limit exceeded", err)
+	if err := runHealthcheck(t.Context(), []string{"-addr", tsBig.Listener.Addr().String()}, io.Discard); err != nil {
+		t.Errorf("large healthcheck response: %v", err)
 	}
 }
 

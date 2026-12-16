@@ -14,8 +14,6 @@ import (
 	"unicode"
 )
 
-const maxConfigBytes = 1 << 20
-
 type Config struct {
 	Feishu   Feishu    `json:"feishu"`
 	LLM      LLM       `json:"llm"`
@@ -71,6 +69,8 @@ var rejectNull = json.UnmarshalFromFunc(func(decoder *jsontext.Decoder, _ any) e
 
 var configValues = json.JoinUnmarshalers(rejectNull, json.UnmarshalFunc(decodeTokenCount))
 
+// JSON Schema accepts integer-valued numbers like 4e5. Check them without
+// rounding a fractional token count to an integer.
 func decodeTokenCount(data []byte, count *int) error {
 	number, ok := new(big.Rat).SetString(string(data))
 	if !ok || !number.IsInt() || !number.Num().IsUint64() || number.Num().Uint64() > math.MaxInt {
@@ -81,12 +81,9 @@ func decodeTokenCount(data []byte, count *int) error {
 }
 
 func Load(reader io.Reader) (*Config, error) {
-	data, err := io.ReadAll(io.LimitReader(reader, maxConfigBytes+1))
+	data, err := io.ReadAll(reader)
 	if err != nil {
 		return nil, errors.New("cannot read config file")
-	}
-	if len(data) > maxConfigBytes {
-		return nil, errors.New("config file exceeds 1 MiB")
 	}
 
 	var document struct {
@@ -94,6 +91,7 @@ func Load(reader io.Reader) (*Config, error) {
 		Schema string `json:"$schema"`
 	}
 	document.Feishu.Domain = "feishu"
+	// GPT-5.4 defaults; deployment names alone don't tell us model capacity.
 	document.LLM.ContextWindow = 1_050_000
 	document.LLM.MaxOutputTokens = 128_000
 	if err := json.Unmarshal(data, &document, json.RejectUnknownMembers(true), json.WithUnmarshalers(configValues)); err != nil {
@@ -124,8 +122,8 @@ func (cfg *Config) validate() error {
 	default:
 		return errors.New("invalid llm.reasoning_effort")
 	}
-	if cfg.LLM.MaxOutputTokens <= 0 || cfg.LLM.ContextWindow <= 0 || cfg.LLM.ContextWindow-cfg.LLM.MaxOutputTokens < 32_768 {
-		return errors.New("llm.context_window must exceed a positive llm.max_output_tokens by at least 32768")
+	if cfg.LLM.MaxOutputTokens <= 0 || cfg.LLM.ContextWindow <= cfg.LLM.MaxOutputTokens {
+		return errors.New("llm.max_output_tokens must be positive and less than llm.context_window")
 	}
 	if key := cfg.Search.TavilyAPIKey; key != "" && !key.valid() {
 		return errors.New("invalid search.tavily_api_key")

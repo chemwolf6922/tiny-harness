@@ -12,15 +12,11 @@ import (
 	_ "image/png"
 
 	_ "golang.org/x/image/webp"
-
-	"github.com/chemwolf6922/tiny-harness/internal/protocol"
 )
 
 func snapshotJPEG(src []byte) ([]byte, image.Config, error) {
-	if int64(len(src)) > protocol.MaxFileUploadBytes {
-		return nil, image.Config{}, errors.New("source image exceeds 100 MiB")
-	}
 	cfg, _, err := image.DecodeConfig(bytes.NewReader(src))
+	// At 4096 x 4096 the RGBA compositing buffer alone occupies 64 MiB.
 	if err != nil || min(cfg.Width, cfg.Height) < 1 || max(cfg.Width, cfg.Height) > 4096 {
 		return nil, image.Config{}, errors.New("invalid image header or dimensions over 4096 pixels")
 	}

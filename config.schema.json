@@ -34,9 +34,9 @@
         "reasoning_effort": { "enum": ["", "low", "medium", "high", "xhigh"] },
         "context_window": {
           "type": "integer",
-          "minimum": 32769,
+          "minimum": 2,
           "default": 1050000,
-          "description": "Must exceed max_output_tokens by at least 32768 tokens. Checked at startup."
+          "description": "Must be greater than max_output_tokens. Checked at startup."
         },
         "max_output_tokens": { "type": "integer", "minimum": 1, "default": 128000 }
       }

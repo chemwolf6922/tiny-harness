@@ -3,9 +3,9 @@
 package sandbox
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -65,15 +65,12 @@ func WithLogger(logger *slog.Logger) ServerOption {
 // Server exposes Container B's stdlib-only HTTP/1.1 RPC API over a Workspace
 // and Runner.
 type Server struct {
-	ws               *Workspace
-	runner           *Runner
-	allowSelf        bool
-	localAddrs       func() ([]netip.Addr, error)
-	logger           *slog.Logger
-	maxJSONBodyBytes int64
-	maxUploadBytes   int64
-	maxDownloadBytes int64
-	onAfterOpenRead  func()
+	ws              *Workspace
+	runner          *Runner
+	allowSelf       bool
+	localAddrs      func() ([]netip.Addr, error)
+	logger          *slog.Logger
+	onAfterOpenRead func()
 }
 
 // NewServer constructs an HTTP RPC Server backed by ws and runner.
@@ -85,13 +82,10 @@ func NewServer(ws *Workspace, runner *Runner, opts ...ServerOption) (*Server, er
 		return nil, fmt.Errorf("%w: runner is nil", ErrInvalidRequest)
 	}
 	s := &Server{
-		ws:               ws,
-		runner:           runner,
-		localAddrs:       defaultLocalAddrs,
-		logger:           slog.New(slog.NewTextHandler(io.Discard, nil)),
-		maxJSONBodyBytes: protocol.MaxJSONBodyBytes,
-		maxUploadBytes:   protocol.MaxFileUploadBytes,
-		maxDownloadBytes: protocol.MaxFileDownloadBytes,
+		ws:         ws,
+		runner:     runner,
+		localAddrs: defaultLocalAddrs,
+		logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -273,7 +267,11 @@ func handleExec[Request any](s *Server, w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	var req Request
-	if err := s.decodeJSONBody(r, &req); err != nil {
+	body := requestBodyReader{r: r.Body, ctx: r.Context()}
+	if err := jsonv2.UnmarshalRead(body, &req, json.DefaultOptionsV1(), jsonv2.RejectUnknownMembers(true)); err != nil {
+		if !errors.Is(err, errRequestBodyTimeout) && r.Context().Err() == nil {
+			err = fmt.Errorf("%w: invalid JSON", ErrInvalidRequest)
+		}
 		s.writeMappedError(w, r, err)
 		return
 	}
@@ -320,14 +318,8 @@ func (s *Server) handleFilePut(w http.ResponseWriter, r *http.Request) {
 		s.writeMappedError(w, r, err)
 		return
 	}
-	if r.ContentLength > s.maxUploadBytes {
-		w.Header().Set("Connection", "close")
-		writeError(w, http.StatusRequestEntityTooLarge, "too_large", fmt.Sprintf("size limit exceeded: exceeds %d bytes", s.maxUploadBytes))
-		return
-	}
-
 	body := requestBodyReader{r: r.Body, ctx: r.Context()}
-	relPath, written, err := s.ws.writeFileAtomic(r.Context(), chatID, rawPath, body, s.maxUploadBytes)
+	relPath, written, err := s.ws.WriteFileAtomic(r.Context(), chatID, rawPath, body)
 	if err != nil {
 		s.writeMappedError(w, r, err)
 		return
@@ -345,7 +337,7 @@ func (s *Server) handleFileGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	h, err := s.ws.OpenFileForRead(chatID, rawPath, s.maxDownloadBytes)
+	h, err := s.ws.OpenFileForRead(chatID, rawPath)
 	if err != nil {
 		s.writeMappedError(w, r, err)
 		return
@@ -370,10 +362,7 @@ func (s *Server) handleFileGet(w http.ResponseWriter, r *http.Request) {
 			s.writeMappedError(w, r, err)
 			return
 		}
-		// Headers and partial bytes were already flushed on the chunked stream
-		// (e.g., concurrent file growth hit the download byte ceiling). Abort
-		// the HTTP/1.1 connection so the caller never mistakes a partial stream
-		// for a clean EOF.
+		// Abort the chunked response so partial bytes cannot look like a clean EOF.
 		s.logger.Warn("aborting file download stream after source error", "path", h.Path, "err", err)
 		panic(http.ErrAbortHandler)
 	}
@@ -396,34 +385,6 @@ func requirePostJSON(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
-func (s *Server) decodeJSONBody(r *http.Request, dst any) error {
-	if r.Body == nil {
-		return fmt.Errorf("%w: empty request body", ErrInvalidRequest)
-	}
-	if r.ContentLength > s.maxJSONBodyBytes {
-		return fmt.Errorf("%w: request body exceeds %d bytes", ErrTooLarge, s.maxJSONBodyBytes)
-	}
-
-	var buf bytes.Buffer
-	if _, err := CopyBounded(&buf, requestBodyReader{r: r.Body, ctx: r.Context()}, s.maxJSONBodyBytes); err != nil {
-		return err
-	}
-	if len(bytes.TrimSpace(buf.Bytes())) == 0 {
-		return fmt.Errorf("%w: empty request body", ErrInvalidRequest)
-	}
-
-	dec := json.NewDecoder(bytes.NewReader(buf.Bytes()))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(dst); err != nil {
-		return fmt.Errorf("%w: invalid JSON: %v", ErrInvalidRequest, err)
-	}
-	var trailing any
-	if err := dec.Decode(&trailing); err != io.EOF {
-		return fmt.Errorf("%w: unexpected trailing data after JSON body", ErrInvalidRequest)
-	}
-	return nil
-}
-
 type requestBodyReader struct {
 	r   io.Reader
 	ctx context.Context
@@ -434,16 +395,18 @@ func (b requestBodyReader) Read(p []byte) (int, error) {
 		return 0, io.EOF
 	}
 	n, err := b.r.Read(p)
+	// The JSON decoder ignores an error accompanying data. A failed body
+	// read invalidates the entire request, even if those bytes complete it.
 	if errors.Is(err, os.ErrDeadlineExceeded) {
-		return n, fmt.Errorf("%w: %v", errRequestBodyTimeout, err)
+		return 0, fmt.Errorf("%w: %v", errRequestBodyTimeout, err)
 	}
 	if ctxErr := b.ctx.Err(); ctxErr != nil {
-		return n, ctxErr
+		return 0, ctxErr
 	}
-	if err == nil || errors.Is(err, io.EOF) {
+	if err == nil || err == io.EOF {
 		return n, err
 	}
-	return n, fmt.Errorf("%w: read request body: %v", ErrInvalidRequest, err)
+	return 0, fmt.Errorf("%w: read request body: %v", ErrInvalidRequest, err)
 }
 
 func parseFileQuery(r *http.Request) (chatID, rawPath string, err error) {
@@ -472,9 +435,6 @@ func parseFileQuery(r *http.Request) (chatID, rawPath string, err error) {
 
 func (s *Server) writeMappedError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
-	case errors.Is(err, ErrTooLarge):
-		w.Header().Set("Connection", "close")
-		writeError(w, http.StatusRequestEntityTooLarge, "too_large", err.Error())
 	case errors.Is(err, ErrInvalidPath):
 		writeError(w, http.StatusBadRequest, "invalid_path", err.Error())
 	case errors.Is(err, ErrNotRegularFile):
@@ -487,8 +447,6 @@ func (s *Server) writeMappedError(w http.ResponseWriter, r *http.Request, err er
 		writeError(w, http.StatusNotFound, "session_not_found", err.Error())
 	case errors.Is(err, ErrNotFound):
 		writeError(w, http.StatusNotFound, "not_found", err.Error())
-	case errors.Is(err, ErrTooManySessions):
-		writeError(w, http.StatusTooManyRequests, "too_many_sessions", err.Error())
 	case errors.Is(err, ErrRunnerClosed):
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", err.Error())
 	case errors.Is(err, errRequestBodyTimeout):

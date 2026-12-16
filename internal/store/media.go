@@ -13,8 +13,6 @@ import (
 	"syscall"
 
 	"github.com/cespare/xxhash/v2"
-
-	"github.com/chemwolf6922/tiny-harness/internal/protocol"
 )
 
 const mediaStage = ".freeze.tmp"
@@ -145,13 +143,12 @@ func readMedia(dir *os.File, ref string) ([]byte, error) {
 		return nil, fmt.Errorf("open frozen image: %w", err)
 	}
 	defer file.Close()
-	if size <= 0 || size > protocol.MaxFileUploadBytes {
-		return nil, errors.New("invalid frozen image size")
-	}
-	data := make([]byte, size+1)
-	n, err := file.ReadAt(data, 0)
-	if err != io.EOF || int64(n) != size {
+	data, err := io.ReadAll(file)
+	if err != nil {
 		return nil, errors.New("cannot read frozen image")
 	}
-	return data[:n], nil
+	if size == 0 || int64(len(data)) != size {
+		return nil, errors.New("invalid frozen image size")
+	}
+	return data, nil
 }

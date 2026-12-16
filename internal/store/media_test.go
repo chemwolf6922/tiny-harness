@@ -170,16 +170,17 @@ func TestFreezeRejectsBadSources(t *testing.T) {
 	}
 }
 
-func TestMediaSourceLimit(t *testing.T) {
+func TestLargeJPEGReplay(t *testing.T) {
 	s := openStore(t, t.TempDir())
-	// The input limit includes padding after the final PNG chunk.
+	// Padding after the JPEG keeps the decode small while exercising large files.
 	src := make([]byte, (100<<20)+1)
-	copy(src, pngBytes(t, image.NewGray(image.Rect(0, 0, 1, 1))))
-	if _, err := s.FreezeImage(t.Context(), src[:100<<20]); err != nil {
-		t.Fatalf("source at limit: %v", err)
+	copy(src, sourceJPEG(t))
+	meta, err := s.FreezeImage(t.Context(), src)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, err := s.FreezeImage(t.Context(), src); err == nil {
-		t.Fatal("accepted source one byte over limit")
+	if got, err := s.ReadMedia(meta.Ref); err != nil || !bytes.Equal(got, src) {
+		t.Fatalf("replayed %d of %d bytes: %v", len(got), len(src), err)
 	}
 }
 

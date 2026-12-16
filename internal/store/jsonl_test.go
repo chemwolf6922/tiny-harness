@@ -222,35 +222,38 @@ func TestCorruptCommittedRecordIsNotTrimmed(t *testing.T) {
 	}
 }
 
-func TestRecordLimit(t *testing.T) {
+func TestLargeRecordAndTornTail(t *testing.T) {
 	dir := t.TempDir()
 	s := openStore(t, dir)
-	msg := Message{Role: "user", TurnID: "a", Text: "x"}
+	msg := Message{Role: "user", TurnID: "a", Text: strings.Repeat("x", 16<<20)}
 	if _, err := s.Append("oc_one", msg); err != nil {
 		t.Fatal(err)
-	}
-	path := filepath.Join(dir, "sessions", "oc_one.jsonl")
-	first, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	msg.Text = strings.Repeat("x", maxRecordBytes-int(first.Size())+1)
-	if _, err := s.Append("oc_one", msg); err != nil {
-		t.Fatalf("at limit: %v", err)
-	}
-	msg.Text += "x"
-	if _, err := s.Append("oc_one", msg); err == nil {
-		t.Fatal("accepted record one byte over limit")
-	}
-	if info, err := os.Stat(path); err != nil || info.Size() != first.Size()+maxRecordBytes {
-		t.Fatalf("unexpected journal size: %v, %v", info, err)
 	}
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
+	f, err := os.OpenFile(filepath.Join(dir, "sessions", "oc_one.jsonl"), os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.WriteString(msg.Text)
+	if err := errors.Join(err, f.Close()); err != nil {
+		t.Fatal(err)
+	}
 	s = openStore(t, dir)
-	if seq, err := s.Append("oc_one", Message{Role: "user", TurnID: "b"}); err != nil || seq != 3 {
-		t.Fatalf("append after limit: seq=%d, err=%v", seq, err)
+	if seq, err := s.Append("oc_one", Message{Role: "user", TurnID: "b"}); err != nil || seq != 2 {
+		t.Fatalf("append after recovery: seq=%d, err=%v", seq, err)
+	}
+	var replayed int
+	err = s.Replay("oc_one", "model", func(rec Record) error {
+		replayed++
+		if rec.Seq == 1 && rec.Text != msg.Text {
+			t.Error("large message changed on replay")
+		}
+		return nil
+	})
+	if err != nil || replayed != 2 {
+		t.Fatalf("replay: count=%d, err=%v", replayed, err)
 	}
 }
 

@@ -36,6 +36,18 @@ func newTestRunner(t *testing.T, opts ...RunnerOption) (*Workspace, *Runner) {
 	return ws, r
 }
 
+func addTestSession(r *Runner, id string) *execSession {
+	s := &execSession{
+		id:        id,
+		chatID:    "chat",
+		collector: newOutputCollector(nil, "chat", "call", 0, 0),
+		outputCh:  make(chan struct{}, 1),
+		done:      make(chan struct{}),
+	}
+	r.sessions[id] = s
+	return s
+}
+
 func waitForPIDDead(t *testing.T, pid int, timeout time.Duration) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
@@ -522,27 +534,36 @@ func TestExecRetainedExitAndRetentionExpiry(t *testing.T) {
 	})
 
 	t.Run("retention_expiry", func(t *testing.T) {
-		t.Parallel()
-		_, r := newTestRunner(t, WithExitedRetention(120*time.Millisecond))
+		synctest.Test(t, func(t *testing.T) {
+			_, r := newTestRunner(t)
+			first := addTestSession(r, "first")
+			second := addTestSession(r, "second")
+			delayed := addTestSession(r, "delayed")
+			time.Sleep(time.Hour)
+			for _, s := range []*execSession{first, second, delayed} {
+				s.collector.WriteStdout([]byte("finished"))
+				close(s.done)
+				r.onSessionExited(s)
+			}
+			// Simulate the cleanup callback not yet having acquired the runner lock.
+			delayed.expiryTimer.Stop()
 
-		s2, err := r.Exec(context.Background(), protocol.ExecRequest{
-			ChatID:  "oc_retain",
-			CallID:  "call_r2",
-			Cmd:     `sleep 0.08; echo bye`,
-			YieldMs: 30,
+			time.Sleep(30*time.Minute - time.Second)
+			req := protocol.ExecInputRequest{ChatID: first.chatID, SessionID: first.id}
+			if resp, err := r.ExecInput(t.Context(), req); err != nil || resp.Running || resp.Stdout != "finished" {
+				t.Fatalf("reap before expiry: %+v, %v", resp, err)
+			}
+			time.Sleep(time.Second)
+			synctest.Wait()
+			req.SessionID = second.id
+			if _, err := r.ExecInput(t.Context(), req); !errors.Is(err, ErrSessionNotFound) {
+				t.Fatalf("expected ErrSessionNotFound after retention expiry, got %v", err)
+			}
+			kill := protocol.ExecKillRequest{ChatID: delayed.chatID, SessionID: delayed.id}
+			if _, err := r.ExecKill(t.Context(), kill); !errors.Is(err, ErrSessionNotFound) {
+				t.Fatalf("expired result available before timer cleanup: %v", err)
+			}
 		})
-		if err != nil || !s2.Running {
-			t.Fatalf("s2 Exec: resp=%+v err=%v", s2, err)
-		}
-		time.Sleep(350 * time.Millisecond)
-
-		if _, err := r.ExecInput(context.Background(), protocol.ExecInputRequest{
-			ChatID:    "oc_retain",
-			SessionID: s2.SessionID,
-			YieldMs:   50,
-		}); !errors.Is(err, ErrSessionNotFound) {
-			t.Fatalf("expected ErrSessionNotFound after retention expiry, got %v", err)
-		}
 	})
 }
 
@@ -764,56 +785,27 @@ func TestExecPTYCtrlDEOFAndKill(t *testing.T) {
 	}
 }
 
-func TestExecMaxSessionsAndRunnerClose(t *testing.T) {
+func TestExecManyInteractiveSessionsAndRunnerClose(t *testing.T) {
 	t.Parallel()
-	ws, r := newTestRunner(t, WithMaxSessions(2))
-
-	s1, err := r.Exec(context.Background(), protocol.ExecRequest{
-		ChatID:  "oc_cap",
-		CallID:  "call_s1",
-		Cmd:     "sleep 30",
-		YieldMs: 50,
-	})
-	if err != nil || !s1.Running {
-		t.Fatalf("s1: resp=%+v err=%v", s1, err)
-	}
-	s2, err := r.Exec(context.Background(), protocol.ExecRequest{
-		ChatID:  "oc_cap",
-		CallID:  "call_s2",
-		Cmd:     "sleep 30",
-		YieldMs: 50,
-	})
-	if err != nil || !s2.Running {
-		t.Fatalf("s2: resp=%+v err=%v", s2, err)
-	}
-
-	// 3rd interactive session hits ErrTooManySessions.
-	if _, err := r.Exec(context.Background(), protocol.ExecRequest{
-		ChatID:  "oc_cap",
-		CallID:  "call_s3",
-		Cmd:     "sleep 30",
-		YieldMs: 50,
-	}); !errors.Is(err, ErrTooManySessions) {
-		t.Fatalf("expected ErrTooManySessions, got %v", err)
-	}
-
-	// Killing one frees capacity.
-	if _, err := r.ExecKill(context.Background(), protocol.ExecKillRequest{
-		ChatID:    "oc_cap",
-		SessionID: s1.SessionID,
-	}); err != nil {
-		t.Fatalf("ExecKill s1: %v", err)
+	ws, r := newTestRunner(t)
+	for i := range 32 {
+		live, err := r.Exec(t.Context(), protocol.ExecRequest{
+			ChatID: "oc_cap", CallID: fmt.Sprintf("call_%d", i), Cmd: "cat", YieldMs: 1,
+		})
+		if err != nil || !live.Running {
+			t.Fatalf("session %d: resp=%+v err=%v", i, live, err)
+		}
 	}
 
 	pidFile := filepath.Join(ws.RootDir(), "chats", "oc_cap", "close.pid")
-	s3, err := r.Exec(context.Background(), protocol.ExecRequest{
+	live, err := r.Exec(t.Context(), protocol.ExecRequest{
 		ChatID:  "oc_cap",
-		CallID:  "call_s3_ok",
+		CallID:  "call_child",
 		Cmd:     fmt.Sprintf(`sleep 60 & echo $! > %q; wait`, pidFile),
 		YieldMs: 120,
 	})
-	if err != nil || !s3.Running {
-		t.Fatalf("s3 after free: resp=%+v err=%v", s3, err)
+	if err != nil || !live.Running {
+		t.Fatalf("33rd session: resp=%+v err=%v", live, err)
 	}
 	childPID := readPIDFile(t, pidFile, 2*time.Second)
 
@@ -835,7 +827,7 @@ func TestExecMaxSessionsAndRunnerClose(t *testing.T) {
 func TestRunnerConcurrentCloseWaitsForLaunch(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		_, runner := newTestRunner(t)
-		if err := runner.beginExec(false); err != nil {
+		if err := runner.beginExec(); err != nil {
 			t.Fatal(err)
 		}
 		finished := make(chan error, 2)
@@ -883,6 +875,11 @@ func TestExecValidationErrors(t *testing.T) {
 			ChatID: "oc_ok", CallID: "c1", Cmd: "echo hi", TimeoutSec: int(overflowTimeout),
 		})
 	}
+	if int64(math.MaxInt) > math.MaxInt64/int64(time.Millisecond) {
+		badExecs = append(badExecs, protocol.ExecRequest{
+			ChatID: "oc_ok", CallID: "c1", Cmd: "echo hi", YieldMs: math.MaxInt,
+		})
+	}
 	for i, req := range badExecs {
 		if _, err := r.Exec(context.Background(), req); !errors.Is(err, ErrInvalidRequest) {
 			t.Fatalf("badExecs[%d]: expected ErrInvalidRequest, got %v", i, err)
@@ -894,6 +891,11 @@ func TestExecValidationErrors(t *testing.T) {
 		{ChatID: "oc_ok", SessionID: "bad/id"},
 		{ChatID: "oc_ok", SessionID: "sess_1", YieldMs: -1},
 		{ChatID: "oc_ok", SessionID: "sess_1", MaxInlineChars: -1},
+	}
+	if int64(math.MaxInt) > math.MaxInt64/int64(time.Millisecond) {
+		badInputs = append(badInputs, protocol.ExecInputRequest{
+			ChatID: "oc_ok", SessionID: "sess_1", YieldMs: math.MaxInt,
+		})
 	}
 	for i, req := range badInputs {
 		if _, err := r.ExecInput(context.Background(), req); !errors.Is(err, ErrInvalidRequest) {
@@ -915,30 +917,22 @@ func TestExecValidationErrors(t *testing.T) {
 	}
 }
 
-func TestCanceledHandoffKeepsSlotUntilTeardown(t *testing.T) {
-	_, runner := newTestRunner(t, WithMaxSessions(1))
-	if err := runner.beginExec(true); err != nil {
-		t.Fatal(err)
-	}
-	runner.inFlight.Done()
-	defer runner.releaseInteractiveSlot()
+func TestCanceledHandoffDoesNotPublishSession(t *testing.T) {
+	_, runner := newTestRunner(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	session := &execSession{id: "pending", done: make(chan struct{})}
 	if _, err := runner.commitInteractiveSession(ctx, session); !errors.Is(err, context.Canceled) {
 		t.Fatalf("handoff error = %v, want cancellation", err)
 	}
-	if err := runner.beginExec(true); err == nil {
-		runner.inFlight.Done()
-		t.Fatal("admitted another session before the canceled command was reaped")
-	} else if !errors.Is(err, ErrTooManySessions) {
-		t.Fatalf("beginExec error = %v, want session limit", err)
+	if len(runner.sessions) != 0 {
+		t.Fatal("canceled handoff left a session behind")
 	}
 }
 
-func TestExecInteractiveCancelKillsAndReleasesReservation(t *testing.T) {
+func TestExecInteractiveCancelKillsProcessGroup(t *testing.T) {
 	t.Parallel()
-	ws, r := newTestRunner(t, WithMaxSessions(1))
+	ws, r := newTestRunner(t)
 
 	if err := ws.EnsureChatDirs("oc_ic"); err != nil {
 		t.Fatalf("EnsureChatDirs: %v", err)
@@ -970,18 +964,10 @@ func TestExecInteractiveCancelKillsAndReleasesReservation(t *testing.T) {
 	}
 	waitForPIDDead(t, childPID, 2*time.Second)
 
-	// Capacity of 1 must be available again because the cancelled session was never committed.
-	okResp, err := r.Exec(context.Background(), protocol.ExecRequest{
-		ChatID:  "oc_ic",
-		CallID:  "call_ic_next",
-		Cmd:     "echo recovered",
-		YieldMs: 1000,
-	})
-	if err != nil {
-		t.Fatalf("Exec after interactive cancel: %v", err)
-	}
-	if okResp.Stdout != "recovered\n" {
-		t.Fatalf("stdout = %q, want %q", okResp.Stdout, "recovered\n")
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.sessions) != 0 {
+		t.Fatal("canceled command left a session behind")
 	}
 }
 
@@ -1113,6 +1099,33 @@ func TestStartSessionPinnedCwdSurvivesConcurrentRename(t *testing.T) {
 	if !strings.Contains(resp.Stdout, movedDir) || !strings.Contains(resp.Stdout, "pinned-ok") {
 		t.Fatalf("expected child to run in pinned moved dir with marker, got %q", resp.Stdout)
 	}
+}
+
+func TestLongPollBatchesNearbyOutputWithinDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		_, r := newTestRunner(t)
+		s := addTestSession(r, "poll")
+		write := func(text string) {
+			s.collector.WriteStdout([]byte(text))
+			s.notifyOutput()
+		}
+		start := time.Now()
+		time.AfterFunc(75*time.Second, func() { write("first") })
+		time.AfterFunc(75*time.Second+99*time.Millisecond, func() { write("second") })
+		req := protocol.ExecInputRequest{ChatID: s.chatID, SessionID: s.id, YieldMs: 90_000}
+		resp, err := r.ExecInput(t.Context(), req)
+		if err != nil || resp.Stdout != "firstsecond" || time.Since(start) != 75*time.Second+100*time.Millisecond {
+			t.Fatalf("long poll after %v: %+v, %v", time.Since(start), resp, err)
+		}
+
+		start = time.Now()
+		time.AfterFunc(10*time.Millisecond, func() { write("third") })
+		req.YieldMs = 50
+		resp, err = r.ExecInput(t.Context(), req)
+		if err != nil || resp.Stdout != "third" || time.Since(start) != 50*time.Millisecond {
+			t.Fatalf("short poll after %v: %+v, %v", time.Since(start), resp, err)
+		}
+	})
 }
 
 func TestExecInputPollWakesOnUnreadOutput(t *testing.T) {
@@ -1266,14 +1279,7 @@ func TestExecInputBlockedWriteCancelDeadlineAndRecovery(t *testing.T) {
 
 func TestExecInputCanceledBeforeSnapshotPreservesOutput(t *testing.T) {
 	_, runner := newTestRunner(t)
-	session := &execSession{
-		id:        "pending",
-		chatID:    "chat",
-		collector: newOutputCollector(nil, "chat", "call", 100, 1024),
-		outputCh:  make(chan struct{}, 1),
-		done:      make(chan struct{}),
-	}
-	runner.sessions[session.id] = session
+	session := addTestSession(runner, "pending")
 	session.collector.WriteStdout([]byte("unread"))
 	ctx, cancel := context.WithCancel(t.Context())
 	session.snapMu.Lock()
@@ -1558,106 +1564,6 @@ func TestMonitorClearsTimedOutOnCleanExitRace(t *testing.T) {
 				t.Fatalf("exit_code = %v, want %d", resp.ExitCode, tc.wantCode)
 			}
 		})
-	}
-}
-
-func TestExecKillHoldsSessionSlotUntilTeardownCompletes(t *testing.T) {
-	t.Parallel()
-	_, r := newTestRunner(t, WithMaxSessions(1), WithKillDrainGrace(300*time.Millisecond))
-
-	// Spawn a detached sleeper holding stdout open so ExecKill's teardown waits
-	// for killDrainGrace (~300ms) after takeSession removes the session ID.
-	s1, err := r.Exec(context.Background(), protocol.ExecRequest{
-		ChatID:  "oc_slot",
-		CallID:  "call_slot1",
-		Cmd:     `setsid sleep 1 & echo ready; sleep 60`,
-		YieldMs: 120,
-	})
-	if err != nil || !s1.Running {
-		t.Fatalf("start s1: resp=%+v err=%v", s1, err)
-	}
-	if !strings.Contains(s1.Stdout, "ready") {
-		poll, err := r.ExecInput(context.Background(), protocol.ExecInputRequest{
-			ChatID:    "oc_slot",
-			SessionID: s1.SessionID,
-			YieldMs:   1000,
-		})
-		if err != nil || !poll.Running || !strings.Contains(poll.Stdout, "ready") {
-			t.Fatalf("wait for ready: resp=%+v err=%v", poll, err)
-		}
-	}
-
-	r.mu.Lock()
-	sess1 := r.sessions[s1.SessionID]
-	r.mu.Unlock()
-	if sess1 == nil {
-		t.Fatalf("session %s missing", s1.SessionID)
-	}
-
-	killDone := make(chan error, 1)
-	go func() {
-		resp, err := r.ExecKill(context.Background(), protocol.ExecKillRequest{
-			ChatID:    "oc_slot",
-			SessionID: s1.SessionID,
-		})
-		if err == nil && (resp.Running || resp.ExitCode == nil) {
-			err = fmt.Errorf("unexpected kill response: %+v", resp)
-		}
-		killDone <- err
-	}()
-
-	// Wait until takeSession has removed s1 from r.sessions while teardown is still in progress.
-	waitDeadline := time.Now().Add(2 * time.Second)
-	for {
-		r.mu.Lock()
-		_, stillInMap := r.sessions[s1.SessionID]
-		r.mu.Unlock()
-		if !stillInMap {
-			break
-		}
-		if time.Now().After(waitDeadline) {
-			t.Fatalf("timed out waiting for ExecKill to take session")
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-
-	select {
-	case <-sess1.done:
-		t.Fatalf("session finished tearing down before concurrent capacity check")
-	default:
-	}
-
-	// While s1 is still tearing down, maxSessions=1 must reject a new interactive session.
-	if _, err := r.Exec(context.Background(), protocol.ExecRequest{
-		ChatID:  "oc_slot",
-		CallID:  "call_slot2",
-		Cmd:     "echo nope",
-		YieldMs: 100,
-	}); !errors.Is(err, ErrTooManySessions) {
-		t.Fatalf("expected ErrTooManySessions during ExecKill teardown, got %v", err)
-	}
-
-	// Once ExecKill finishes, the slot is released and a new interactive session succeeds.
-	select {
-	case err := <-killDone:
-		if err != nil {
-			t.Fatalf("ExecKill: %v", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatalf("ExecKill did not finish promptly")
-	}
-
-	s3, err := r.Exec(context.Background(), protocol.ExecRequest{
-		ChatID:  "oc_slot",
-		CallID:  "call_slot3",
-		Cmd:     "echo slot-freed",
-		YieldMs: 1000,
-	})
-	if err != nil {
-		t.Fatalf("Exec after ExecKill teardown: %v", err)
-	}
-	if s3.Stdout != "slot-freed\n" {
-		t.Fatalf("stdout = %q, want %q", s3.Stdout, "slot-freed\n")
 	}
 }
 
