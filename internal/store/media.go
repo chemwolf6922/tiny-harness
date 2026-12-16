@@ -18,7 +18,9 @@ import (
 const mediaStage = ".freeze.tmp"
 
 var (
-	mediaName  = regexp.MustCompile(`^[0-9a-f]{16}\.jpeg$`)
+	mediaName = regexp.MustCompile(`^[0-9a-f]{16}\.jpeg$`)
+	// Allow two concurrent images across chats: each full-size RGBA buffer
+	// alone can take 64 MiB, in addition to the source and JPEG data.
 	imageSlots = make(chan struct{}, 2)
 )
 
@@ -55,11 +57,24 @@ func mediaRef(data []byte) string {
 // FreezeImage preserves JPEGs verbatim and converts PNG, static WebP or the
 // first GIF frame at original resolution. The snapshot is durable on return.
 func (s *Store) FreezeImage(ctx context.Context, src []byte) (FrozenImage, error) {
+	return s.FreezeImageFrom(ctx, func() ([]byte, error) { return src, nil })
+}
+
+// FreezeImageFrom reserves an image slot before loading the source, so
+// concurrent downloads don't buffer images while waiting to decode them.
+func (s *Store) FreezeImageFrom(ctx context.Context, load func() ([]byte, error)) (FrozenImage, error) {
 	select {
 	case imageSlots <- struct{}{}:
 		defer func() { <-imageSlots }()
 	case <-ctx.Done():
 		return FrozenImage{}, ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return FrozenImage{}, err
+	}
+	src, err := load()
+	if err != nil {
+		return FrozenImage{}, err
 	}
 	if err := ctx.Err(); err != nil {
 		return FrozenImage{}, err

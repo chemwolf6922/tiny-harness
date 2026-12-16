@@ -1,0 +1,397 @@
+//go:build linux
+
+package tools
+
+import (
+	"bytes"
+	"context"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
+	"errors"
+	"fmt"
+	"image"
+	"image/jpeg"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/chemwolf6922/tiny-harness/internal/config"
+	"github.com/chemwolf6922/tiny-harness/internal/llm"
+	"github.com/chemwolf6922/tiny-harness/internal/protocol"
+	"github.com/chemwolf6922/tiny-harness/internal/sandboxclient"
+	"github.com/chemwolf6922/tiny-harness/internal/store"
+)
+
+var _ Sandbox = (*sandboxclient.Client)(nil)
+
+type stubSandbox struct {
+	exec     func(context.Context, protocol.ExecRequest) (*protocol.ExecResponse, error)
+	input    func(context.Context, protocol.ExecInputRequest) (*protocol.ExecResponse, error)
+	kill     func(context.Context, protocol.ExecKillRequest) (*protocol.ExecResponse, error)
+	download func(context.Context, string, string, io.Writer) (int64, error)
+}
+
+func (s stubSandbox) Exec(ctx context.Context, req protocol.ExecRequest) (*protocol.ExecResponse, error) {
+	return s.exec(ctx, req)
+}
+
+func (s stubSandbox) ExecInput(ctx context.Context, req protocol.ExecInputRequest) (*protocol.ExecResponse, error) {
+	return s.input(ctx, req)
+}
+
+func (s stubSandbox) ExecKill(ctx context.Context, req protocol.ExecKillRequest) (*protocol.ExecResponse, error) {
+	return s.kill(ctx, req)
+}
+
+func (s stubSandbox) Download(ctx context.Context, chat, path string, dst io.Writer) (int64, error) {
+	return s.download(ctx, chat, path, dst)
+}
+
+func registry(t *testing.T, dir string, sandbox Sandbox) *Registry {
+	t.Helper()
+	media, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { media.Close() })
+	r, err := New(sandbox, media)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func step(calls ...store.ToolCall) store.Message {
+	return store.Message{TurnID: "turn", Role: "assistant", Model: "test", ToolCalls: calls}
+}
+
+func photo(t *testing.T, width int) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, image.NewGray(image.Rect(0, 0, width, 2)), nil); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestMixedToolStep(t *testing.T) {
+	dir := t.TempDir()
+	images := map[string][]byte{"inbox/a.jpg": photo(t, 3), "outbox/b.jpg": photo(t, 5)}
+	want := protocol.ExecRequest{
+		ChatID: "chat", CallID: "b", Cmd: "run", Cwd: "outbox", TTY: true,
+		Rows: 40, Cols: 100, YieldMs: 90000, TimeoutSec: 7200,
+	}
+	exit := 42
+	r := registry(t, dir, stubSandbox{
+		exec: func(_ context.Context, req protocol.ExecRequest) (*protocol.ExecResponse, error) {
+			if req != want {
+				t.Errorf("wrong exec request: %+v", req)
+			}
+			return &protocol.ExecResponse{ExitCode: &exit, Stdout: "preview", Stderr: "failed", Truncated: true, SpoolPath: ".tmp/tool_b.txt"}, nil
+		},
+		download: func(_ context.Context, chat, path string, dst io.Writer) (int64, error) {
+			if chat != "chat" || images[path] == nil {
+				t.Error("wrong download request")
+			}
+			return io.Copy(dst, bytes.NewReader(images[path]))
+		},
+	})
+	assistant := step(
+		store.ToolCall{CallID: "a", Name: "view_image", Arguments: `{"path":"inbox/a.jpg"}`},
+		store.ToolCall{CallID: "b", Name: "shell", Arguments: `{"cmd":"run","cwd":"outbox","tty":true,"rows":40,"cols":100,"yield_ms":90000,"timeout_sec":7200}`},
+		store.ToolCall{CallID: "c", Name: "view_image", Arguments: `{"path":"outbox/b.jpg"}`},
+	)
+	reply, err := r.Run(t.Context(), "chat", assistant)
+	if err != nil || reply.Role != "tool" || reply.TurnID != assistant.TurnID || len(reply.ToolResults) != 3 || len(reply.MediaRefs) != 2 {
+		t.Fatalf("incomplete reply: %+v, %v", reply, err)
+	}
+	for i, call := range assistant.ToolCalls {
+		if reply.ToolResults[i].CallID != call.CallID {
+			t.Fatal("tool results out of order")
+		}
+	}
+	var shell protocol.ExecResponse
+	if json.Unmarshal([]byte(reply.ToolResults[1].Output), &shell) != nil || shell.ExitCode == nil || *shell.ExitCode != 42 ||
+		shell.Stdout != "preview" || shell.Stderr != "failed" || !shell.Truncated || shell.SpoolPath != ".tmp/tool_b.txt" {
+		t.Fatalf("lost shell output: %+v", shell)
+	}
+	for _, msg := range []store.Message{assistant, reply} {
+		if _, err := r.media.Append("chat", msg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := r.media.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	var replay store.Message
+	err = reopened.Replay("chat", assistant.Model, func(rec store.Record) error {
+		replay = rec.Message
+		return nil
+	})
+	if err != nil || replay.Role != "tool" || len(replay.ToolResults) != 3 || len(replay.MediaRefs) != 2 {
+		t.Fatalf("missing tool step on replay: %v", err)
+	}
+	for i, path := range []string{"inbox/a.jpg", "outbox/b.jpg"} {
+		var meta struct {
+			Path string `json:"path"`
+			store.FrozenImage
+		}
+		err := json.Unmarshal([]byte(replay.ToolResults[i*2].Output), &meta, json.RejectUnknownMembers(true))
+		if err != nil || meta.Path != path || meta.Width != 3+i*2 || meta.Height != 2 || meta.Bytes != len(images[path]) || meta.Ref != replay.MediaRefs[i] {
+			t.Fatalf("wrong image metadata: %+v, %v", meta, err)
+		}
+		data, err := reopened.ReadMedia(meta.Ref)
+		if err != nil || !bytes.Equal(data, images[path]) {
+			t.Fatalf("missing or changed frozen image: %v", err)
+		}
+	}
+}
+
+func TestRejectUnmatchableStepBeforeExecuting(t *testing.T) {
+	r := registry(t, t.TempDir(), stubSandbox{
+		exec: func(context.Context, protocol.ExecRequest) (*protocol.ExecResponse, error) {
+			t.Error("executed part of an invalid step")
+			return nil, errors.New("unexpected exec")
+		},
+	})
+	call := store.ToolCall{CallID: "id", Name: "shell", Arguments: `{"cmd":"run"}`}
+	for _, invalid := range []store.Message{step(call, call), step(call, store.ToolCall{})} {
+		if _, err := r.Run(t.Context(), "chat", invalid); err == nil {
+			t.Error("accepted a step with duplicate or missing call IDs")
+		}
+	}
+}
+
+func TestOpaqueShellCallID(t *testing.T) {
+	r := registry(t, t.TempDir(), stubSandbox{
+		exec: func(_ context.Context, req protocol.ExecRequest) (*protocol.ExecResponse, error) {
+			if err := protocol.ValidateCallID(req.CallID); err != nil {
+				return nil, err
+			}
+			return &protocol.ExecResponse{ExitCode: new(int)}, nil
+		},
+	})
+	call := store.ToolCall{CallID: strings.Repeat("a", 65), Name: "shell", Arguments: `{"cmd":"pwd"}`}
+	reply, err := r.Run(t.Context(), "chat", step(call))
+	if err != nil || len(reply.ToolResults) != 1 || reply.ToolResults[0].CallID != call.CallID ||
+		!strings.Contains(reply.ToolResults[0].Output, `"exit_code":0`) {
+		t.Fatalf("opaque call ID prevented execution or changed on replay: %+v, %v", reply, err)
+	}
+}
+
+func TestViewImageAdmissionBeforeDownload(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
+	data := photo(t, 3)
+	r := registry(t, t.TempDir(), stubSandbox{
+		download: func(ctx context.Context, chat, _ string, dst io.Writer) (int64, error) {
+			if chat != "chat" {
+				t.Error("started a third download while both slots were occupied")
+				return 0, errors.New("unexpected download")
+			}
+			started <- struct{}{}
+			select {
+			case <-release:
+				return io.Copy(dst, bytes.NewReader(data))
+			case <-ctx.Done():
+				return 0, ctx.Err()
+			}
+		},
+	})
+	call := store.ToolCall{CallID: "a", Name: "view_image", Arguments: `{"path":"a.jpg"}`}
+	done := make(chan store.Message, 1)
+	go func() {
+		reply, err := r.Run(ctx, "chat", step(call, store.ToolCall{CallID: "b", Name: "view_image", Arguments: `{"path":"b.jpg"}`}))
+		if err != nil {
+			t.Error(err)
+		}
+		done <- reply
+	}()
+	for range 2 {
+		select {
+		case <-started:
+		case <-ctx.Done():
+			t.Fatal("two image downloads did not start")
+		}
+	}
+	wait, stop := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer stop()
+	_, err := r.Run(wait, "other", step(call))
+	close(release)
+	reply := <-done
+	if !errors.Is(err, context.DeadlineExceeded) || len(reply.MediaRefs) != 2 {
+		t.Fatalf("admission failed to cancel the waiting call or complete the admitted calls: %v", err)
+	}
+}
+
+func TestSessionOperations(t *testing.T) {
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		var wrote, polled, killed bool
+		r := registry(t, dir, stubSandbox{
+			input: func(_ context.Context, req protocol.ExecInputRequest) (*protocol.ExecResponse, error) {
+				switch req {
+				case protocol.ExecInputRequest{ChatID: "chat", SessionID: "one", Input: "line\n", CloseStdin: true, YieldMs: 500}:
+					wrote = true
+					<-release
+				case protocol.ExecInputRequest{ChatID: "chat", SessionID: "two"}:
+					polled = true
+				default:
+					t.Errorf("wrong input request: %+v", req)
+				}
+				return &protocol.ExecResponse{SessionID: req.SessionID, Running: true}, nil
+			},
+			kill: func(_ context.Context, req protocol.ExecKillRequest) (*protocol.ExecResponse, error) {
+				if req.ChatID != "chat" || req.SessionID != "one" {
+					t.Errorf("wrong kill request: %+v", req)
+				}
+				killed = true
+				return &protocol.ExecResponse{ExitCode: new(int)}, nil
+			},
+		})
+		assistant := step(
+			store.ToolCall{CallID: "a", Name: "shell_input", Arguments: `{"session_id":"one","input":"line\n","close_stdin":true,"yield_ms":500}`},
+			store.ToolCall{CallID: "b", Name: "shell_kill", Arguments: `{"session_id":"one"}`},
+			store.ToolCall{CallID: "c", Name: "shell_input", Arguments: `{"session_id":"two"}`},
+		)
+		var reply store.Message
+		var err error
+		go func() { reply, err = r.Run(t.Context(), "chat", assistant) }()
+		synctest.Wait()
+		if !wrote || !polled || killed {
+			t.Error("independent poll should finish while kill waits for input")
+		}
+		close(release)
+		synctest.Wait()
+		if err != nil || !killed || len(reply.ToolResults) != 3 ||
+			!strings.Contains(reply.ToolResults[0].Output, `"session_id":"one"`) ||
+			!strings.Contains(reply.ToolResults[1].Output, `"exit_code":0`) ||
+			!strings.Contains(reply.ToolResults[2].Output, `"session_id":"two"`) {
+			t.Fatalf("wrong session results: %+v, %v", reply, err)
+		}
+	})
+}
+
+func TestModelArgumentBoundary(t *testing.T) {
+	cfg := config.LLM{Endpoint: "https://api.openai.com/v1", Model: "test", APIKey: "fixture", ContextWindow: 4096, MaxOutputTokens: 1024}
+	definitions := Definitions()
+	if _, err := llm.NewOpenAI(cfg, "", definitions, nil, slog.New(slog.DiscardHandler)); err != nil {
+		t.Fatal(err)
+	}
+	for _, def := range definitions {
+		var schema struct {
+			Properties map[string]jsontext.Value `json:"properties"`
+			Additional *bool                     `json:"additionalProperties"`
+		}
+		if json.Unmarshal(def.Parameters, &schema) != nil || schema.Additional == nil || *schema.Additional {
+			t.Fatalf("open argument schema for %s", def.Name)
+		}
+		for _, key := range []string{"chat_id", "call_id", "max_inline_chars", "max_spool_bytes"} {
+			if schema.Properties[key] != nil {
+				t.Errorf("%s exposes %s", def.Name, key)
+			}
+		}
+	}
+	r := registry(t, t.TempDir(), stubSandbox{})
+	calls := []store.ToolCall{
+		{Name: "shell", Arguments: `{"cmd":"run","chat_id":"other"}`},
+		{Name: "shell", Arguments: `{"cmd":"run","call_id":"other"}`},
+		{Name: "shell", Arguments: `{"cmd":"run","max_spool_bytes":123}`},
+		{Name: "shell", Arguments: `{"cmd":"run","cmd":"private"}`},
+		{Name: "shell", Arguments: `{"cmd":"run","timeout_sec":null}`},
+		{Name: "shell", Arguments: `{"cmd":"run","yield_ms":-1}`},
+		{Name: "shell", Arguments: `{"cmd":" "}`},
+		{Name: "shell_input", Arguments: `{"session_id":"sess","input":42}`},
+		{Name: "shell_input", Arguments: `{"session_id":"sess","max_inline_chars":1}`},
+		{Name: "shell_kill", Arguments: `{"session_id":"!"}`},
+		{Name: "view_image", Arguments: `{"path":"private"}{}`},
+		{Name: "view_image", Arguments: `{}`},
+		{Name: "private", Arguments: `{}`},
+	}
+	for i := range calls {
+		calls[i].CallID = strconv.Itoa(i)
+	}
+	reply, err := r.Run(t.Context(), "chat", step(calls...))
+	if err != nil || len(reply.ToolResults) != len(calls) || len(reply.MediaRefs) != 0 {
+		t.Fatalf("invalid arguments lost sibling results: %v", err)
+	}
+	for _, result := range reply.ToolResults {
+		checkFailure(t, result)
+	}
+}
+
+func checkFailure(t *testing.T, result store.ToolResult) {
+	t.Helper()
+	var msg struct {
+		Error string `json:"error"`
+	}
+	if json.Unmarshal([]byte(result.Output), &msg, json.RejectUnknownMembers(true)) != nil || msg.Error == "" || strings.Contains(result.Output, "private") {
+		t.Fatalf("missing or unsafe failure for %s", result.CallID)
+	}
+}
+
+func TestFailedTools(t *testing.T) {
+	dir := t.TempDir()
+	data := photo(t, 3)
+	r := registry(t, dir, stubSandbox{
+		exec: func(context.Context, protocol.ExecRequest) (*protocol.ExecResponse, error) {
+			return nil, fmt.Errorf("private: %w", &sandboxclient.HTTPError{StatusCode: 403})
+		},
+		download: func(_ context.Context, _, path string, dst io.Writer) (int64, error) {
+			if path == "broken" {
+				return io.Copy(dst, strings.NewReader("private: not an image"))
+			}
+			n, _ := dst.Write(data)
+			return int64(n), errors.New("private: interrupted download")
+		},
+	})
+	reply, err := r.Run(t.Context(), "chat", step(
+		store.ToolCall{CallID: "a", Name: "shell", Arguments: `{"cmd":"run"}`},
+		store.ToolCall{CallID: "b", Name: "view_image", Arguments: `{"path":"broken"}`},
+		store.ToolCall{CallID: "c", Name: "view_image", Arguments: `{"path":"private"}`},
+	))
+	if err != nil || len(reply.ToolResults) != 3 || len(reply.MediaRefs) != 0 || !strings.Contains(reply.ToolResults[0].Output, "403") {
+		t.Fatalf("expected per-call errors and a sanitized HTTP status: %v", err)
+	}
+	for _, result := range reply.ToolResults {
+		checkFailure(t, result)
+	}
+	if files, err := os.ReadDir(filepath.Join(dir, "media")); err != nil || len(files) != 0 {
+		t.Fatalf("failed download published media: %v", err)
+	}
+}
+
+func TestCancelClosesOutstandingCalls(t *testing.T) {
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	r := registry(t, t.TempDir(), stubSandbox{
+		input: func(ctx context.Context, _ protocol.ExecInputRequest) (*protocol.ExecResponse, error) {
+			cancel(errors.New("private cause"))
+			return nil, ctx.Err()
+		},
+	})
+	reply, err := r.Run(ctx, "chat", step(
+		store.ToolCall{CallID: "a", Name: "shell_input", Arguments: `{"session_id":"one"}`},
+		store.ToolCall{CallID: "b", Name: "shell_kill", Arguments: `{"session_id":"one"}`},
+	))
+	if !errors.Is(err, context.Canceled) || len(reply.ToolResults) != 2 {
+		t.Fatalf("cancellation left orphaned calls: %v", err)
+	}
+	for _, result := range reply.ToolResults {
+		checkFailure(t, result)
+	}
+}
