@@ -44,6 +44,11 @@ jobs:
     env:
       COMPOSE_FILE: docker-compose.yml
       COMPOSE_PROJECT_NAME: tiny-harness-ci
+      SMOKE_CONFIG: |
+        {
+          "feishu": {"app_id": "fixture", "app_secret": "fixture"},
+          "llm": {"endpoint": "https://api.openai.com/v1", "api_key": "fixture", "model": "test"}
+        }
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -84,7 +89,7 @@ jobs:
           }
           trap cleanup EXIT
 
-          printf '{}\n' > "$fixture/config.json"
+          printf '%s\n' "$SMOKE_CONFIG" > "$fixture/config.json"
           chmod 600 "$fixture/config.json"
           if [[ $UID != 1000 ]]; then sudo chown 1000:1000 "$fixture/config.json"; fi
           docker compose up --no-build --pull never --wait --wait-timeout 75
@@ -128,15 +133,12 @@ jobs:
       - name: Validate config.schema.json
         run: |
           set -euo pipefail
-          if [ ! -f config.schema.json ]; then
-            echo "config.schema.json not present yet; skipping schema check."
-            exit 0
-          fi
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends python3-jsonschema
           python3 - <<'PY'
           import json
-          import jsonschema
+          import os
+          from jsonschema import Draft202012Validator
 
           with open("config.schema.json", "r", encoding="utf-8") as f:
               schema = json.load(f)
@@ -144,6 +146,10 @@ jobs:
           if schema.get("$schema") != "https://json-schema.org/draft/2020-12/schema":
               raise SystemExit(f"Unexpected $schema: {schema.get('$schema')!r}")
 
-          jsonschema.Draft202012Validator.check_schema(schema)
-          print("config.schema.json is a valid Draft 2020-12 JSON Schema.")
+          Draft202012Validator.check_schema(schema)
+          validator = Draft202012Validator(schema)
+          validator.validate(json.loads(os.environ["SMOKE_CONFIG"]))
+          if validator.is_valid({}):
+              raise SystemExit("An empty config must be invalid.")
+          print("Draft 2020-12 schema and Compose fixture validated.")
           PY

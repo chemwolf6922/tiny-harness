@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/chemwolf6922/tiny-harness/internal/config"
 	"github.com/chemwolf6922/tiny-harness/internal/protocol"
 	"github.com/chemwolf6922/tiny-harness/internal/sandboxclient"
 )
@@ -54,7 +55,8 @@ func checkConfig(path string, owner int) error {
 	if info.Mode() != 0o600 || int(info.Sys().(*syscall.Stat_t).Uid) != owner {
 		return fmt.Errorf("config must be a regular file owned by uid %d with mode 0600", owner)
 	}
-	return nil
+	_, err = config.Load(file)
+	return err
 }
 
 func checkDataDir(dir string) error {
