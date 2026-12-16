@@ -1,6 +1,6 @@
 //go:build linux
 
-// Package store owns the harness's private, append-only session journals.
+// Package store owns the harness's private session journals and frozen images.
 package store
 
 import (
@@ -95,6 +95,8 @@ type Store struct {
 	lock     *os.File
 	dir      *os.File
 	journals sync.Map // chat ID -> *journal
+	media    *os.File
+	mediaMu  sync.Mutex // Serializes publication through the one staging file.
 }
 
 type journal struct {
@@ -134,11 +136,16 @@ func (s *Store) init(data *os.File) error {
 		}
 		return fmt.Errorf("lock harness data directory: %w", err)
 	}
-	if err := syscall.Mkdirat(int(data.Fd()), "sessions", 0o700); err != nil && !errors.Is(err, os.ErrExist) {
-		return fmt.Errorf("create sessions directory: %w", err)
+	for _, name := range []string{"sessions", "media"} {
+		if err := syscall.Mkdirat(int(data.Fd()), name, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+			return fmt.Errorf("create %s directory: %w", name, err)
+		}
 	}
 	if err := probeAndSync(data); err != nil {
 		return fmt.Errorf("check harness data directory: %w", err)
+	}
+	if err := s.openMedia(data); err != nil {
+		return fmt.Errorf("check media directory: %w", err)
 	}
 	dir, err := openAt(data, "sessions", os.O_RDONLY|syscall.O_DIRECTORY)
 	if err != nil {
@@ -180,6 +187,9 @@ func (s *Store) Close() error {
 	var err error
 	if s.dir != nil {
 		err = s.dir.Close()
+	}
+	if s.media != nil {
+		err = errors.Join(err, s.media.Close())
 	}
 	err = errors.Join(err, s.lock.Close())
 	s.lock = nil

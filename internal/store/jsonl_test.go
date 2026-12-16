@@ -38,7 +38,7 @@ func TestOpenRequiresWritableDirectories(t *testing.T) {
 	if err := openStore(t, dir).Close(); err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range []string{dir, filepath.Join(dir, "sessions")} {
+	for _, path := range []string{dir, filepath.Join(dir, "sessions"), filepath.Join(dir, "media")} {
 		entries, err := os.ReadDir(path)
 		if err != nil {
 			t.Fatal(err)
@@ -51,7 +51,7 @@ func TestOpenRequiresWritableDirectories(t *testing.T) {
 		if os.Geteuid() == 0 {
 			continue // Root bypasses directory write permissions.
 		}
-		if err := os.Chmod(path, 0o555); err != nil {
+		if err := os.Chmod(path, 0o500); err != nil {
 			t.Fatal(err)
 		}
 		s, err := Open(dir)
@@ -293,7 +293,7 @@ func TestJournalRequiresPrivatePermissions(t *testing.T) {
 func TestRejectUnsafeFilesAndInvalidInput(t *testing.T) {
 	dir := t.TempDir()
 	s := openStore(t, dir)
-	for path, mode := range map[string]os.FileMode{".harness.lock": 0o600, "sessions": 0o700} {
+	for path, mode := range map[string]os.FileMode{".harness.lock": 0o600, "sessions": 0o700, "media": 0o700} {
 		if info, err := os.Stat(filepath.Join(dir, path)); err != nil || info.Mode().Perm() != mode {
 			t.Fatalf("unexpected permissions: %v, %v", info, err)
 		}
