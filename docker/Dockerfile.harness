@@ -1,7 +1,8 @@
 FROM golang:1.27.5-bookworm AS build
 
 WORKDIR /src
-COPY go.mod ./
+COPY go.mod go.sum ./
+RUN go mod download
 COPY cmd/harness/*.go ./cmd/harness/
 COPY internal/config/*.go ./internal/config/
 COPY internal/protocol/*.go ./internal/protocol/

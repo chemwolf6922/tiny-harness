@@ -5,11 +5,11 @@ package store
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/binary"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"image"
+	"image/gif"
 	"image/jpeg"
 	"image/png"
 	"math/rand/v2"
@@ -19,31 +19,41 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/cespare/xxhash/v2"
 )
 
 func pngBytes(t *testing.T, img image.Image) []byte {
 	t.Helper()
 	var buf bytes.Buffer
-	if err := png.Encode(&buf, img); err != nil {
+	enc := png.Encoder{CompressionLevel: png.NoCompression}
+	if err := enc.Encode(&buf, img); err != nil {
 		t.Fatal(err)
 	}
 	return buf.Bytes()
 }
 
+func sourceJPEG(t *testing.T) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, image.NewGray(image.Rect(0, 0, 2048, 16)), nil); err != nil {
+		t.Fatal(err)
+	}
+	// A JPEG comment makes any decode/re-encode round trip observable.
+	return bytes.Join([][]byte{buf.Bytes()[:2], []byte("\xff\xfe\x00\x06test"), buf.Bytes()[2:]}, nil)
+}
+
 func TestFrozenImageReplayAfterRestart(t *testing.T) {
 	dir := t.TempDir()
 	s := openStore(t, dir)
-	src := append(pngBytes(t, image.NewGray(image.Rect(0, 0, 7, 5))), "secret-trailer"...)
+	want := sourceJPEG(t)
+	src := bytes.Clone(want)
 	meta, err := s.FreezeImage(t.Context(), src)
 	if err != nil {
 		t.Fatal(err)
 	}
 	clear(src)
-	want, err := s.ReadMedia(meta.Ref)
-	if err != nil || bytes.Contains(want, []byte("secret-trailer")) {
-		t.Fatalf("expected a re-encoded private copy: %v", err)
-	}
-	if meta.Ref != fmt.Sprintf("%x.png", sha256.Sum256(want)) || meta.Bytes != len(want) || meta.Width != 7 || meta.Height != 5 {
+	if meta.Ref != fmt.Sprintf("%016x.jpeg", xxhash.Sum64(want)) || meta.Bytes != len(want) || meta.Width != 2048 || meta.Height != 16 {
 		t.Fatalf("wrong snapshot metadata: %+v", meta)
 	}
 	path := filepath.Join(dir, "media", meta.Ref)
@@ -86,137 +96,68 @@ func TestFrozenImageReplayAfterRestart(t *testing.T) {
 	}
 }
 
-func TestFreezeImageDimensions(t *testing.T) {
+func TestFreezePNGKeepsResolutionAndQuality(t *testing.T) {
 	s := openStore(t, t.TempDir())
-	wide := image.NewGray(image.Rect(0, 0, 3136, 2))
-	wide.Pix[0], wide.Pix[wide.Stride] = 255, 255
-	var tall bytes.Buffer
-	if err := jpeg.Encode(&tall, image.NewGray(image.Rect(0, 0, 8, 4096)), nil); err != nil {
-		t.Fatal(err)
-	}
-	for _, test := range []struct {
-		src    []byte
-		format string
-		want   image.Point
-	}{
-		{pngBytes(t, wide), "png", image.Pt(1568, 1)},
-		{tall.Bytes(), "jpeg", image.Pt(3, 1568)},
-		{pngBytes(t, image.NewGray(image.Rect(0, 0, 1, 4096))), "png", image.Pt(1, 1568)},
-	} {
-		meta, err := s.FreezeImage(t.Context(), test.src)
-		if err != nil {
-			t.Fatal(err)
-		}
-		data, err := s.ReadMedia(meta.Ref)
-		if err != nil {
-			t.Fatal(err)
-		}
-		img, format, err := image.Decode(bytes.NewReader(data))
-		if err != nil || format != test.format || img.Bounds().Size() != test.want || image.Pt(meta.Width, meta.Height) != test.want {
-			t.Fatalf("expected %s %v, got %+v: %v", test.format, test.want, meta, err)
-		}
-		if test.want.X == 1568 {
-			if r, _, _, _ := img.At(0, 0).RGBA(); r < 32000 || r > 33000 {
-				t.Fatal("downsampling lost the thin white line")
-			}
-		}
-	}
-}
-
-func TestFreezeJPEGOrientation(t *testing.T) {
-	s := openStore(t, t.TempDir())
-	src := image.NewGray(image.Rect(0, 0, 32, 16))
-	for y := range 8 {
-		for x := range 16 {
-			src.Pix[y*src.Stride+x] = 255
-		}
-	}
-	var buf bytes.Buffer
-	if err := jpeg.Encode(&buf, src, nil); err != nil {
-		t.Fatal(err)
-	}
-	// Insert a single orientation tag in an EXIF APP1 segment after SOI.
-	withEXIF := func(order binary.ByteOrder, orientation uint16, offset uint32) []byte {
-		app := make([]byte, 36)
-		copy(app, "\xff\xe1\x00\x22Exif\x00\x00II")
-		header := app[10:]
-		if order == binary.BigEndian {
-			copy(header, "MM")
-		}
-		order.PutUint16(header[2:], 42)
-		order.PutUint32(header[4:], offset)
-		order.PutUint16(header[8:], 1)
-		order.PutUint16(header[10:], 0x0112)
-		order.PutUint16(header[12:], 3)
-		order.PutUint32(header[14:], 1)
-		order.PutUint16(header[18:], orientation)
-		return bytes.Join([][]byte{buf.Bytes()[:2], app, buf.Bytes()[2:]}, nil)
-	}
-	for _, test := range []struct {
-		tag            uint16
-		width, height  int
-		whiteX, whiteY int
-	}{
-		{1, 32, 16, 0, 0}, {2, 32, 16, 31, 0}, {3, 32, 16, 31, 15}, {4, 32, 16, 0, 15},
-		{5, 16, 32, 0, 0}, {6, 16, 32, 15, 0}, {7, 16, 32, 15, 31}, {8, 16, 32, 0, 31},
-	} {
-		var order binary.ByteOrder = binary.LittleEndian
-		if test.tag%2 == 0 {
-			order = binary.BigEndian
-		}
-		meta, err := s.FreezeImage(t.Context(), withEXIF(order, test.tag, 8))
-		if err != nil || meta.Width != test.width || meta.Height != test.height {
-			t.Fatalf("orientation %d: %+v, %v", test.tag, meta, err)
-		}
-		data, err := s.ReadMedia(meta.Ref)
-		if err != nil || bytes.Contains(data, []byte("Exif")) {
-			t.Fatalf("orientation %d: expected pixels without metadata, %v", test.tag, err)
-		}
-		img, err := jpeg.Decode(bytes.NewReader(data))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if r, _, _, _ := img.At(test.whiteX, test.whiteY).RGBA(); r < 60000 {
-			t.Fatalf("orientation %d: white corner is in the wrong position", test.tag)
-		}
-	}
-	if _, err := s.FreezeImage(t.Context(), withEXIF(binary.LittleEndian, 6, 0xffffffff)); err == nil {
-		t.Fatal("accepted an invalid EXIF directory offset")
-	}
-}
-
-func TestFreezeLargePNG(t *testing.T) {
-	s := openStore(t, t.TempDir())
-	img := image.NewNRGBA(image.Rect(0, 0, 800, 800))
+	// Noise produces a JPEG larger than 2 MiB at high quality.
+	img := image.NewNRGBA(image.Rect(0, 0, 2048, 1280))
 	rand.NewChaCha8([32]byte{}).Read(img.Pix)
-	clear(img.Pix[:16*img.Stride])
-	src := pngBytes(t, img)
-	if len(src) <= 2<<20 {
-		t.Fatal("fixture must exceed the PNG limit")
+	for i := 3; i < len(img.Pix); i += 4 {
+		img.Pix[i] = 255
 	}
-	meta, err := s.FreezeImage(t.Context(), src)
+	clear(img.Pix[:16*img.Stride])
+	meta, err := s.FreezeImage(t.Context(), pngBytes(t, img))
 	if err != nil {
 		t.Fatal(err)
 	}
 	data, err := s.ReadMedia(meta.Ref)
-	if err != nil || len(data) > 2<<20 || meta.Bytes != len(data) || meta.Ref != fmt.Sprintf("%x.jpeg", sha256.Sum256(data)) {
-		t.Fatalf("expected bounded JPEG fallback: %+v, %v", meta, err)
+	if err != nil || len(data) <= 2<<20 || meta.Bytes != len(data) || meta.Ref != mediaRef(data) {
+		t.Fatalf("expected full-quality JPEG: %+v, %v", meta, err)
 	}
 	got, err := jpeg.Decode(bytes.NewReader(data))
-	if err != nil || got.Bounds() != img.Bounds() {
-		t.Fatalf("invalid JPEG: %v", err)
+	if err != nil || got.Bounds() != img.Bounds() || image.Pt(meta.Width, meta.Height) != img.Bounds().Size() {
+		t.Fatalf("expected original resolution: %+v, %v", meta, err)
 	}
 	if r, g, b, _ := got.At(0, 0).RGBA(); min(r, g, b) < 64000 {
 		t.Fatal("transparent pixels were not flattened onto white")
+	}
+	again, err := s.FreezeImage(t.Context(), data)
+	if err != nil || again != meta {
+		t.Fatalf("reusing the JPEG changed its contents: %+v, %v", again, err)
+	}
+}
+
+func TestFreezeGIFAndWebP(t *testing.T) {
+	s := openStore(t, t.TempDir())
+	var buf bytes.Buffer
+	if err := gif.Encode(&buf, image.NewGray(image.Rect(0, 0, 3, 2)), nil); err != nil {
+		t.Fatal(err)
+	}
+	webp, err := base64.StdEncoding.DecodeString("UklGRh4AAABXRUJQVlA4TBEAAAAvAkAAAAdQwP4XpP+BiOh/AAA=")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, src := range [][]byte{buf.Bytes(), webp} {
+		meta, err := s.FreezeImage(t.Context(), src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := s.ReadMedia(meta.Ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if img, err := jpeg.Decode(bytes.NewReader(data)); err != nil || img.Bounds() != image.Rect(0, 0, 3, 2) {
+			t.Fatalf("expected 3x2 JPEG: %v", err)
+		}
 	}
 }
 
 func TestFreezeRejectsBadSources(t *testing.T) {
 	dir := t.TempDir()
 	s := openStore(t, dir)
-	valid := pngBytes(t, image.NewGray(image.Rect(0, 0, 4, 4)))
+	pngSrc := pngBytes(t, image.NewGray(image.Rect(0, 0, 4, 4)))
+	jpegSrc := sourceJPEG(t)
 	for _, src := range [][]byte{
-		nil, []byte("secret-fixture"), valid[:len(valid)-8],
+		nil, []byte("secret-fixture"), pngSrc[:len(pngSrc)-8], jpegSrc[:len(jpegSrc)-8],
 		pngBytes(t, image.NewGray(image.Rect(0, 0, 4097, 1))),
 		pngBytes(t, image.NewGray(image.Rect(0, 0, 1, 4097))),
 	} {
@@ -229,11 +170,9 @@ func TestFreezeRejectsBadSources(t *testing.T) {
 	}
 }
 
-func TestMediaByteLimits(t *testing.T) {
-	dir := t.TempDir()
-	s := openStore(t, dir)
-	// A decoder can stop at the end of the image. The limits still apply to
-	// every supplied byte, including padding after the final PNG chunk.
+func TestMediaSourceLimit(t *testing.T) {
+	s := openStore(t, t.TempDir())
+	// The input limit includes padding after the final PNG chunk.
 	src := make([]byte, (100<<20)+1)
 	copy(src, pngBytes(t, image.NewGray(image.Rect(0, 0, 1, 1))))
 	if _, err := s.FreezeImage(t.Context(), src[:100<<20]); err != nil {
@@ -241,20 +180,6 @@ func TestMediaByteLimits(t *testing.T) {
 	}
 	if _, err := s.FreezeImage(t.Context(), src); err == nil {
 		t.Fatal("accepted source one byte over limit")
-	}
-	for _, n := range []int{2 << 20, (2 << 20) + 1} {
-		ref := fmt.Sprintf("%x.png", sha256.Sum256(src[:n]))
-		if err := os.WriteFile(filepath.Join(dir, "media", ref), src[:n], 0o600); err != nil {
-			t.Fatal(err)
-		}
-		got, err := s.ReadMedia(ref)
-		if n == 2<<20 {
-			if err != nil || !bytes.Equal(got, src[:n]) {
-				t.Fatalf("read at limit: %d bytes, %v", len(got), err)
-			}
-		} else if err == nil || got != nil {
-			t.Fatal("returned snapshot one byte over limit")
-		}
 	}
 }
 
@@ -295,6 +220,22 @@ func TestConcurrentFreezeDeduplicates(t *testing.T) {
 	}
 }
 
+func TestMediaCollisionKeepsOriginal(t *testing.T) {
+	s := openStore(t, t.TempDir())
+	src := sourceJPEG(t)
+	meta, err := s.FreezeImage(t.Context(), src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := bytes.Replace(src, []byte("test"), []byte("diff"), 1)
+	if err := publishMedia(s.media, meta.Ref, other); err == nil {
+		t.Fatal("reused a matching name for different bytes")
+	}
+	if got, err := s.ReadMedia(meta.Ref); err != nil || !bytes.Equal(got, src) {
+		t.Fatalf("original snapshot was not preserved: %v", err)
+	}
+}
+
 func TestImageAdmissionIsCancelable(t *testing.T) {
 	s := openStore(t, t.TempDir())
 	src := pngBytes(t, image.NewGray(image.Rect(0, 0, 8, 8)))
@@ -311,7 +252,7 @@ func TestImageAdmissionIsCancelable(t *testing.T) {
 func TestMediaRejectsUnsafeReferencesAndFiles(t *testing.T) {
 	dir := t.TempDir()
 	s := openStore(t, dir)
-	src := pngBytes(t, image.NewGray(image.Rect(0, 0, 4, 4)))
+	src := sourceJPEG(t)
 	meta, err := s.FreezeImage(t.Context(), src)
 	if err != nil {
 		t.Fatal(err)

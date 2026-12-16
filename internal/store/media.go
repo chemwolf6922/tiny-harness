@@ -5,24 +5,26 @@ package store
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
-	"image"
 	"io"
 	"os"
 	"regexp"
 	"syscall"
+
+	"github.com/cespare/xxhash/v2"
+
+	"github.com/chemwolf6922/tiny-harness/internal/protocol"
 )
 
 const mediaStage = ".freeze.tmp"
 
 var (
-	mediaName  = regexp.MustCompile(`^[0-9a-f]{64}\.(png|jpeg)$`)
+	mediaName  = regexp.MustCompile(`^[0-9a-f]{16}\.jpeg$`)
 	imageSlots = make(chan struct{}, 2)
 )
 
-// FrozenImage describes the exact bytes available for replay, not the source.
+// FrozenImage describes the exact JPEG available for replay.
 type FrozenImage struct {
 	Ref    string `json:"media_ref"`
 	Width  int    `json:"width"`
@@ -48,12 +50,12 @@ func (s *Store) openMedia(data *os.File) error {
 	return probeAndSync(dir)
 }
 
-func mediaRef(data []byte, format string) string {
-	return fmt.Sprintf("%x.%s", sha256.Sum256(data), format)
+func mediaRef(data []byte) string {
+	return fmt.Sprintf("%016x.jpeg", xxhash.Sum64(data))
 }
 
-// FreezeImage normalizes a PNG or JPEG and durably publishes it before its
-// reference can be used in a message. All stores share the image memory limit.
+// FreezeImage preserves JPEGs verbatim and converts PNG, static WebP or the
+// first GIF frame at original resolution. The snapshot is durable on return.
 func (s *Store) FreezeImage(ctx context.Context, src []byte) (FrozenImage, error) {
 	select {
 	case imageSlots <- struct{}{}:
@@ -69,15 +71,11 @@ func (s *Store) FreezeImage(ctx context.Context, src []byte) (FrozenImage, error
 	if s.lock == nil {
 		return FrozenImage{}, os.ErrClosed
 	}
-	img, format, err := decodeImage(src)
+	data, cfg, err := snapshotJPEG(src)
 	if err != nil {
 		return FrozenImage{}, err
 	}
-	data, format, err := encodeImage(img, format)
-	if err != nil {
-		return FrozenImage{}, err
-	}
-	ref := mediaRef(data, format)
+	ref := mediaRef(data)
 	s.mediaMu.Lock()
 	defer s.mediaMu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -86,14 +84,20 @@ func (s *Store) FreezeImage(ctx context.Context, src []byte) (FrozenImage, error
 	if err := publishMedia(s.media, ref, data); err != nil {
 		return FrozenImage{}, fmt.Errorf("freeze image: %w", err)
 	}
-	return FrozenImage{Ref: ref, Width: img.Bounds().Dx(), Height: img.Bounds().Dy(), Bytes: len(data)}, nil
+	return FrozenImage{Ref: ref, Width: cfg.Width, Height: cfg.Height, Bytes: len(data)}, nil
 }
 
 func publishMedia(dir *os.File, ref string, data []byte) error {
-	if _, err := readMedia(dir, ref); err == nil {
+	existing, err := readMedia(dir, ref)
+	if err == nil {
+		// xxHash identifies a candidate for reuse, not proof of equality.
+		if !bytes.Equal(existing, data) {
+			return errors.New("media reference already contains different bytes")
+		}
 		// A previous rename may have succeeded but failed its directory sync.
 		return dir.Sync()
-	} else if !errors.Is(err, os.ErrNotExist) {
+	}
+	if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	file, err := openAt(dir, mediaStage, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
@@ -122,28 +126,32 @@ func (s *Store) ReadMedia(ref string) ([]byte, error) {
 	if s.lock == nil {
 		return nil, os.ErrClosed
 	}
-	return readMedia(s.media, ref)
-}
-
-func readMedia(dir *os.File, ref string) ([]byte, error) {
 	if !mediaName.MatchString(ref) {
 		return nil, errors.New("invalid media reference")
 	}
+	data, err := readMedia(s.media, ref)
+	if err != nil {
+		return nil, err
+	}
+	if mediaRef(data) != ref {
+		return nil, errors.New("invalid frozen image")
+	}
+	return data, nil
+}
+
+func readMedia(dir *os.File, ref string) ([]byte, error) {
 	file, size, err := openRegular(dir, ref, os.O_RDONLY)
 	if err != nil {
 		return nil, fmt.Errorf("open frozen image: %w", err)
 	}
 	defer file.Close()
-	if size > maxMediaBytes {
-		return nil, errors.New("frozen image exceeds 2 MiB")
+	if size <= 0 || size > protocol.MaxFileUploadBytes {
+		return nil, errors.New("invalid frozen image size")
 	}
-	data, err := io.ReadAll(io.LimitReader(file, maxMediaBytes+1))
-	if err != nil || int64(len(data)) != size {
+	data := make([]byte, size+1)
+	n, err := file.ReadAt(data, 0)
+	if err != io.EOF || int64(n) != size {
 		return nil, errors.New("cannot read frozen image")
 	}
-	cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
-	if err != nil || max(cfg.Width, cfg.Height) > maxMediaEdge || mediaRef(data, format) != ref {
-		return nil, errors.New("invalid frozen image")
-	}
-	return data, nil
+	return data[:n], nil
 }
