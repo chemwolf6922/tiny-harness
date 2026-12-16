@@ -214,7 +214,8 @@ func openRegular(dir *os.File, name string, flags int) (*os.File, int64, error) 
 		return nil, 0, err
 	}
 	info, err := file.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Sys().(*syscall.Stat_t).Nlink != 1 {
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 ||
+		info.Sys().(*syscall.Stat_t).Nlink != 1 {
 		file.Close()
 		return nil, 0, errors.New("expected a private regular file")
 	}

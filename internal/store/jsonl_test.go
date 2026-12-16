@@ -254,6 +254,42 @@ func TestRecordLimit(t *testing.T) {
 	}
 }
 
+func TestJournalRequiresPrivatePermissions(t *testing.T) {
+	dir := t.TempDir()
+	s := openStore(t, dir)
+	msg := Message{TurnID: "a", Role: "user", Text: "private"}
+	if _, err := s.Append("oc_one", msg); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "sessions", "oc_one.jsonl")
+	first, err := os.Stat(path)
+	if err != nil || first.Mode().Perm() != 0o600 {
+		t.Fatalf("unexpected journal permissions: %v, %v", first, err)
+	}
+	if err := os.Chmod(path, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Append("oc_one", msg); err == nil {
+		t.Error("appended to a group-readable journal")
+	}
+	if err := s.Replay("oc_one", "model", func(Record) error { return nil }); err == nil {
+		t.Error("replayed a group-readable journal")
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o602); err != nil {
+		t.Fatal(err)
+	}
+	if reopened, err := Open(dir); err == nil {
+		reopened.Close()
+		t.Error("recovered a world-writable journal")
+	}
+	if got, err := os.Stat(path); err != nil || got.Size() != first.Size() || got.Mode().Perm() != 0o602 {
+		t.Error("modified the journal or its permissions")
+	}
+}
+
 func TestRejectUnsafeFilesAndInvalidInput(t *testing.T) {
 	dir := t.TempDir()
 	s := openStore(t, dir)
