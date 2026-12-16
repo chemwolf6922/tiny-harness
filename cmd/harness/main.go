@@ -15,6 +15,7 @@ import (
 	"github.com/chemwolf6922/tiny-harness/internal/config"
 	"github.com/chemwolf6922/tiny-harness/internal/protocol"
 	"github.com/chemwolf6922/tiny-harness/internal/sandboxclient"
+	"github.com/chemwolf6922/tiny-harness/internal/store"
 )
 
 func main() {
@@ -35,10 +36,7 @@ func run(ctx context.Context, logger *slog.Logger) error {
 	if err := checkConfig("/etc/tiny-harness/config.json", 1000); err != nil {
 		return err
 	}
-	if err := checkDataDir("/data"); err != nil {
-		return err
-	}
-	return serve(ctx, logger, sandboxclient.New().Health)
+	return serve(ctx, logger, "/data", sandboxclient.New().Health)
 }
 
 func checkConfig(path string, owner int) error {
@@ -59,19 +57,13 @@ func checkConfig(path string, owner int) error {
 	return err
 }
 
-func checkDataDir(dir string) error {
-	probe, err := os.CreateTemp(dir, ".startup-*")
+func serve(ctx context.Context, logger *slog.Logger, dir string, health func(context.Context) (*protocol.HealthResponse, error)) (err error) {
+	sessions, err := store.Open(dir)
 	if err != nil {
-		return errors.New("cannot create file in data directory")
+		return err
 	}
-	closeErr := probe.Close()
-	if err := os.Remove(probe.Name()); err != nil || closeErr != nil {
-		return errors.New("cannot clean up data directory probe")
-	}
-	return nil
-}
+	defer func() { err = errors.Join(err, sessions.Close()) }()
 
-func serve(ctx context.Context, logger *slog.Logger, health func(context.Context) (*protocol.HealthResponse, error)) error {
 	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	status, err := health(probeCtx)
 	cancel()

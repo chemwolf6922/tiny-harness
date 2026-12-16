@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/chemwolf6922/tiny-harness/internal/protocol"
+	"github.com/chemwolf6922/tiny-harness/internal/store"
 )
 
 func TestCheckConfig(t *testing.T) {
@@ -61,20 +62,6 @@ func TestCheckConfig(t *testing.T) {
 	}
 }
 
-func TestCheckDataDir(t *testing.T) {
-	dir := t.TempDir()
-	if err := checkDataDir(dir); err != nil {
-		t.Fatal(err)
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil || len(entries) != 0 {
-		t.Fatalf("data directory after probe: %v, %v", entries, err)
-	}
-	if err := checkDataDir(filepath.Join(dir, "missing")); err == nil {
-		t.Error("accepted missing data directory")
-	}
-}
-
 func TestSandboxStartup(t *testing.T) {
 	for _, test := range []struct {
 		name   string
@@ -87,7 +74,8 @@ func TestSandboxStartup(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			var logs bytes.Buffer
 			logger := slog.New(slog.NewJSONHandler(&logs, nil))
-			err := serve(t.Context(), logger, func(ctx context.Context) (*protocol.HealthResponse, error) {
+			dir := t.TempDir()
+			err := serve(t.Context(), logger, dir, func(ctx context.Context) (*protocol.HealthResponse, error) {
 				deadline, ok := ctx.Deadline()
 				if !ok || time.Until(deadline) > 5*time.Second {
 					t.Fatal("expected bounded health check")
@@ -97,11 +85,17 @@ func TestSandboxStartup(t *testing.T) {
 			if err == nil || strings.Contains(err.Error(), "untrusted") || logs.Len() != 0 {
 				t.Fatalf("unexpected startup error or logs: %v, %q", err, &logs)
 			}
+			reopened, err := store.Open(dir)
+			if err != nil {
+				t.Fatalf("failed startup left the store locked: %v", err)
+			}
+			reopened.Close()
 		})
 	}
 }
 
 func TestReadyUntilCanceled(t *testing.T) {
+	dir := t.TempDir()
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
@@ -109,13 +103,20 @@ func TestReadyUntilCanceled(t *testing.T) {
 		logger := slog.New(slog.NewJSONHandler(&logs, nil))
 		done := make(chan error, 1)
 		go func() {
-			done <- serve(ctx, logger, func(context.Context) (*protocol.HealthResponse, error) {
+			done <- serve(ctx, logger, dir, func(context.Context) (*protocol.HealthResponse, error) {
 				return &protocol.HealthResponse{OK: true, Version: "untrusted", DiskFreeMB: 42}, nil
 			})
 		}()
 		synctest.Wait()
 		if logs.Len() == 0 || strings.Contains(logs.String(), "untrusted") {
 			t.Fatalf("unexpected readiness log: %q", &logs)
+		}
+		err := serve(ctx, logger, dir, func(context.Context) (*protocol.HealthResponse, error) {
+			t.Fatal("second writer contacted the sandbox")
+			return nil, nil
+		})
+		if !errors.Is(err, store.ErrLocked) {
+			t.Fatalf("second writer: %v", err)
 		}
 		select {
 		case err := <-done:
@@ -127,6 +128,11 @@ func TestReadyUntilCanceled(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+	reopened, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("shutdown left the store locked: %v", err)
+	}
+	reopened.Close()
 }
 
 func TestCancelDuringHealthCheck(t *testing.T) {
@@ -134,7 +140,7 @@ func TestCancelDuringHealthCheck(t *testing.T) {
 	defer cancel()
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&logs, nil))
-	err := serve(ctx, logger, func(probe context.Context) (*protocol.HealthResponse, error) {
+	err := serve(ctx, logger, t.TempDir(), func(probe context.Context) (*protocol.HealthResponse, error) {
 		cancel()
 		return nil, probe.Err()
 	})

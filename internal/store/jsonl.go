@@ -1,0 +1,385 @@
+//go:build linux
+
+// Package store owns the harness's private, append-only session journals.
+package store
+
+import (
+	"bufio"
+	"bytes"
+	"crypto/rand"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"runtime"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/chemwolf6922/tiny-harness/internal/protocol"
+)
+
+const maxRecordBytes = 16 << 20 // Includes the terminating newline.
+
+var ErrLocked = errors.New("harness data directory is already in use")
+
+type Message struct {
+	TurnID      string           `json:"turn_id"`
+	Role        string           `json:"role"`
+	Model       string           `json:"model,omitempty"`
+	Text        string           `json:"text,omitempty"`
+	MediaRefs   []string         `json:"media_refs,omitempty"`
+	ToolCalls   []ToolCall       `json:"tool_calls,omitempty"`
+	ToolResults []ToolResult     `json:"tool_results,omitempty"`
+	OpaqueItems []jsontext.Value `json:"opaque_items,omitempty"`
+	Usage       jsontext.Value   `json:"usage,omitzero"`
+}
+
+type ToolCall struct {
+	CallID    string `json:"call_id"`
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
+}
+
+type ToolResult struct {
+	CallID string `json:"call_id"`
+	Output string `json:"output"`
+}
+
+type Record struct {
+	Type string `json:"type"`
+	Seq  uint64 `json:"seq"`
+	TS   int64  `json:"ts"`
+	Message
+}
+
+func (m Message) valid() bool {
+	if m.TurnID == "" || (m.Usage != nil && m.Usage.Kind() != '{') {
+		return false
+	}
+	switch m.Role {
+	case "user", "tool":
+		if len(m.ToolCalls) != 0 || len(m.OpaqueItems) != 0 || (m.Role == "tool") != (len(m.ToolResults) > 0) {
+			return false
+		}
+		for _, result := range m.ToolResults {
+			if result.CallID == "" {
+				return false
+			}
+		}
+	case "assistant":
+		if m.Model == "" || len(m.ToolResults) != 0 {
+			return false
+		}
+		for _, call := range m.ToolCalls {
+			if call.CallID == "" || call.Name == "" {
+				return false
+			}
+		}
+		for _, item := range m.OpaqueItems {
+			if item.Kind() != '{' {
+				return false
+			}
+		}
+	default:
+		return false
+	}
+	return true
+}
+
+type Store struct {
+	mu       sync.RWMutex // Close waits for in-flight file operations.
+	lock     *os.File
+	dir      *os.File
+	journals sync.Map // chat ID -> *journal
+}
+
+type journal struct {
+	mu sync.Mutex
+	position
+	err error
+}
+
+type position struct {
+	seq  uint64
+	size int64
+}
+
+// Open takes the writer lock before inspecting or repairing any journals.
+func Open(dir string) (*Store, error) {
+	data, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, errors.New("cannot open harness data directory")
+	}
+	defer data.Close()
+	lock, _, err := openRegular(data, ".harness.lock", os.O_RDWR|os.O_CREATE)
+	if err != nil {
+		return nil, fmt.Errorf("open harness lock: %w", err)
+	}
+	s := &Store{lock: lock}
+	if err := s.init(data); err != nil {
+		s.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Store) init(data *os.File) error {
+	if err := syscall.Flock(int(s.lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return ErrLocked
+		}
+		return fmt.Errorf("lock harness data directory: %w", err)
+	}
+	if err := syscall.Mkdirat(int(data.Fd()), "sessions", 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+		return fmt.Errorf("create sessions directory: %w", err)
+	}
+	if err := probeAndSync(data); err != nil {
+		return fmt.Errorf("check harness data directory: %w", err)
+	}
+	dir, err := openAt(data, "sessions", os.O_RDONLY|syscall.O_DIRECTORY)
+	if err != nil {
+		return fmt.Errorf("open sessions directory: %w", err)
+	}
+	s.dir = dir
+	// A previous writer may have crashed between syncing a new journal and
+	// syncing its directory entry. Make recovered names durable before use.
+	if err := probeAndSync(dir); err != nil {
+		return fmt.Errorf("check sessions directory: %w", err)
+	}
+	names, err := dir.Readdirnames(-1)
+	if err != nil {
+		return errors.New("cannot list session journals")
+	}
+	for _, name := range names {
+		chatID, ok := strings.CutSuffix(name, ".jsonl")
+		if !ok {
+			continue
+		}
+		if err := protocol.ValidateChatID(chatID); err != nil {
+			return err
+		}
+		pos, err := recoverJournal(dir, name)
+		if err != nil {
+			return fmt.Errorf("recover session journal: %w", err)
+		}
+		s.journals.Store(chatID, &journal{position: pos})
+	}
+	return nil
+}
+
+func (s *Store) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.lock == nil {
+		return nil
+	}
+	var err error
+	if s.dir != nil {
+		err = s.dir.Close()
+	}
+	err = errors.Join(err, s.lock.Close())
+	s.lock = nil
+	return err
+}
+
+// All names are single components relative to a pinned directory.
+func openAt(dir *os.File, name string, flags int) (*os.File, error) {
+	fd, err := syscall.Openat(int(dir.Fd()), name, flags|syscall.O_CLOEXEC|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0o600)
+	runtime.KeepAlive(dir)
+	if err != nil {
+		return nil, err
+	}
+	return os.NewFile(uintptr(fd), name), nil
+}
+
+func probeAndSync(dir *os.File) error {
+	name := ".startup-" + rand.Text()
+	probe, err := openAt(dir, name, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
+	if err != nil {
+		return fmt.Errorf("create write probe: %w", err)
+	}
+	if err := errors.Join(probe.Close(), syscall.Unlinkat(int(dir.Fd()), name)); err != nil {
+		return fmt.Errorf("clean up write probe: %w", err)
+	}
+	return dir.Sync()
+}
+
+func openRegular(dir *os.File, name string, flags int) (*os.File, int64, error) {
+	file, err := openAt(dir, name, flags)
+	if err != nil {
+		return nil, 0, err
+	}
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Sys().(*syscall.Stat_t).Nlink != 1 {
+		file.Close()
+		return nil, 0, errors.New("expected a private regular file")
+	}
+	return file, info.Size(), nil
+}
+
+func recoverJournal(dir *os.File, name string) (position, error) {
+	file, size, err := openRegular(dir, name, os.O_RDWR)
+	if err != nil {
+		return position{}, err
+	}
+	defer file.Close()
+	pos, err := scan(file, nil)
+	if err != nil {
+		return position{}, err
+	}
+	if pos.size < size {
+		if err := file.Truncate(pos.size); err != nil {
+			return position{}, errors.New("cannot trim incomplete journal record")
+		}
+	}
+	if err := file.Sync(); err != nil {
+		return position{}, errors.New("cannot sync recovered journal")
+	}
+	return pos, nil
+}
+
+func scan(r io.Reader, visit func(Record) error) (position, error) {
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(nil, maxRecordBytes)
+	// Only a newline commits a record. ScanLines would also accept a torn tail.
+	scanner.Split(func(data []byte, _ bool) (int, []byte, error) {
+		if i := bytes.IndexByte(data, '\n'); i >= 0 {
+			return i + 1, data[:i], nil
+		}
+		return 0, nil, nil
+	})
+	var pos position
+	for scanner.Scan() {
+		var rec Record
+		err := json.Unmarshal(scanner.Bytes(), &rec, json.RejectUnknownMembers(true))
+		if err != nil || rec.Type != "message" || rec.Seq != pos.seq+1 || rec.TS <= 0 || !rec.Message.valid() {
+			return position{}, fmt.Errorf("invalid journal record at byte %d", pos.size)
+		}
+		pos.seq = rec.Seq
+		pos.size += int64(len(scanner.Bytes()) + 1)
+		if visit != nil {
+			if err := visit(rec); err != nil {
+				return position{}, err
+			}
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return position{}, fmt.Errorf("read journal: %w", err)
+	}
+	return pos, nil
+}
+
+func (s *Store) journal(chatID string) (*journal, error) {
+	if s.lock == nil {
+		return nil, os.ErrClosed
+	}
+	if err := protocol.ValidateChatID(chatID); err != nil {
+		return nil, err
+	}
+	value, _ := s.journals.LoadOrStore(chatID, &journal{})
+	return value.(*journal), nil
+}
+
+// Append assigns the next chat-local sequence number and syncs the record
+// before returning it. An uncertain write blocks further use until recovery.
+func (s *Store) Append(chatID string, msg Message) (uint64, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	j, err := s.journal(chatID)
+	if err != nil {
+		return 0, err
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.err != nil {
+		return 0, j.err
+	}
+	if !msg.valid() {
+		return 0, errors.New("invalid session message")
+	}
+	rec := Record{Type: "message", Seq: j.seq + 1, TS: time.Now().Unix(), Message: msg}
+	line, err := json.Marshal(rec, jsontext.PreserveRawStrings(true))
+	if err != nil {
+		return 0, errors.New("cannot encode session message")
+	}
+	if len(line) >= maxRecordBytes {
+		return 0, errors.New("session record exceeds 16 MiB")
+	}
+	line = append(line, '\n')
+	flags := os.O_WRONLY | os.O_APPEND
+	if j.size == 0 {
+		flags |= os.O_CREATE
+	}
+	file, size, err := openRegular(s.dir, chatID+".jsonl", flags)
+	if err != nil {
+		return 0, fmt.Errorf("open session journal: %w", err)
+	}
+	if size != j.size {
+		file.Close()
+		return 0, errors.New("session journal size changed")
+	}
+	if _, err = file.Write(line); err == nil {
+		err = file.Sync()
+	}
+	err = errors.Join(err, file.Close())
+	if err == nil && j.size == 0 {
+		err = s.dir.Sync()
+	}
+	if err != nil {
+		j.err = fmt.Errorf("persist session journal: %w", err)
+		return 0, j.err
+	}
+	j.seq = rec.Seq
+	j.size += int64(len(line))
+	return rec.Seq, nil
+}
+
+func (s *Store) snapshot(chatID string) (*os.File, position, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	j, err := s.journal(chatID)
+	if err != nil {
+		return nil, position{}, err
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.err != nil || j.size == 0 {
+		return nil, position{}, j.err
+	}
+	file, size, err := openRegular(s.dir, chatID+".jsonl", os.O_RDONLY)
+	if err != nil {
+		return nil, position{}, fmt.Errorf("open session journal: %w", err)
+	}
+	if size != j.size {
+		file.Close()
+		return nil, position{}, errors.New("session journal size changed")
+	}
+	return file, j.position, nil
+}
+
+// Replay streams a fixed prefix without holding locks across the callback.
+// Opaque provider items are only compatible with the model that produced them.
+func (s *Store) Replay(chatID, model string, visit func(Record) error) error {
+	file, end, err := s.snapshot(chatID)
+	if err != nil || file == nil {
+		return err
+	}
+	defer file.Close()
+	pos, err := scan(io.NewSectionReader(file, 0, end.size), func(rec Record) error {
+		if rec.Model != model {
+			rec.OpaqueItems = nil
+		}
+		return visit(rec)
+	})
+	if err != nil {
+		return err
+	}
+	if pos != end {
+		return errors.New("incomplete session journal")
+	}
+	return nil
+}
