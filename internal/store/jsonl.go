@@ -5,7 +5,6 @@ package store
 
 import (
 	"bufio"
-	"bytes"
 	"crypto/rand"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
@@ -21,8 +20,6 @@ import (
 
 	"github.com/chemwolf6922/tiny-harness/internal/protocol"
 )
-
-const maxRecordBytes = 16 << 20 // Includes the terminating newline.
 
 var ErrLocked = errors.New("harness data directory is already in use")
 
@@ -61,8 +58,10 @@ func (m Message) valid() bool {
 		return false
 	}
 	switch m.Role {
-	case "user", "tool":
-		if len(m.ToolCalls) != 0 || len(m.OpaqueItems) != 0 || (m.Role == "tool") != (len(m.ToolResults) > 0) {
+	case "user":
+		return len(m.ToolCalls) == 0 && len(m.OpaqueItems) == 0 && len(m.ToolResults) == 0
+	case "tool":
+		if len(m.ToolCalls) != 0 || len(m.OpaqueItems) != 0 || len(m.ToolResults) == 0 {
 			return false
 		}
 		for _, result := range m.ToolResults {
@@ -254,34 +253,30 @@ func recoverJournal(dir *os.File, name string) (position, error) {
 }
 
 func scan(r io.Reader, visit func(Record) error) (position, error) {
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(nil, maxRecordBytes)
-	// Only a newline commits a record. ScanLines would also accept a torn tail.
-	scanner.Split(func(data []byte, _ bool) (int, []byte, error) {
-		if i := bytes.IndexByte(data, '\n'); i >= 0 {
-			return i + 1, data[:i], nil
-		}
-		return 0, nil, nil
-	})
+	reader := bufio.NewReader(r)
 	var pos position
-	for scanner.Scan() {
+	for {
+		line, err := reader.ReadBytes('\n')
+		if err == io.EOF {
+			// Only a newline commits a record. Leave any torn tail out of pos.
+			return pos, nil
+		}
+		if err != nil {
+			return position{}, fmt.Errorf("read journal: %w", err)
+		}
 		var rec Record
-		err := json.Unmarshal(scanner.Bytes(), &rec, json.RejectUnknownMembers(true))
+		err = json.Unmarshal(line, &rec, json.RejectUnknownMembers(true))
 		if err != nil || rec.Type != "message" || rec.Seq != pos.seq+1 || rec.TS <= 0 || !rec.Message.valid() {
 			return position{}, fmt.Errorf("invalid journal record at byte %d", pos.size)
 		}
 		pos.seq = rec.Seq
-		pos.size += int64(len(scanner.Bytes()) + 1)
+		pos.size += int64(len(line))
 		if visit != nil {
 			if err := visit(rec); err != nil {
 				return position{}, err
 			}
 		}
 	}
-	if err := scanner.Err(); err != nil {
-		return position{}, fmt.Errorf("read journal: %w", err)
-	}
-	return pos, nil
 }
 
 func (s *Store) journal(chatID string) (*journal, error) {
@@ -293,6 +288,18 @@ func (s *Store) journal(chatID string) (*journal, error) {
 	}
 	value, _ := s.journals.LoadOrStore(chatID, &journal{})
 	return value.(*journal), nil
+}
+
+func (j *journal) open(dir *os.File, chatID string, flags int) (*os.File, error) {
+	file, size, err := openRegular(dir, chatID+".jsonl", flags)
+	if err != nil {
+		return nil, fmt.Errorf("open session journal: %w", err)
+	}
+	if size != j.size {
+		file.Close()
+		return nil, errors.New("session journal size changed")
+	}
+	return file, nil
 }
 
 // Append assigns the next chat-local sequence number and syncs the record
@@ -317,21 +324,14 @@ func (s *Store) Append(chatID string, msg Message) (uint64, error) {
 	if err != nil {
 		return 0, errors.New("cannot encode session message")
 	}
-	if len(line) >= maxRecordBytes {
-		return 0, errors.New("session record exceeds 16 MiB")
-	}
 	line = append(line, '\n')
 	flags := os.O_WRONLY | os.O_APPEND
 	if j.size == 0 {
 		flags |= os.O_CREATE
 	}
-	file, size, err := openRegular(s.dir, chatID+".jsonl", flags)
+	file, err := j.open(s.dir, chatID, flags)
 	if err != nil {
-		return 0, fmt.Errorf("open session journal: %w", err)
-	}
-	if size != j.size {
-		file.Close()
-		return 0, errors.New("session journal size changed")
+		return 0, err
 	}
 	if _, err = file.Write(line); err == nil {
 		err = file.Sync()
@@ -361,15 +361,8 @@ func (s *Store) snapshot(chatID string) (*os.File, position, error) {
 	if j.err != nil || j.size == 0 {
 		return nil, position{}, j.err
 	}
-	file, size, err := openRegular(s.dir, chatID+".jsonl", os.O_RDONLY)
-	if err != nil {
-		return nil, position{}, fmt.Errorf("open session journal: %w", err)
-	}
-	if size != j.size {
-		file.Close()
-		return nil, position{}, errors.New("session journal size changed")
-	}
-	return file, j.position, nil
+	file, err := j.open(s.dir, chatID, os.O_RDONLY)
+	return file, j.position, err
 }
 
 // Replay streams a fixed prefix without holding locks across the callback.

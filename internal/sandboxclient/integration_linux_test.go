@@ -6,6 +6,8 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -77,13 +79,58 @@ func TestFileRoundTrip(t *testing.T) {
 		t.Fatalf("upload: %+v, %v", uploaded, err)
 	}
 	var output bytes.Buffer
-	count, err := client.Download(ctx, "chat", path, &output, int64(len(data)))
+	count, err := client.Download(ctx, "chat", path, &output)
 	if err != nil || count != uploaded.Bytes || !bytes.Equal(output.Bytes(), data) {
 		t.Fatalf("download: %d bytes %x, %v", count, output.Bytes(), err)
 	}
-	output.Reset()
-	count, err = client.Download(ctx, "chat", path, &output, 4)
-	if !errors.Is(err, ErrTooLarge) || count != 4 || output.Len() != 4 {
-		t.Fatalf("download with smaller limit: %d bytes, %v", count, err)
+}
+
+func TestLargeExecInput(t *testing.T) {
+	client := sandboxClient(t)
+	start, err := client.Exec(t.Context(), protocol.ExecRequest{
+		ChatID: "chat", CallID: "count", Cmd: "wc -c", YieldMs: 10,
+	})
+	if err != nil || !start.Running {
+		t.Fatalf("start: %+v, %v", start, err)
+	}
+	input := strings.Repeat("x", (4<<20)+1)
+	resp, err := client.ExecInput(t.Context(), protocol.ExecInputRequest{
+		ChatID: "chat", SessionID: start.SessionID, Input: input, CloseStdin: true, YieldMs: 90_000,
+	})
+	if err != nil || resp.Running || strings.TrimSpace(resp.Stdout) != strconv.Itoa(len(input)) {
+		t.Fatalf("count input: %+v, %v", resp, err)
+	}
+}
+
+type zeros struct{}
+
+func (zeros) Read(buf []byte) (int, error) {
+	clear(buf)
+	return len(buf), nil
+}
+
+func TestLargeFileRoundTrip(t *testing.T) {
+	client := sandboxClient(t)
+	const size = (100 << 20) + 1
+	src := io.NopCloser(io.LimitReader(zeros{}, size))
+	result, err := client.Upload(t.Context(), "chat", "file", src)
+	if err != nil || result.Bytes != size {
+		t.Fatalf("upload: %+v, %v", result, err)
+	}
+	count, err := client.Download(t.Context(), "chat", "file", io.Discard)
+	if err != nil || count != size {
+		t.Fatalf("download: %d bytes, %v", count, err)
+	}
+}
+
+func TestUploadRejectedBeforeSourceIsReady(t *testing.T) {
+	client := sandboxClient(t)
+	source, _ := eofOnClosePipe(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	_, err := client.Upload(ctx, "chat", "inbox", source)
+	var status *HTTPError
+	if !errors.As(err, &status) || status.StatusCode != http.StatusBadRequest {
+		t.Fatalf("upload to directory: got %v, want HTTP 400", err)
 	}
 }

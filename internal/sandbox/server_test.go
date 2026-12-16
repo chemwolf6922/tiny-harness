@@ -22,10 +22,10 @@ import (
 	"github.com/chemwolf6922/tiny-harness/internal/protocol"
 )
 
-func newTestServer(t *testing.T, runnerOpts []RunnerOption, serverOpts ...ServerOption) (*Workspace, *Runner, *Server) {
+func newTestServer(t *testing.T, serverOpts ...ServerOption) (*Workspace, *Runner, *Server) {
 	t.Helper()
 	ws := newTestWorkspace(t)
-	runner, err := NewRunner(ws, runnerOpts...)
+	runner, err := NewRunner(ws)
 	if err != nil {
 		t.Fatalf("NewRunner: %v", err)
 	}
@@ -70,7 +70,7 @@ func TestServerSelfOriginRejection(t *testing.T) {
 		netip.MustParseAddr("172.18.0.2"),
 		netip.MustParseAddr("fd00::2"),
 	}
-	_, _, srv := newTestServer(t, nil, WithLocalAddrsFunc(func() ([]netip.Addr, error) {
+	_, _, srv := newTestServer(t, WithLocalAddrsFunc(func() ([]netip.Addr, error) {
 		return fakeLocal, nil
 	}))
 
@@ -153,9 +153,10 @@ func TestServerSelfOriginRejection(t *testing.T) {
 	}
 
 	// If local interface enumeration fails, server fails closed with 500.
-	_, _, failSrv := newTestServer(t, nil, WithLocalAddrsFunc(func() ([]netip.Addr, error) {
+	_, _, failSrv := newTestServer(t, WithLocalAddrsFunc(func() ([]netip.Addr, error) {
 		return nil, errors.New("netlink unavailable")
 	}))
+
 	req2 := httptest.NewRequest(http.MethodPost, "/v1/exec", strings.NewReader(execBody))
 	req2.RemoteAddr = "172.18.0.3:49999"
 	rec2 := httptest.NewRecorder()
@@ -166,7 +167,7 @@ func TestServerSelfOriginRejection(t *testing.T) {
 }
 
 func TestServerAllowSelfForLocalDev(t *testing.T) {
-	_, _, srv := newTestServer(t, nil, WithAllowSelf(true))
+	_, _, srv := newTestServer(t, WithAllowSelf(true))
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
 
@@ -243,7 +244,7 @@ func TestServerAllowSelfForLocalDev(t *testing.T) {
 }
 
 func TestServerMethodsRoutesAndJSONValidation(t *testing.T) {
-	_, _, srv := newTestServer(t, nil, WithAllowSelf(true))
+	_, _, srv := newTestServer(t, WithAllowSelf(true))
 
 	// Method checks.
 	methodTests := []struct {
@@ -312,52 +313,8 @@ func TestServerMethodsRoutesAndJSONValidation(t *testing.T) {
 	}
 }
 
-func TestServerJSONBodySizeBoundary(t *testing.T) {
-	_, _, srv := newTestServer(t, nil, WithAllowSelf(true))
-	srv.maxJSONBodyBytes = 128
-
-	// Craft payload of exact length 128 bytes.
-	prefix := `{"chat_id":"c1","call_id":"k1","cmd":"printf `
-	suffix := `"}`
-	padLen := 128 - len(prefix) - len(suffix)
-	exact := prefix + strings.Repeat("a", padLen) + suffix
-	if len(exact) != 128 {
-		t.Fatalf("len(exact) = %d, want 128", len(exact))
-	}
-
-	// Exact limit passes (even when ContentLength is unknown/-1).
-	reqExact := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/v1/exec", io.NopCloser(strings.NewReader(exact)))
-	reqExact.Header.Set("Content-Type", "application/json")
-	reqExact.ContentLength = -1
-	recExact := httptest.NewRecorder()
-	srv.ServeHTTP(recExact, reqExact)
-	if recExact.Code != http.StatusOK {
-		t.Fatalf("exact JSON limit status = %d, want 200 (body=%s)", recExact.Code, recExact.Body.String())
-	}
-
-	// Limit + 1 with explicit Content-Length -> 413.
-	over := prefix + strings.Repeat("a", padLen+1) + suffix
-	reqOverCL := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/v1/exec", strings.NewReader(over))
-	reqOverCL.Header.Set("Content-Type", "application/json")
-	recOverCL := httptest.NewRecorder()
-	srv.ServeHTTP(recOverCL, reqOverCL)
-	if recOverCL.Code != http.StatusRequestEntityTooLarge {
-		t.Errorf("over JSON limit (known CL) status = %d, want 413", recOverCL.Code)
-	}
-
-	// Limit + 1 with unknown Content-Length (-1) -> 413 via limit+1 probe.
-	reqOverChunked := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/v1/exec", io.NopCloser(strings.NewReader(over)))
-	reqOverChunked.Header.Set("Content-Type", "application/json")
-	reqOverChunked.ContentLength = -1
-	recOverChunked := httptest.NewRecorder()
-	srv.ServeHTTP(recOverChunked, reqOverChunked)
-	if recOverChunked.Code != http.StatusRequestEntityTooLarge {
-		t.Errorf("over JSON limit (unknown CL) status = %d, want 413", recOverChunked.Code)
-	}
-}
-
 func TestServerExecOneShotInteractiveAndErrors(t *testing.T) {
-	_, runner, srv := newTestServer(t, []RunnerOption{WithMaxSessions(1)}, WithAllowSelf(true))
+	_, runner, srv := newTestServer(t, WithAllowSelf(true))
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
 
@@ -396,7 +353,7 @@ func TestServerExecOneShotInteractiveAndErrors(t *testing.T) {
 		t.Errorf("unexpected ExecResponse: %+v", er)
 	}
 
-	// Interactive session: launch -> input -> cross-chat 404 -> session cap 429 -> kill.
+	// Interactive session: launch -> cross-chat 404 -> input -> kill.
 	resp, body = postJSON("/v1/exec", protocol.ExecRequest{
 		ChatID:  "c1",
 		CallID:  "sess1",
@@ -412,20 +369,6 @@ func TestServerExecOneShotInteractiveAndErrors(t *testing.T) {
 	}
 	if !live.Running || live.SessionID == "" || live.ExitCode != nil {
 		t.Fatalf("expected running session, got %+v", live)
-	}
-
-	// Second interactive session hits WithMaxSessions(1) -> 429.
-	resp, body = postJSON("/v1/exec", protocol.ExecRequest{
-		ChatID:  "c1",
-		CallID:  "sess2",
-		Cmd:     "sleep 10",
-		YieldMs: 100,
-	})
-	if resp.StatusCode != http.StatusTooManyRequests {
-		t.Errorf("session cap status = %d, want 429 (body=%s)", resp.StatusCode, string(body))
-	}
-	if decodeErrorResp(t, body).Code != "too_many_sessions" {
-		t.Errorf("session cap code = %q, want too_many_sessions", decodeErrorResp(t, body).Code)
 	}
 
 	// Cross-chat access -> 404.
@@ -501,10 +444,10 @@ func (writer failedHandoffWriter) Write(data []byte) (int, error) {
 
 func (writer failedHandoffWriter) FlushError() error { return io.ErrClosedPipe }
 
-func TestServerFailedSessionHandoffReleasesSlot(t *testing.T) {
+func TestServerFailedSessionHandoffRemovesSession(t *testing.T) {
 	for _, buffered := range []bool{false, true} {
 		t.Run(fmt.Sprintf("buffered=%t", buffered), func(t *testing.T) {
-			_, runner, srv := newTestServer(t, []RunnerOption{WithMaxSessions(1)}, WithAllowSelf(true))
+			_, runner, srv := newTestServer(t, WithAllowSelf(true))
 			body := strings.NewReader(`{"chat_id":"c1","call_id":"start","cmd":"cat","yield_ms":10}`)
 			req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/v1/exec", body)
 			req.Header.Set("Content-Type", "application/json")
@@ -513,18 +456,17 @@ func TestServerFailedSessionHandoffReleasesSlot(t *testing.T) {
 			if writer.Code != http.StatusOK {
 				t.Fatalf("initial exec status = %d", writer.Code)
 			}
-			resp, err := runner.Exec(t.Context(), protocol.ExecRequest{
-				ChatID: "c1", CallID: "after", Cmd: "echo ok", YieldMs: 1000,
-			})
-			if err != nil || resp.Stdout != "ok\n" {
-				t.Fatalf("exec after failed handoff: resp=%+v err=%v", resp, err)
+			runner.mu.Lock()
+			defer runner.mu.Unlock()
+			if len(runner.sessions) != 0 {
+				t.Fatal("failed handoff left a session behind")
 			}
 		})
 	}
 }
 
 func TestServerExecDisconnectKillsProcessGroup(t *testing.T) {
-	ws, _, srv := newTestServer(t, nil, WithAllowSelf(true))
+	ws, _, srv := newTestServer(t, WithAllowSelf(true))
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
 
@@ -567,7 +509,7 @@ func TestServerExecDisconnectKillsProcessGroup(t *testing.T) {
 }
 
 func TestServerCanceledContextReturns503(t *testing.T) {
-	_, _, srv := newTestServer(t, nil, WithAllowSelf(true))
+	_, _, srv := newTestServer(t, WithAllowSelf(true))
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
@@ -585,7 +527,7 @@ func TestServerCanceledContextReturns503(t *testing.T) {
 }
 
 func TestServerSessionControlUnaffectedByMutatedChatDirs(t *testing.T) {
-	_, _, srv := newTestServer(t, nil, WithAllowSelf(true))
+	_, _, srv := newTestServer(t, WithAllowSelf(true))
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
 
@@ -660,10 +602,8 @@ func TestServerSessionControlUnaffectedByMutatedChatDirs(t *testing.T) {
 	}
 }
 
-func TestServerFilesUploadDownloadAndBoundaries(t *testing.T) {
-	ws, _, srv := newTestServer(t, nil, WithAllowSelf(true))
-	srv.maxUploadBytes = 16
-	srv.maxDownloadBytes = 16
+func TestServerFilesUploadDownloadAndValidation(t *testing.T) {
+	ws, _, srv := newTestServer(t, WithAllowSelf(true))
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
 
@@ -728,7 +668,7 @@ func TestServerFilesUploadDownloadAndBoundaries(t *testing.T) {
 		t.Errorf("GET empty = (%d, len=%d)", getEmpty.StatusCode, len(emptyData))
 	}
 
-	// Exact upload limit (16 bytes) succeeds (chunked / unknown Content-Length).
+	// Chunked upload with unknown Content-Length.
 	exactPayload := bytes.Repeat([]byte{0xAB}, 16)
 	req16, _ := http.NewRequest(http.MethodPut, ts.URL+"/v1/files?chat_id=c1&path=inbox/exact.bin", io.NopCloser(bytes.NewReader(exactPayload)))
 	req16.ContentLength = -1
@@ -743,32 +683,6 @@ func TestServerFilesUploadDownloadAndBoundaries(t *testing.T) {
 		t.Fatalf("PUT 16B = (%d, %+v)", resp16.StatusCode, up16)
 	}
 
-	// Upload limit + 1 (17 bytes) with chunked encoding -> 413 and preserves existing file.
-	overPayload := bytes.Repeat([]byte{0xCD}, 17)
-	req17, _ := http.NewRequest(http.MethodPut, ts.URL+"/v1/files?chat_id=c1&path=inbox/exact.bin", io.NopCloser(bytes.NewReader(overPayload)))
-	req17.ContentLength = -1
-	resp17, err := http.DefaultClient.Do(req17)
-	if err != nil {
-		t.Fatalf("PUT 17B: %v", err)
-	}
-	body17, _ := io.ReadAll(resp17.Body)
-	resp17.Body.Close()
-	if resp17.StatusCode != http.StatusRequestEntityTooLarge {
-		t.Errorf("PUT 17B (chunked) status = %d, want 413 (body=%s)", resp17.StatusCode, string(body17))
-	}
-
-	// Upload limit + 1 with known Content-Length -> fast 413.
-	req17CL, _ := http.NewRequest(http.MethodPut, ts.URL+"/v1/files?chat_id=c1&path=inbox/exact.bin", bytes.NewReader(overPayload))
-	resp17CL, err := http.DefaultClient.Do(req17CL)
-	if err != nil {
-		t.Fatalf("PUT 17B CL: %v", err)
-	}
-	resp17CL.Body.Close()
-	if resp17CL.StatusCode != http.StatusRequestEntityTooLarge {
-		t.Errorf("PUT 17B (known CL) status = %d, want 413", resp17CL.StatusCode)
-	}
-
-	// Download exact 16B file succeeds and confirms existing content was untouched by failed 413 overwrites.
 	get16, err := http.Get(ts.URL + "/v1/files?chat_id=c1&path=inbox/exact.bin")
 	if err != nil {
 		t.Fatalf("GET 16B: %v", err)
@@ -780,21 +694,6 @@ func TestServerFilesUploadDownloadAndBoundaries(t *testing.T) {
 	}
 	if ct := get16.Header.Get("Content-Type"); ct != "application/octet-stream" {
 		t.Errorf("Content-Type = %q, want application/octet-stream", ct)
-	}
-
-	// Download limit + 1 (17 bytes on disk) -> 413.
-	bigPath := filepath.Join(ws.RootDir(), "chats", "c1", "outbox", "big.bin")
-	if err := os.WriteFile(bigPath, overPayload, 0o644); err != nil {
-		t.Fatalf("write big.bin: %v", err)
-	}
-	getBig, err := http.Get(ts.URL + "/v1/files?chat_id=c1&path=outbox/big.bin")
-	if err != nil {
-		t.Fatalf("GET 17B: %v", err)
-	}
-	bigErrBody, _ := io.ReadAll(getBig.Body)
-	getBig.Body.Close()
-	if getBig.StatusCode != http.StatusRequestEntityTooLarge {
-		t.Errorf("GET 17B status = %d, want 413 (body=%s)", getBig.StatusCode, string(bigErrBody))
 	}
 
 	// Non-regular target (directory) -> 400 not_regular_file.
@@ -828,7 +727,7 @@ func TestServerFilesUploadDownloadAndBoundaries(t *testing.T) {
 }
 
 func TestServerExecInputWriteTimeoutReturns504(t *testing.T) {
-	_, _, srv := newTestServer(t, nil, WithAllowSelf(true))
+	_, _, srv := newTestServer(t, WithAllowSelf(true))
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
 
@@ -881,8 +780,7 @@ func TestServerExecInputWriteTimeoutReturns504(t *testing.T) {
 func TestServerFileDownloadAbortsOnConcurrentGrowth(t *testing.T) {
 	for _, size := range []int64{64, 64 << 10} {
 		t.Run(fmt.Sprintf("size_%d", size), func(t *testing.T) {
-			ws, _, srv := newTestServer(t, nil, WithAllowSelf(true))
-			srv.maxDownloadBytes = size
+			ws, _, srv := newTestServer(t, WithAllowSelf(true))
 			if err := ws.EnsureChatDirs("c1"); err != nil {
 				t.Fatalf("EnsureChatDirs: %v", err)
 			}
@@ -891,8 +789,7 @@ func TestServerFileDownloadAbortsOnConcurrentGrowth(t *testing.T) {
 				t.Fatalf("WriteFile: %v", err)
 			}
 
-			// Simulate concurrent file growth past maxDownloadBytes after OpenFileForRead
-			// validated the initial size.
+			// Simulate growth between opening the file and streaming its contents.
 			srv.onAfterOpenRead = func() {
 				f, err := os.OpenFile(target, os.O_WRONLY|os.O_APPEND, 0)
 				if err == nil {
@@ -913,15 +810,15 @@ func TestServerFileDownloadAbortsOnConcurrentGrowth(t *testing.T) {
 
 			_, readErr := io.ReadAll(resp.Body)
 			if readErr == nil {
-				t.Fatalf("expected aborted stream error when file grew past maxDownloadBytes, got nil (status=%d)", resp.StatusCode)
+				t.Fatalf("expected aborted stream when file grew, got nil (status=%d)", resp.StatusCode)
 			}
 		})
 	}
 }
 
 func TestServerCanceledUploadPreservesDestination(t *testing.T) {
-	ws, _, srv := newTestServer(t, nil, WithAllowSelf(true))
-	path, _, err := ws.WriteFileAtomic("c1", "inbox/doc", strings.NewReader("original"), 0)
+	ws, _, srv := newTestServer(t, WithAllowSelf(true))
+	path, _, err := ws.WriteFileAtomic(t.Context(), "c1", "inbox/doc", strings.NewReader("original"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -943,7 +840,25 @@ func TestServerCanceledUploadPreservesDestination(t *testing.T) {
 }
 
 func TestServerBodyReadTimeoutReturns408(t *testing.T) {
-	ws, _, srv := newTestServer(t, nil, WithAllowSelf(true))
+	ws, _, srv := newTestServer(t, WithAllowSelf(true))
+
+	t.Run("timeout_with_last_bytes", func(t *testing.T) {
+		data := strings.NewReader(`{"chat_id":"c1","call_id":"k1","cmd":"true"}`)
+		body := readerFunc(func(p []byte) (int, error) {
+			n, err := data.Read(p)
+			if n > 0 && data.Len() == 0 {
+				return n, os.ErrDeadlineExceeded
+			}
+			return n, err
+		})
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/v1/exec", body)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusRequestTimeout {
+			t.Fatalf("valid JSON with read timeout returned %d, want 408", rec.Code)
+		}
+	})
 
 	for _, cancelCtx := range []bool{false, true} {
 		name := "active_ctx"
@@ -1001,7 +916,7 @@ func TestServerBodyReadTimeoutReturns408(t *testing.T) {
 }
 
 func TestServerExecOptionalTimeout(t *testing.T) {
-	_, _, srv := newTestServer(t, nil, WithAllowSelf(true))
+	_, _, srv := newTestServer(t, WithAllowSelf(true))
 
 	// Omitted timeout_sec (default: no timeout) succeeds.
 	reqDefault := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/v1/exec", strings.NewReader(`{"chat_id":"c1","call_id":"to_none","cmd":"printf ok"}`))

@@ -46,8 +46,6 @@ var (
 	ErrNotFound = errors.New("not found")
 	// ErrNotRegularFile indicates the target is a directory, FIFO, socket, device, or other non-regular file.
 	ErrNotRegularFile = errors.New("not a regular file")
-	// ErrTooLarge indicates a transfer exceeded its byte ceiling.
-	ErrTooLarge = errors.New("size limit exceeded")
 )
 
 // Workspace provides symlink-safe, kernel-confined access to Container B's
@@ -219,31 +217,28 @@ func (w *Workspace) OpenDirPinned(chatID, rawDir string) (*os.File, error) {
 	return f, nil
 }
 
-// FileHandle wraps an open regular file for bounded streaming out of the
-// workspace. MaxBytes holds the effective byte ceiling clamped to
-// protocol.MaxFileDownloadBytes.
+// FileHandle pins a regular file and its size at the start of a download.
 type FileHandle struct {
-	File     *os.File
-	Path     string
-	Size     int64
-	MaxBytes int64
+	*os.File
+	Path string
+	Size int64
 }
 
-// Close closes the underlying file descriptor.
-func (h *FileHandle) Close() error {
-	if h == nil || h.File == nil {
-		return nil
-	}
-	return h.File.Close()
-}
-
-// CopyTo streams the file contents to dst enforcing strict limit + 1 overflow
-// detection against h.MaxBytes (protecting against concurrent file growth).
+// CopyTo avoids chasing an appending writer and reports a changed file
+// rather than returning a partial stream as a successful download.
 func (h *FileHandle) CopyTo(dst io.Writer) (int64, error) {
-	return CopyBounded(dst, h.File, h.MaxBytes)
+	n, err := io.CopyN(dst, h.File, h.Size)
+	if err != nil {
+		return n, err
+	}
+	info, err := h.Stat()
+	if err == nil && info.Size() != h.Size {
+		err = errors.New("file size changed during download")
+	}
+	return n, err
 }
 
-// WriteFileAtomic streams up to maxBytes from r into an unnamed O_TMPFILE inode
+// WriteFileAtomic streams r into an unnamed O_TMPFILE inode
 // inside a descriptor-pinned parent os.Root (falling back to a named staging
 // file only if the filesystem does not support O_TMPFILE), calls Sync(), and
 // atomically commits it to the target path. New files are linked directly from
@@ -256,30 +251,14 @@ func (h *FileHandle) CopyTo(dst io.Writer) (int64, error) {
 // Linux has no atomic linkat-replace primitive for O_TMPFILE, so overwrites and
 // non-O_TMPFILE filesystems stage in the pinned parent os.Root and commit via
 // os.Root.Rename, which guarantees workspace confinement (never following
-// symlinks at source or destination) and crash/overflow atomicity.
-//
-// Limits: maxBytes < 0 returns ErrTooLarge; maxBytes == 0 uses
-// protocol.MaxFileUploadBytes; values above protocol.MaxFileUploadBytes are
-// clamped to protocol.MaxFileUploadBytes. Existing symlinks and non-regular
-// targets (directories, FIFOs, sockets, devices) are rejected.
-func (w *Workspace) WriteFileAtomic(chatID, rawPath string, r io.Reader, maxBytes int64) (string, int64, error) {
-	return w.writeFileAtomic(context.Background(), chatID, rawPath, r, maxBytes)
-}
-
-func (w *Workspace) writeFileAtomic(ctx context.Context, chatID, rawPath string, r io.Reader, maxBytes int64) (string, int64, error) {
+// symlinks at source or destination) and atomic replacement.
+func (w *Workspace) WriteFileAtomic(ctx context.Context, chatID, rawPath string, r io.Reader) (string, int64, error) {
 	if err := w.EnsureChatDirs(chatID); err != nil {
 		return "", 0, err
 	}
 	rel, err := w.resolveFilePath(chatID, rawPath)
 	if err != nil {
 		return "", 0, err
-	}
-
-	if maxBytes < 0 {
-		return "", 0, fmt.Errorf("%w: negative upload limit", ErrTooLarge)
-	}
-	if maxBytes == 0 || maxBytes > protocol.MaxFileUploadBytes {
-		maxBytes = protocol.MaxFileUploadBytes
 	}
 
 	parent := path.Dir(rel)
@@ -309,7 +288,7 @@ func (w *Workspace) writeFileAtomic(ctx context.Context, chatID, rawPath string,
 	if err != nil {
 		return "", 0, err
 	}
-	written, err := tmp.upload(ctx, base, r, maxBytes)
+	written, err := tmp.upload(ctx, base, r)
 	if err != nil {
 		return "", 0, err
 	}
@@ -363,8 +342,11 @@ func openStagedFile(root *os.Root) (*stagedFile, error) {
 	return openNamedStagedFile(root, dir)
 }
 
-func (tmp *stagedFile) copyAndSync(src io.Reader, limit int64) (int64, error) {
-	written, err := CopyBounded(tmp.file, src, limit)
+func (tmp *stagedFile) copyAndSync(src io.Reader) (int64, error) {
+	if src == nil {
+		src = strings.NewReader("")
+	}
+	written, err := io.Copy(tmp.file, src)
 	if err != nil {
 		return 0, err
 	}
@@ -399,9 +381,9 @@ func (tmp *stagedFile) finish(result *error) {
 	_ = tmp.dir.Close()
 }
 
-func (tmp *stagedFile) upload(ctx context.Context, base string, src io.Reader, limit int64) (written int64, err error) {
+func (tmp *stagedFile) upload(ctx context.Context, base string, src io.Reader) (written int64, err error) {
 	defer tmp.finish(&err)
-	written, err = tmp.copyAndSync(src, limit)
+	written, err = tmp.copyAndSync(src)
 	if err != nil {
 		return 0, err
 	}
@@ -440,27 +422,16 @@ func (tmp *stagedFile) upload(ctx context.Context, base string, src io.Reader, l
 // OpenFileForRead opens a regular file inside the workspace for streaming back
 // to Container A. It pins the target inode via a metadata-only Linux O_PATH
 // descriptor inside os.Root (following only safe in-workspace relative symlinks),
-// validates regular-file mode and size on that pinned descriptor before opening
+// validates regular-file mode on that pinned descriptor before opening
 // the exact validated inode through /proc/self/fd/<fd> so device-open side
 // effects and FIFO blocks cannot occur even under concurrent pathname swaps.
-//
-// Limits: maxBytes < 0 returns ErrTooLarge; maxBytes == 0 uses
-// protocol.MaxFileDownloadBytes; values above protocol.MaxFileDownloadBytes are
-// clamped to protocol.MaxFileDownloadBytes.
-func (w *Workspace) OpenFileForRead(chatID, rawPath string, maxBytes int64) (*FileHandle, error) {
+func (w *Workspace) OpenFileForRead(chatID, rawPath string) (*FileHandle, error) {
 	if err := w.EnsureChatDirs(chatID); err != nil {
 		return nil, err
 	}
 	rel, err := w.resolveFilePath(chatID, rawPath)
 	if err != nil {
 		return nil, err
-	}
-
-	if maxBytes < 0 {
-		return nil, fmt.Errorf("%w: negative download limit", ErrTooLarge)
-	}
-	if maxBytes == 0 || maxBytes > protocol.MaxFileDownloadBytes {
-		maxBytes = protocol.MaxFileDownloadBytes
 	}
 
 	cur := rel
@@ -503,10 +474,6 @@ func (w *Workspace) OpenFileForRead(chatID, rawPath string, maxBytes int64) (*Fi
 			_ = pf.Close()
 			return nil, fmt.Errorf("%w: mode %s", ErrNotRegularFile, fi.Mode().Type())
 		}
-		if fi.Size() > maxBytes {
-			_ = pf.Close()
-			return nil, fmt.Errorf("%w: file size %d exceeds %d bytes", ErrTooLarge, fi.Size(), maxBytes)
-		}
 
 		// Open the exact validated inode via /proc/self/fd/<fd> while pf remains open.
 		procPath := fmt.Sprintf("/proc/self/fd/%d", pf.Fd())
@@ -517,25 +484,7 @@ func (w *Workspace) OpenFileForRead(chatID, rawPath string, maxBytes int64) (*Fi
 			return nil, mapRootError(openErr)
 		}
 
-		openInfo, statErr := f.Stat()
-		if statErr != nil {
-			_ = f.Close()
-			return nil, mapRootError(statErr)
-		}
-		if !openInfo.Mode().IsRegular() {
-			_ = f.Close()
-			return nil, fmt.Errorf("%w: mode %s", ErrNotRegularFile, openInfo.Mode().Type())
-		}
-		if openInfo.Size() > maxBytes {
-			_ = f.Close()
-			return nil, fmt.Errorf("%w: file size %d exceeds %d bytes", ErrTooLarge, openInfo.Size(), maxBytes)
-		}
-		return &FileHandle{
-			File:     f,
-			Path:     rel,
-			Size:     openInfo.Size(),
-			MaxBytes: maxBytes,
-		}, nil
+		return &FileHandle{File: f, Path: rel, Size: fi.Size()}, nil
 	}
 
 	return nil, fmt.Errorf("%w: too many levels of symbolic links", ErrInvalidPath)
@@ -582,17 +531,10 @@ func (w *Workspace) CreateSpoolFile(chatID, callID string) (*os.File, string, er
 // SeedFileIfMissing atomically creates a top-level file in the workspace root
 // (such as AGENTS.md) from r if no entry currently exists at name. Existing
 // files, directories, and symlinks are never overwritten or followed.
-func (w *Workspace) SeedFileIfMissing(name string, r io.Reader, maxBytes int64) (bool, error) {
+func (w *Workspace) SeedFileIfMissing(name string, r io.Reader) (bool, error) {
 	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\x00") {
 		return false, fmt.Errorf("%w: invalid top-level filename", ErrInvalidPath)
 	}
-	if maxBytes < 0 {
-		return false, fmt.Errorf("%w: negative seed limit", ErrTooLarge)
-	}
-	if maxBytes == 0 || maxBytes > protocol.MaxFileUploadBytes {
-		maxBytes = protocol.MaxFileUploadBytes
-	}
-
 	if _, err := w.root.Lstat(name); err == nil {
 		return false, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -603,12 +545,12 @@ func (w *Workspace) SeedFileIfMissing(name string, r io.Reader, maxBytes int64) 
 	if err != nil {
 		return false, err
 	}
-	return tmp.seed(name, r, maxBytes)
+	return tmp.seed(name, r)
 }
 
-func (tmp *stagedFile) seed(name string, src io.Reader, limit int64) (created bool, err error) {
+func (tmp *stagedFile) seed(name string, src io.Reader) (created bool, err error) {
 	defer tmp.finish(&err)
-	if _, err := tmp.copyAndSync(src, limit); err != nil {
+	if _, err := tmp.copyAndSync(src); err != nil {
 		return false, err
 	}
 	if err := linkFDIntoDir(tmp.file, tmp.dir, name); err != nil {
@@ -654,33 +596,6 @@ func blocksToFreeMB(bavail uint64, unitSize int64) int64 {
 		return math.MaxInt64
 	}
 	return int64(freeMB)
-}
-
-// CopyBounded copies from src to dst up to maxBytes and probes 1 additional
-// byte (strict limit + 1 detection). It writes at most maxBytes to dst and
-// returns ErrTooLarge if src contains more than maxBytes.
-func CopyBounded(dst io.Writer, src io.Reader, maxBytes int64) (int64, error) {
-	if maxBytes < 0 {
-		return 0, fmt.Errorf("%w: negative byte limit", ErrTooLarge)
-	}
-	if src == nil {
-		return 0, nil
-	}
-
-	n, err := io.Copy(dst, io.LimitReader(src, maxBytes))
-	if err != nil {
-		return n, err
-	}
-	if n == maxBytes {
-		extra, extraErr := io.Copy(io.Discard, io.LimitReader(src, 1))
-		if extra > 0 {
-			return n, fmt.Errorf("%w: exceeds %d bytes", ErrTooLarge, maxBytes)
-		}
-		if extraErr != nil {
-			return n, extraErr
-		}
-	}
-	return n, nil
 }
 
 func openNamedStagedFile(root *os.Root, dir *os.File) (*stagedFile, error) {

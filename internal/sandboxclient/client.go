@@ -3,8 +3,10 @@ package sandboxclient
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -12,7 +14,6 @@ import (
 	"net/http"
 	"net/url"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/chemwolf6922/tiny-harness/internal/protocol"
@@ -39,53 +40,34 @@ func (err *HTTPError) Is(target error) bool {
 }
 
 type Client struct {
-	baseURL string
-	http    *http.Client
+	baseURL   string
+	transport *http.Transport
 }
 
-// New returns a reusable, direct client for Container B. Callers control
-// operation deadlines via context, including for long-running commands.
+// New returns a reusable, direct client for Container B. RoundTrip sends a
+// single request without following redirects. Callers set operation deadlines.
 func New() *Client {
-	return newClient(protocol.DefaultSandboxURL, nil)
-}
-
-func newClient(baseURL string, closeSource func()) *Client {
 	dialer := &net.Dialer{Timeout: 10 * time.Second}
-	transport := &http.Transport{
-		DialContext:            dialer.DialContext,
-		IdleConnTimeout:        90 * time.Second,
-		MaxResponseHeaderBytes: 64 << 10,
-		DisableCompression:     true,
-	}
-	if closeSource != nil {
-		transport.DisableKeepAlives = true
-		transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-			conn, err := dialer.DialContext(ctx, network, addr)
-			if err != nil {
-				return nil, err
-			}
-			return &uploadConn{Conn: conn, closeSource: closeSource}, nil
-		}
-	}
 	return &Client{
-		baseURL: baseURL,
-		http: &http.Client{
-			Transport: transport,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
+		baseURL: protocol.DefaultSandboxURL,
+		transport: &http.Transport{
+			DialContext:            dialer.DialContext,
+			IdleConnTimeout:        90 * time.Second,
+			MaxResponseHeaderBytes: 64 << 10,
+			DisableCompression:     true,
 		},
 	}
 }
 
 func (client *Client) Health(ctx context.Context) (*protocol.HealthResponse, error) {
-	return requestJSON[protocol.HealthResponse](ctx, client, http.MethodGet, "/health", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, client.baseURL+"/health", nil)
+	if err != nil {
+		return nil, ErrInvalidRequest
+	}
+	return requestJSON[protocol.HealthResponse](client.transport, req)
 }
 
 func (client *Client) Exec(ctx context.Context, req protocol.ExecRequest) (*protocol.ExecResponse, error) {
-	if int64(len(req.Cmd))+int64(len(req.Cwd)) > protocol.MaxJSONBodyBytes {
-		return nil, ErrTooLarge
-	}
 	if err := protocol.ValidateCallID(req.CallID); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
 	}
@@ -97,9 +79,6 @@ func (client *Client) Exec(ctx context.Context, req protocol.ExecRequest) (*prot
 }
 
 func (client *Client) ExecInput(ctx context.Context, req protocol.ExecInputRequest) (*protocol.ExecResponse, error) {
-	if int64(len(req.Input)) > protocol.MaxJSONBodyBytes {
-		return nil, ErrTooLarge
-	}
 	if err := protocol.ValidateSessionID(req.SessionID); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
 	}
@@ -129,10 +108,12 @@ func (client *Client) postExec(ctx context.Context, path, chatID string, payload
 	if err != nil {
 		return nil, ErrInvalidRequest
 	}
-	if int64(len(data)) > protocol.MaxJSONBodyBytes {
-		return nil, ErrTooLarge
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, client.baseURL+path, bytes.NewReader(data))
+	if err != nil {
+		return nil, ErrInvalidRequest
 	}
-	resp, err := requestJSON[protocol.ExecResponse](ctx, client, http.MethodPost, path, bytes.NewReader(data))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := requestJSON[protocol.ExecResponse](client.transport, req)
 	if err != nil {
 		return nil, err
 	}
@@ -146,55 +127,46 @@ func (client *Client) postExec(ctx context.Context, path, chatID string, payload
 	return resp, nil
 }
 
-func fileEndpoint(chatID, path string) (string, error) {
+func (client *Client) fileRequest(ctx context.Context, method, chatID, path string, body io.Reader) (*http.Request, error) {
 	if err := protocol.ValidateChatID(chatID); err != nil {
-		return "", fmt.Errorf("%w: %v", ErrInvalidRequest, err)
+		return nil, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
 	}
 	if path == "" {
-		return "", ErrInvalidRequest
+		return nil, ErrInvalidRequest
 	}
 	query := url.Values{"chat_id": {chatID}, "path": {path}}
-	return "/v1/files?" + query.Encode(), nil
+	req, err := http.NewRequestWithContext(ctx, method, client.baseURL+"/v1/files?"+query.Encode(), body)
+	if err != nil {
+		return nil, ErrInvalidRequest
+	}
+	return req, nil
 }
 
-// On disconnect the HTTP/1 transport waits for its writer before returning
-// from Do. Give each PUT its own connection so closing it unblocks src.Read
-// even if the caller's context is still active.
-type uploadConn struct {
-	net.Conn
-	closeSource func()
-}
-
-func (conn *uploadConn) Close() error {
-	err := conn.Conn.Close()
-	go conn.closeSource()
-	return err
-}
-
-const (
-	uploadReading uint32 = iota
-	uploadComplete
-	uploadInterrupted
-)
-
-// Closing a blocked source can itself produce EOF. Only the first transition
-// out of uploadReading determines whether the transfer finished normally.
 type uploadBody struct {
-	reader io.ReadCloser
-	bytes  int64
-	state  atomic.Uint32
+	reader   io.ReadCloser
+	bytes    int64
+	once     sync.Once
+	complete bool
 }
 
-func (body *uploadBody) closeSource() {
-	body.state.CompareAndSwap(uploadReading, uploadInterrupted)
-	body.reader.Close()
+// Closing a blocked reader may itself produce EOF. Only a natural EOF
+// before the first close publishes the final byte count.
+func (body *uploadBody) finish(complete bool) {
+	body.once.Do(func() {
+		body.complete = complete
+		body.reader.Close()
+	})
 }
 
 func (body *uploadBody) Read(buf []byte) (int, error) {
 	count, err := body.reader.Read(buf)
 	body.bytes += int64(count)
 	if err == io.EOF {
-		body.state.CompareAndSwap(uploadReading, uploadComplete)
+		body.finish(true)
+		if !body.complete {
+			// Don't let HTTP terminate a partial upload with a clean final chunk.
+			return count, io.ErrClosedPipe
+		}
 	}
 	return count, err
 }
@@ -205,60 +177,70 @@ func (client *Client) Upload(ctx context.Context, chatID, path string, src io.Re
 	if src == nil {
 		return nil, ErrInvalidRequest
 	}
-	body := &uploadBody{reader: http.MaxBytesReader(nil, src, protocol.MaxFileUploadBytes)}
-	closeSource := sync.OnceFunc(body.closeSource)
-	defer closeSource()
-	endpoint, err := fileEndpoint(chatID, path)
+	body := &uploadBody{reader: src}
+	result, err := client.putFile(ctx, chatID, path, body)
+	body.finish(false)
 	if err != nil {
 		return nil, err
 	}
-	upload := newClient(client.baseURL, closeSource)
-	result, err := requestJSON[protocol.FileUploadResponse](ctx, upload, http.MethodPut, endpoint, body)
-	if err != nil {
-		return nil, err
-	}
-	if body.state.Load() != uploadComplete || result.Bytes != body.bytes || result.Path == "" {
+	if !body.complete || result.Bytes != body.bytes || result.Path == "" {
 		return nil, ErrInvalidResponse
 	}
 	return result, nil
 }
 
-// Download streams at most maxBytes, capped at the protocol ceiling. The
-// caller must discard partial output on any error, including ErrTooLarge.
-func (client *Client) Download(ctx context.Context, chatID, path string, dst io.Writer, maxBytes int64) (int64, error) {
-	if dst == nil || maxBytes < 0 {
+func (client *Client) putFile(ctx context.Context, chatID, path string, body *uploadBody) (*protocol.FileUploadResponse, error) {
+	req, err := client.fileRequest(ctx, http.MethodPut, chatID, path, body)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/octet-stream")
+	// Let the server reject a path without draining a still-blocked source.
+	req.Close = true
+
+	// HTTP/1 waits for its writer on disconnect. Unblock a stalled source
+	// on that specific connection even if the caller's context is still live.
+	conn, err := client.transport.NewClientConn(ctx, req.URL.Scheme, req.URL.Host)
+	if err != nil {
+		return nil, cmp.Or(ctx.Err(), ErrTransport)
+	}
+	defer conn.Close()
+	// Local cancellation can block the transport before its state hook runs.
+	stop := context.AfterFunc(ctx, func() { body.finish(false) })
+	defer stop()
+	conn.SetStateHook(func(conn *http.ClientConn) {
+		if conn.Err() != nil {
+			body.finish(false)
+		}
+	})
+	return requestJSON[protocol.FileUploadResponse](conn, req)
+}
+
+// Download streams the file to dst. Discard partial output on any error.
+func (client *Client) Download(ctx context.Context, chatID, path string, dst io.Writer) (int64, error) {
+	if dst == nil {
 		return 0, ErrInvalidRequest
 	}
-	endpoint, err := fileEndpoint(chatID, path)
+	req, err := client.fileRequest(ctx, http.MethodGet, chatID, path, nil)
 	if err != nil {
 		return 0, err
 	}
-	response, err := client.request(ctx, http.MethodGet, endpoint, nil)
+	response, err := request(client.transport, req)
 	if err != nil {
 		return 0, err
 	}
 	defer response.Close()
-	count, err := io.Copy(dst, http.MaxBytesReader(nil, response, min(maxBytes, protocol.MaxFileDownloadBytes)))
+	count, err := io.Copy(dst, response)
 	if err != nil {
-		return count, transportError(ctx, err)
+		return count, cmp.Or(ctx.Err(), ErrTransport)
 	}
 	return count, nil
 }
 
-func (client *Client) request(ctx context.Context, method, path string, body io.Reader) (io.ReadCloser, error) {
-	req, err := http.NewRequestWithContext(ctx, method, client.baseURL+path, body)
+func request(transport http.RoundTripper, req *http.Request) (io.ReadCloser, error) {
+	resp, err := transport.RoundTrip(req)
 	if err != nil {
-		return nil, ErrInvalidRequest
-	}
-	switch method {
-	case http.MethodPost:
-		req.Header.Set("Content-Type", "application/json")
-	case http.MethodPut:
-		req.Header.Set("Content-Type", "application/octet-stream")
-	}
-	resp, err := client.http.Do(req)
-	if err != nil {
-		return nil, transportError(ctx, err)
+		return nil, cmp.Or(req.Context().Err(), ErrTransport)
 	}
 	if resp.StatusCode != http.StatusOK {
 		resp.Body.Close()
@@ -267,30 +249,23 @@ func (client *Client) request(ctx context.Context, method, path string, body io.
 	return resp.Body, nil
 }
 
-func requestJSON[Result any](ctx context.Context, client *Client, method, path string, body io.Reader) (*Result, error) {
-	response, err := client.request(ctx, method, path, body)
+func requestJSON[Result any](transport http.RoundTripper, req *http.Request) (*Result, error) {
+	response, err := request(transport, req)
 	if err != nil {
 		return nil, err
 	}
 	defer response.Close()
-	data, err := io.ReadAll(http.MaxBytesReader(nil, response, protocol.MaxJSONBodyBytes))
-	if err != nil {
-		return nil, transportError(ctx, err)
-	}
 	var result *Result
-	if err := json.Unmarshal(data, &result); err != nil || result == nil {
+	if err := jsonv2.UnmarshalRead(response, &result, json.DefaultOptionsV1()); err != nil {
+		switch err.(type) {
+		case *json.SyntaxError, *json.UnmarshalTypeError:
+			return nil, ErrInvalidResponse
+		default:
+			return nil, cmp.Or(req.Context().Err(), ErrTransport)
+		}
+	}
+	if result == nil {
 		return nil, ErrInvalidResponse
 	}
 	return result, nil
-}
-
-func transportError(ctx context.Context, cause error) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	var tooLarge *http.MaxBytesError
-	if errors.As(cause, &tooLarge) {
-		return ErrTooLarge
-	}
-	return ErrTransport
 }

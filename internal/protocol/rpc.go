@@ -23,16 +23,14 @@ const (
 	DefaultSandboxAddr = ":7331"
 	DefaultSandboxURL  = "http://sandbox:7331"
 
-	// Shared A<->B RPC limits (binary MiB for byte sizes).
-	MaxJSONBodyBytes     int64 = 4 << 20   // 4 MiB
-	MaxFileUploadBytes   int64 = 100 << 20 // 100 MiB (harness -> sandbox)
-	MaxFileDownloadBytes int64 = 50 << 20  // 50 MiB (sandbox -> harness)
-	DefaultExecYieldMs   int   = 5000
-	MaxExecYieldMs       int   = 60000
-	DefaultPTYRows       int   = 24
-	DefaultPTYCols       int   = 80
-	MaxInlineChars       int   = 16000
-	MaxSpoolBytes        int64 = 10 << 20 // 10 MiB
+	DefaultExecYieldMs = 5000
+	DefaultPTYRows     = 24
+	DefaultPTYCols     = 80
+
+	// Shell output shown to the model and saved in the workspace, respectively.
+	// Neither limits the size of a message or file sent through the RPC API.
+	MaxInlineChars       = 16000
+	MaxSpoolBytes  int64 = 10 << 20 // 10 MiB
 )
 
 var validIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
@@ -87,7 +85,7 @@ type HealthResponse struct {
 //     it caps total session lifetime from launch (including time between polls).
 //
 // TimeoutSec is optional: zero/omitted means no exec timeout, and no maximum
-// timeout ceiling is enforced. Zero values for Rows, Cols, YieldMs (in TTY mode),
+// timeout or yield ceiling is enforced. Zero values for Rows, Cols, YieldMs (in TTY mode),
 // MaxInlineChars, and MaxSpoolBytes use server defaults. PTY dimensions
 // (Rows/Cols) are launch-only.
 type ExecRequest struct {
@@ -114,7 +112,7 @@ type ExecRequest struct {
 //
 // If a yielded session exits between calls, sandboxd retains its unread output and
 // terminal status for (ChatID, SessionID) until reaped by the next /v1/exec/input
-// or /v1/exec/kill call (or post-exit retention expiry).
+// or /v1/exec/kill call (or 30 minutes after exit, whichever comes first).
 type ExecInputRequest struct {
 	ChatID         string `json:"chat_id"`
 	SessionID      string `json:"session_id"`

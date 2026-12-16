@@ -5,9 +5,8 @@
 package main
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"flag"
 	"fmt"
@@ -36,8 +35,6 @@ const (
 	defaultIdleTimeout        = 60 * time.Second
 	defaultShutdownTimeout    = 5 * time.Second
 	defaultMaxHeaderBytes     = 64 << 10
-	maxHealthResponseBytes    = 64 << 10
-	maxAgentsMDBytes          = 1 << 20
 )
 
 type daemonConfig struct {
@@ -253,7 +250,7 @@ func seedAgentsMD(ws *sandbox.Workspace, srcPath string) error {
 	}
 	defer f.Close()
 
-	_, err = ws.SeedFileIfMissing("AGENTS.md", f, maxAgentsMDBytes)
+	_, err = ws.SeedFileIfMissing("AGENTS.md", f)
 	return err
 }
 
@@ -301,17 +298,13 @@ func runHealthcheck(ctx context.Context, args []string, stderr io.Writer) error 
 	}
 	defer resp.Body.Close()
 
-	var body bytes.Buffer
-	if _, err := sandbox.CopyBounded(&body, resp.Body, maxHealthResponseBytes); err != nil {
-		return fmt.Errorf("read healthcheck body: %w", err)
-	}
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("unhealthy HTTP status %d", resp.StatusCode)
 	}
 
 	var hr protocol.HealthResponse
-	if err := json.Unmarshal(body.Bytes(), &hr); err != nil {
-		return fmt.Errorf("decode healthcheck response: %w", err)
+	if err := json.UnmarshalRead(resp.Body, &hr); err != nil {
+		return errors.New("cannot decode healthcheck response")
 	}
 	if !hr.OK {
 		return errors.New("sandboxd reported ok=false")

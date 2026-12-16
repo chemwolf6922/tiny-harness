@@ -16,8 +16,6 @@ import (
 	"syscall"
 	"testing"
 	"time"
-
-	"github.com/chemwolf6922/tiny-harness/internal/protocol"
 )
 
 func newTestWorkspace(t *testing.T) *Workspace {
@@ -161,7 +159,7 @@ func TestWriteFileAtomicAndOpenFileForRead(t *testing.T) {
 
 	// Upload relative file including nested dir creation.
 	payload := []byte("hello sandbox world")
-	rel, n, err := w.WriteFileAtomic("c1", "inbox/nested/greeting.txt", bytes.NewReader(payload), 1024)
+	rel, n, err := w.WriteFileAtomic(t.Context(), "c1", "inbox/nested/greeting.txt", bytes.NewReader(payload))
 	if err != nil {
 		t.Fatalf("WriteFileAtomic: %v", err)
 	}
@@ -169,15 +167,13 @@ func TestWriteFileAtomicAndOpenFileForRead(t *testing.T) {
 		t.Fatalf("WriteFileAtomic = (%q, %d), want (chats/c1/inbox/nested/greeting.txt, %d)", rel, n, len(payload))
 	}
 
-	// Read back via OpenFileForRead using exact size limit.
-	h, err := w.OpenFileForRead("c1", "inbox/nested/greeting.txt", int64(len(payload)))
+	h, err := w.OpenFileForRead("c1", "inbox/nested/greeting.txt")
 	if err != nil {
-		t.Fatalf("OpenFileForRead(exact limit): %v", err)
+		t.Fatalf("OpenFileForRead: %v", err)
 	}
 	defer h.Close()
-	if h.Size != int64(len(payload)) || h.Path != rel || h.MaxBytes != int64(len(payload)) {
-		t.Fatalf("OpenFileForRead = (size=%d, path=%q, max=%d), want (%d, %q, %d)",
-			h.Size, h.Path, h.MaxBytes, len(payload), rel, len(payload))
+	if h.Size != int64(len(payload)) || h.Path != rel {
+		t.Fatalf("OpenFileForRead = (size=%d, path=%q), want (%d, %q)", h.Size, h.Path, len(payload), rel)
 	}
 	var got bytes.Buffer
 	if _, err := h.CopyTo(&got); err != nil {
@@ -187,18 +183,8 @@ func TestWriteFileAtomicAndOpenFileForRead(t *testing.T) {
 		t.Errorf("read content = %q, want %q", got.Bytes(), payload)
 	}
 
-	// OpenFileForRead clamps maxBytes > protocol ceiling and enforces growth during streaming.
-	hClamped, err := w.OpenFileForRead("c1", "inbox/nested/greeting.txt", protocol.MaxFileDownloadBytes+1024)
-	if err != nil {
-		t.Fatalf("OpenFileForRead(clamped): %v", err)
-	}
-	if hClamped.MaxBytes != protocol.MaxFileDownloadBytes {
-		t.Errorf("hClamped.MaxBytes = %d, want %d", hClamped.MaxBytes, protocol.MaxFileDownloadBytes)
-	}
-	hClamped.Close()
-
-	// Concurrent file growth after OpenFileForRead triggers ErrTooLarge on CopyTo.
-	hGrow, err := w.OpenFileForRead("c1", "inbox/nested/greeting.txt", int64(len(payload)))
+	// A changing file must not be reported as a successful download.
+	hGrow, err := w.OpenFileForRead("c1", "inbox/nested/greeting.txt")
 	if err != nil {
 		t.Fatalf("OpenFileForRead(grow test): %v", err)
 	}
@@ -212,66 +198,40 @@ func TestWriteFileAtomicAndOpenFileForRead(t *testing.T) {
 		t.Fatalf("append byte: %v", err)
 	}
 	diskFile.Close()
-	if _, err := hGrow.CopyTo(io.Discard); !errors.Is(err, ErrTooLarge) {
-		t.Errorf("FileHandle.CopyTo after concurrent growth err = %v, want ErrTooLarge", err)
-	}
-
-	// Negative limits are rejected consistently across WriteFileAtomic and OpenFileForRead.
-	if _, _, err := w.WriteFileAtomic("c1", "inbox/neg.txt", strings.NewReader("a"), -1); !errors.Is(err, ErrTooLarge) {
-		t.Errorf("WriteFileAtomic(limit=-1) err = %v, want ErrTooLarge", err)
-	}
-	if hNeg, err := w.OpenFileForRead("c1", "inbox/nested/greeting.txt", -1); !errors.Is(err, ErrTooLarge) {
-		if hNeg != nil {
-			hNeg.Close()
-		}
-		t.Errorf("OpenFileForRead(limit=-1) err = %v, want ErrTooLarge", err)
-	}
-
-	// OpenFileForRead rejects file exceeding maxBytes by 1 byte.
-	if h2, err := w.OpenFileForRead("c1", "inbox/nested/greeting.txt", int64(len(payload))); !errors.Is(err, ErrTooLarge) {
-		if h2 != nil {
-			h2.Close()
-		}
-		t.Errorf("OpenFileForRead(grown file vs old len) err = %v, want ErrTooLarge", err)
+	if n, err := hGrow.CopyTo(io.Discard); err == nil || n != int64(len(payload)) {
+		t.Errorf("FileHandle.CopyTo after concurrent growth = %d, %v", n, err)
 	}
 
 	// Upload 0-byte file and nil reader.
-	if _, n, err := w.WriteFileAtomic("c1", "inbox/empty.bin", nil, 16); err != nil || n != 0 {
+	if _, n, err := w.WriteFileAtomic(t.Context(), "c1", "inbox/empty.bin", nil); err != nil || n != 0 {
 		t.Fatalf("WriteFileAtomic(nil) = (%d, %v), want (0, nil)", n, err)
 	}
 
 	// Upload via absolute workspace path (e.g. /workspace/INDEX.md).
 	idxPath := w.RootDir() + "/INDEX.md"
-	if rel, n, err := w.WriteFileAtomic("c1", idxPath, strings.NewReader("# Chats\n"), 1024); err != nil || rel != "INDEX.md" || n != 8 {
+	if rel, n, err := w.WriteFileAtomic(t.Context(), "c1", idxPath, strings.NewReader("# Chats\n")); err != nil || rel != "INDEX.md" || n != 8 {
 		t.Fatalf("WriteFileAtomic(INDEX.md) = (%q, %d, %v), want (INDEX.md, 8, nil)", rel, n, err)
 	}
 
 	// Not found returns ErrNotFound.
-	if _, err := w.OpenFileForRead("c1", "inbox/missing.txt", 1024); !errors.Is(err, ErrNotFound) {
+	if _, err := w.OpenFileForRead("c1", "inbox/missing.txt"); !errors.Is(err, ErrNotFound) {
 		t.Errorf("OpenFileForRead(missing) err = %v, want ErrNotFound", err)
 	}
 }
 
-func TestWriteFileAtomicBoundariesAndRollback(t *testing.T) {
+func TestWriteFileAtomicReplacementAndRollback(t *testing.T) {
 	w := newTestWorkspace(t)
-	const limit = 64
 
 	// Seed existing file to verify failed overwrites preserve original bytes.
 	original := []byte("original-content")
-	if _, _, err := w.WriteFileAtomic("c1", "inbox/target.bin", bytes.NewReader(original), limit); err != nil {
+	if _, _, err := w.WriteFileAtomic(t.Context(), "c1", "inbox/target.bin", bytes.NewReader(original)); err != nil {
 		t.Fatalf("seed WriteFileAtomic: %v", err)
-	}
-
-	// Exact limit + 1 fails with ErrTooLarge, leaves original untouched, and removes temp files.
-	oversized := bytes.Repeat([]byte("X"), limit+1)
-	if _, _, err := w.WriteFileAtomic("c1", "inbox/target.bin", bytes.NewReader(oversized), limit); !errors.Is(err, ErrTooLarge) {
-		t.Fatalf("WriteFileAtomic(limit+1) err = %v, want ErrTooLarge", err)
 	}
 
 	// Mid-stream reader error fails, leaves original untouched, and removes temp files.
 	errBoom := errors.New("stream interrupted")
 	brokenReader := io.MultiReader(bytes.NewReader([]byte("partial")), errReader{err: errBoom})
-	if _, _, err := w.WriteFileAtomic("c1", "inbox/target.bin", brokenReader, limit); !errors.Is(err, errBoom) {
+	if _, _, err := w.WriteFileAtomic(t.Context(), "c1", "inbox/target.bin", brokenReader); !errors.Is(err, errBoom) {
 		t.Fatalf("WriteFileAtomic(brokenReader) err = %v, want %v", err, errBoom)
 	}
 
@@ -295,24 +255,23 @@ func TestWriteFileAtomicBoundariesAndRollback(t *testing.T) {
 		}
 	}
 
-	// Exact limit succeeds and atomically replaces target.
-	exact := bytes.Repeat([]byte("A"), limit)
-	if _, n, err := w.WriteFileAtomic("c1", "inbox/target.bin", bytes.NewReader(exact), limit); err != nil || n != limit {
-		t.Fatalf("WriteFileAtomic(exact limit) = (%d, %v), want (%d, nil)", n, err, limit)
+	replacement := "replacement"
+	if _, n, err := w.WriteFileAtomic(t.Context(), "c1", "inbox/target.bin", strings.NewReader(replacement)); err != nil || n != int64(len(replacement)) {
+		t.Fatalf("WriteFileAtomic(replacement) = (%d, %v)", n, err)
 	}
 
 	// Trailing slash, workspace root, and existing directory targets are rejected.
-	if _, _, err := w.WriteFileAtomic("c1", "inbox/dir/", strings.NewReader("x"), limit); !errors.Is(err, ErrInvalidPath) {
+	if _, _, err := w.WriteFileAtomic(t.Context(), "c1", "inbox/dir/", strings.NewReader("x")); !errors.Is(err, ErrInvalidPath) {
 		t.Errorf("WriteFileAtomic(trailing slash) err = %v, want ErrInvalidPath", err)
 	}
-	if _, _, err := w.WriteFileAtomic("c1", w.RootDir(), strings.NewReader("x"), limit); !errors.Is(err, ErrInvalidPath) {
+	if _, _, err := w.WriteFileAtomic(t.Context(), "c1", w.RootDir(), strings.NewReader("x")); !errors.Is(err, ErrInvalidPath) {
 		t.Errorf("WriteFileAtomic(root) err = %v, want ErrInvalidPath", err)
 	}
-	if _, _, err := w.WriteFileAtomic("c1", "inbox", strings.NewReader("x"), limit); !errors.Is(err, ErrNotRegularFile) {
+	if _, _, err := w.WriteFileAtomic(t.Context(), "c1", "inbox", strings.NewReader("x")); !errors.Is(err, ErrNotRegularFile) {
 		t.Errorf("WriteFileAtomic(existing dir) err = %v, want ErrNotRegularFile", err)
 	}
 	// Parent path component is a regular file -> ErrInvalidPath (not 500).
-	if _, _, err := w.WriteFileAtomic("c1", "inbox/target.bin/child.txt", strings.NewReader("x"), limit); !errors.Is(err, ErrInvalidPath) {
+	if _, _, err := w.WriteFileAtomic(t.Context(), "c1", "inbox/target.bin/child.txt", strings.NewReader("x")); !errors.Is(err, ErrInvalidPath) {
 		t.Errorf("WriteFileAtomic(parent is regular file) err = %v, want ErrInvalidPath", err)
 	}
 }
@@ -336,7 +295,7 @@ func TestSymlinkContainment(t *testing.T) {
 	if err := os.Symlink(outsideFile, absLink); err != nil {
 		t.Fatalf("Symlink abs: %v", err)
 	}
-	if _, err := w.OpenFileForRead("c1", "inbox/abs_escape.txt", 1024); !errors.Is(err, ErrInvalidPath) {
+	if _, err := w.OpenFileForRead("c1", "inbox/abs_escape.txt"); !errors.Is(err, ErrInvalidPath) {
 		t.Errorf("OpenFileForRead(abs symlink escape) err = %v, want ErrInvalidPath", err)
 	}
 
@@ -349,10 +308,10 @@ func TestSymlinkContainment(t *testing.T) {
 	if err := os.Symlink(relTarget, relDirLink); err != nil {
 		t.Fatalf("Symlink rel dir: %v", err)
 	}
-	if _, err := w.OpenFileForRead("c1", "inbox/rel_escape_dir/secret.txt", 1024); !errors.Is(err, ErrInvalidPath) {
+	if _, err := w.OpenFileForRead("c1", "inbox/rel_escape_dir/secret.txt"); !errors.Is(err, ErrInvalidPath) {
 		t.Errorf("OpenFileForRead(rel symlink escape) err = %v, want ErrInvalidPath", err)
 	}
-	if _, _, err := w.WriteFileAtomic("c1", "inbox/rel_escape_dir/pwned.txt", strings.NewReader("nope"), 1024); !errors.Is(err, ErrInvalidPath) {
+	if _, _, err := w.WriteFileAtomic(t.Context(), "c1", "inbox/rel_escape_dir/pwned.txt", strings.NewReader("nope")); !errors.Is(err, ErrInvalidPath) {
 		t.Errorf("WriteFileAtomic(through escaping dir symlink) err = %v, want ErrInvalidPath", err)
 	}
 	if _, err := os.Stat(filepath.Join(outsideDir, "pwned.txt")); !errors.Is(err, os.ErrNotExist) {
@@ -374,19 +333,19 @@ func TestSymlinkContainment(t *testing.T) {
 	if err := os.Symlink("loop_a", loopB); err != nil {
 		t.Fatalf("Symlink loopB: %v", err)
 	}
-	if _, err := w.OpenFileForRead("c1", "inbox/loop_a", 1024); !errors.Is(err, ErrInvalidPath) {
+	if _, err := w.OpenFileForRead("c1", "inbox/loop_a"); !errors.Is(err, ErrInvalidPath) {
 		t.Errorf("OpenFileForRead(symlink loop) err = %v, want ErrInvalidPath", err)
 	}
 
 	// 4. Relative symlink staying INSIDE workspace -> allowed on read.
-	if _, _, err := w.WriteFileAtomic("c1", "outbox/real.txt", strings.NewReader("inside-ok"), 1024); err != nil {
+	if _, _, err := w.WriteFileAtomic(t.Context(), "c1", "outbox/real.txt", strings.NewReader("inside-ok")); err != nil {
 		t.Fatalf("WriteFileAtomic real.txt: %v", err)
 	}
 	insideLink := filepath.Join(chatDir, "inbox", "inside_link.txt")
 	if err := os.Symlink("../outbox/real.txt", insideLink); err != nil {
 		t.Fatalf("Symlink inside: %v", err)
 	}
-	h, err := w.OpenFileForRead("c1", "inbox/inside_link.txt", 1024)
+	h, err := w.OpenFileForRead("c1", "inbox/inside_link.txt")
 	if err != nil {
 		t.Fatalf("OpenFileForRead(inside symlink): %v", err)
 	}
@@ -402,10 +361,10 @@ func TestSymlinkContainment(t *testing.T) {
 
 	// 4b. Symlinked parent directory + ".." in leaf symlink target must resolve
 	// parent symlink BEFORE applying ".." (POSIX semantics).
-	if _, _, err := w.WriteFileAtomic("c1", w.RootDir()+"/shared/target.txt", strings.NewReader("shared-target"), 1024); err != nil {
+	if _, _, err := w.WriteFileAtomic(t.Context(), "c1", w.RootDir()+"/shared/target.txt", strings.NewReader("shared-target")); err != nil {
 		t.Fatalf("WriteFileAtomic shared/target.txt: %v", err)
 	}
-	if _, _, err := w.WriteFileAtomic("c1", "target.txt", strings.NewReader("wrong-chat-decoy"), 1024); err != nil {
+	if _, _, err := w.WriteFileAtomic(t.Context(), "c1", "target.txt", strings.NewReader("wrong-chat-decoy")); err != nil {
 		t.Fatalf("WriteFileAtomic chats/c1/target.txt: %v", err)
 	}
 	sharedSub := filepath.Join(w.RootDir(), "shared", "sub")
@@ -418,7 +377,7 @@ func TestSymlinkContainment(t *testing.T) {
 	if err := os.Symlink("../../shared/sub", filepath.Join(chatDir, "alias")); err != nil {
 		t.Fatalf("Symlink chats/c1/alias: %v", err)
 	}
-	hParentSym, err := w.OpenFileForRead("c1", "alias/link", 1024)
+	hParentSym, err := w.OpenFileForRead("c1", "alias/link")
 	if err != nil {
 		t.Fatalf("OpenFileForRead(alias/link): %v", err)
 	}
@@ -436,7 +395,7 @@ func TestSymlinkContainment(t *testing.T) {
 	if err := os.Symlink("../../../etc/passwd", filepath.Join(sharedSub, "escape_link")); err != nil {
 		t.Fatalf("Symlink shared/sub/escape_link: %v", err)
 	}
-	if hEsc, err := w.OpenFileForRead("c1", "alias/escape_link", 1024); !errors.Is(err, ErrInvalidPath) {
+	if hEsc, err := w.OpenFileForRead("c1", "alias/escape_link"); !errors.Is(err, ErrInvalidPath) {
 		if hEsc != nil {
 			hEsc.Close()
 		}
@@ -445,10 +404,10 @@ func TestSymlinkContainment(t *testing.T) {
 
 	// 5. WriteFileAtomic rejects existing leaf symlinks (both outside-pointing and inside)
 	// without modifying the symlink or its target.
-	if _, _, err := w.WriteFileAtomic("c1", "inbox/abs_escape.txt", strings.NewReader("nope"), 1024); !errors.Is(err, ErrInvalidPath) {
+	if _, _, err := w.WriteFileAtomic(t.Context(), "c1", "inbox/abs_escape.txt", strings.NewReader("nope")); !errors.Is(err, ErrInvalidPath) {
 		t.Errorf("WriteFileAtomic(leaf escaping symlink) err = %v, want ErrInvalidPath", err)
 	}
-	if _, _, err := w.WriteFileAtomic("c1", "inbox/inside_link.txt", strings.NewReader("nope"), 1024); !errors.Is(err, ErrInvalidPath) {
+	if _, _, err := w.WriteFileAtomic(t.Context(), "c1", "inbox/inside_link.txt", strings.NewReader("nope")); !errors.Is(err, ErrInvalidPath) {
 		t.Errorf("WriteFileAtomic(leaf inside symlink) err = %v, want ErrInvalidPath", err)
 	}
 	outsideAfter, err := os.ReadFile(outsideFile)
@@ -478,7 +437,7 @@ func TestNonRegularFilesRejectedWithoutBlocking(t *testing.T) {
 	}
 	fifoDone := make(chan error, 1)
 	go func() {
-		h, err := w.OpenFileForRead("c1", "outbox/trap.fifo", 1024)
+		h, err := w.OpenFileForRead("c1", "outbox/trap.fifo")
 		if h != nil {
 			h.Close()
 		}
@@ -492,7 +451,7 @@ func TestNonRegularFilesRejectedWithoutBlocking(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("OpenFileForRead(FIFO) blocked instead of failing immediately")
 	}
-	if _, _, err := w.WriteFileAtomic("c1", "outbox/trap.fifo", strings.NewReader("nope"), 1024); !errors.Is(err, ErrNotRegularFile) {
+	if _, _, err := w.WriteFileAtomic(t.Context(), "c1", "outbox/trap.fifo", strings.NewReader("nope")); !errors.Is(err, ErrNotRegularFile) {
 		t.Errorf("WriteFileAtomic(FIFO) err = %v, want ErrNotRegularFile", err)
 	}
 
@@ -503,7 +462,7 @@ func TestNonRegularFilesRejectedWithoutBlocking(t *testing.T) {
 	}
 	fifoLinkDone := make(chan error, 1)
 	go func() {
-		h, err := w.OpenFileForRead("c1", "outbox/link_to_fifo", 1024)
+		h, err := w.OpenFileForRead("c1", "outbox/link_to_fifo")
 		if h != nil {
 			h.Close()
 		}
@@ -519,7 +478,7 @@ func TestNonRegularFilesRejectedWithoutBlocking(t *testing.T) {
 	}
 
 	// 2. Directory: rejected with ErrNotRegularFile.
-	if h, err := w.OpenFileForRead("c1", "outbox", 1024); !errors.Is(err, ErrNotRegularFile) {
+	if h, err := w.OpenFileForRead("c1", "outbox"); !errors.Is(err, ErrNotRegularFile) {
 		if h != nil {
 			h.Close()
 		}
@@ -533,13 +492,13 @@ func TestNonRegularFilesRejectedWithoutBlocking(t *testing.T) {
 		t.Fatalf("net.Listen(unix): %v", err)
 	}
 	defer ln.Close()
-	if h, err := w.OpenFileForRead("c1", "outbox/s.sock", 1024); !errors.Is(err, ErrNotRegularFile) {
+	if h, err := w.OpenFileForRead("c1", "outbox/s.sock"); !errors.Is(err, ErrNotRegularFile) {
 		if h != nil {
 			h.Close()
 		}
 		t.Errorf("OpenFileForRead(unix socket) err = %v, want ErrNotRegularFile", err)
 	}
-	if _, _, err := w.WriteFileAtomic("c1", "outbox/s.sock", strings.NewReader("nope"), 1024); !errors.Is(err, ErrNotRegularFile) {
+	if _, _, err := w.WriteFileAtomic(t.Context(), "c1", "outbox/s.sock", strings.NewReader("nope")); !errors.Is(err, ErrNotRegularFile) {
 		t.Errorf("WriteFileAtomic(unix socket) err = %v, want ErrNotRegularFile", err)
 	}
 }
@@ -570,7 +529,7 @@ func TestOpenDirPinnedAndRenameResilience(t *testing.T) {
 	}
 
 	// Regular file -> ErrInvalidPath.
-	if _, _, err := w.WriteFileAtomic("c1", "inbox/file.txt", strings.NewReader("hi"), 1024); err != nil {
+	if _, _, err := w.WriteFileAtomic(t.Context(), "c1", "inbox/file.txt", strings.NewReader("hi")); err != nil {
 		t.Fatalf("WriteFileAtomic: %v", err)
 	}
 	if f, err := w.OpenDirPinned("c1", "inbox/file.txt"); !errors.Is(err, ErrInvalidPath) {
@@ -769,39 +728,6 @@ func TestCreateSpoolFile(t *testing.T) {
 	}
 }
 
-func TestCopyBounded(t *testing.T) {
-	if _, err := CopyBounded(io.Discard, strings.NewReader(""), -1); !errors.Is(err, ErrTooLarge) {
-		t.Errorf("CopyBounded(limit=-1) err = %v, want ErrTooLarge", err)
-	}
-
-	// Zero limit: empty passes, 1 byte fails without writing to dst.
-	var dst bytes.Buffer
-	if n, err := CopyBounded(&dst, strings.NewReader(""), 0); err != nil || n != 0 {
-		t.Errorf("CopyBounded(0, empty) = (%d, %v), want (0, nil)", n, err)
-	}
-	if n, err := CopyBounded(&dst, strings.NewReader("a"), 0); !errors.Is(err, ErrTooLarge) || n != 0 || dst.Len() != 0 {
-		t.Errorf("CopyBounded(0, 1B) = (%d, %v, dst=%d), want (0, ErrTooLarge, 0)", n, err, dst.Len())
-	}
-
-	// Exact limit passes; limit + 1 fails and writes at most limit bytes to dst.
-	dst.Reset()
-	if n, err := CopyBounded(&dst, strings.NewReader("12345"), 5); err != nil || n != 5 || dst.String() != "12345" {
-		t.Errorf("CopyBounded(5, 5B) = (%d, %v, %q)", n, err, dst.String())
-	}
-
-	dst.Reset()
-	if n, err := CopyBounded(&dst, strings.NewReader("123456"), 5); !errors.Is(err, ErrTooLarge) || n != 5 || dst.Len() != 5 {
-		t.Errorf("CopyBounded(5, 6B) = (%d, %v, dstLen=%d), want (5, ErrTooLarge, 5)", n, err, dst.Len())
-	}
-
-	// Reader returning (0, nil) before producing the (limit+1)-th byte still triggers ErrTooLarge.
-	dst.Reset()
-	zeroThenExtra := &zeroReadBeforeExtra{prefix: []byte("12345"), extra: []byte("6")}
-	if n, err := CopyBounded(&dst, zeroThenExtra, 5); !errors.Is(err, ErrTooLarge) || n != 5 {
-		t.Errorf("CopyBounded(zero-read before extra) = (%d, %v), want (5, ErrTooLarge)", n, err)
-	}
-}
-
 func TestDiskFreeMB(t *testing.T) {
 	w := newTestWorkspace(t)
 	freeMB, err := w.DiskFreeMB()
@@ -887,7 +813,7 @@ func TestCanceledUploadBeforePublication(t *testing.T) {
 					cancel()
 					return copy(buf, "replacement"), io.EOF
 				})
-				if _, err := tmp.upload(ctx, "doc", src, 1024); !errors.Is(err, context.Canceled) {
+				if _, err := tmp.upload(ctx, "doc", src); !errors.Is(err, context.Canceled) {
 					t.Fatalf("upload error = %v, want cancellation", err)
 				}
 				data, err := ws.root.ReadFile("doc")
@@ -925,7 +851,7 @@ func TestCommitNamedUploadDetectsStagingReplacement(t *testing.T) {
 				return copy(buf, "payload"), readErr
 			})
 
-			_, err := namedStage(t, ws.root).upload(t.Context(), "doc.txt", swapReader, 1024)
+			_, err := namedStage(t, ws.root).upload(t.Context(), "doc.txt", swapReader)
 			if err == nil || (readErr != io.EOF && !errors.Is(err, readErr)) {
 				t.Fatalf("upload after staging replacement: %v", err)
 			}
@@ -947,24 +873,20 @@ func TestSeedFileIfMissing(t *testing.T) {
 
 	// Invalid names are rejected.
 	for _, bad := range []string{"", ".", "..", "a/b", "bad\x00name"} {
-		if _, err := w.SeedFileIfMissing(bad, strings.NewReader("x"), 64); !errors.Is(err, ErrInvalidPath) {
+		if _, err := w.SeedFileIfMissing(bad, strings.NewReader("x")); !errors.Is(err, ErrInvalidPath) {
 			t.Errorf("SeedFileIfMissing(%q) err = %v, want ErrInvalidPath", bad, err)
 		}
 	}
 
-	// Negative limit and overflow rejected without leaving file behind.
-	if _, err := w.SeedFileIfMissing("AGENTS.md", strings.NewReader("hello"), -1); !errors.Is(err, ErrTooLarge) {
-		t.Errorf("SeedFileIfMissing(limit=-1) err = %v, want ErrTooLarge", err)
-	}
-	if _, err := w.SeedFileIfMissing("AGENTS.md", strings.NewReader("123456"), 5); !errors.Is(err, ErrTooLarge) {
-		t.Errorf("SeedFileIfMissing(overflow) err = %v, want ErrTooLarge", err)
+	if _, err := w.SeedFileIfMissing("AGENTS.md", errReader{err: io.ErrUnexpectedEOF}); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Errorf("SeedFileIfMissing(interrupted) err = %v, want unexpected EOF", err)
 	}
 	if _, err := os.Lstat(filepath.Join(w.RootDir(), "AGENTS.md")); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("expected AGENTS.md absent after overflow, err=%v", err)
+		t.Errorf("expected AGENTS.md absent after interrupted read, err=%v", err)
 	}
 
 	// First seed creates the file.
-	created, err := w.SeedFileIfMissing("AGENTS.md", strings.NewReader("# Sandbox Agents\n"), 1024)
+	created, err := w.SeedFileIfMissing("AGENTS.md", strings.NewReader("# Sandbox Agents\n"))
 	if err != nil || !created {
 		t.Fatalf("SeedFileIfMissing first = (%v, %v), want (true, nil)", created, err)
 	}
@@ -974,7 +896,7 @@ func TestSeedFileIfMissing(t *testing.T) {
 	}
 
 	// Second seed does NOT overwrite existing file.
-	created, err = w.SeedFileIfMissing("AGENTS.md", strings.NewReader("overwrite"), 1024)
+	created, err = w.SeedFileIfMissing("AGENTS.md", strings.NewReader("overwrite"))
 	if err != nil || created {
 		t.Fatalf("SeedFileIfMissing second = (%v, %v), want (false, nil)", created, err)
 	}
@@ -991,7 +913,7 @@ func TestSeedFileIfMissing(t *testing.T) {
 	if err := os.Symlink(outside, filepath.Join(w.RootDir(), "SYM.md")); err != nil {
 		t.Fatalf("symlink: %v", err)
 	}
-	created, err = w.SeedFileIfMissing("SYM.md", strings.NewReader("new"), 1024)
+	created, err = w.SeedFileIfMissing("SYM.md", strings.NewReader("new"))
 	if err != nil || created {
 		t.Fatalf("SeedFileIfMissing(symlink) = (%v, %v), want (false, nil)", created, err)
 	}
@@ -1005,7 +927,7 @@ func TestSeedNamedFallbackLinksPinnedInode(t *testing.T) {
 	w := newTestWorkspace(t)
 
 	// Normal fallback seed creates the file and cleans up staging entry.
-	created, err := namedStage(t, w.root).seed("AGENTS.md", strings.NewReader("# Fallback\n"), 1024)
+	created, err := namedStage(t, w.root).seed("AGENTS.md", strings.NewReader("# Fallback\n"))
 	if err != nil || !created {
 		t.Fatalf("first seed = (%v, %v), want (true, nil)", created, err)
 	}
@@ -1015,7 +937,7 @@ func TestSeedNamedFallbackLinksPinnedInode(t *testing.T) {
 	}
 
 	// Second seed returns (false, nil) without overwriting.
-	created, err = namedStage(t, w.root).seed("AGENTS.md", strings.NewReader("overwrite"), 1024)
+	created, err = namedStage(t, w.root).seed("AGENTS.md", strings.NewReader("overwrite"))
 	if err != nil || created {
 		t.Fatalf("second seed = (%v, %v), want (false, nil)", created, err)
 	}
@@ -1047,7 +969,7 @@ func TestSeedNamedFallbackLinksPinnedInode(t *testing.T) {
 		return 0, io.EOF
 	})
 
-	created, err = namedStage(t, w.root).seed("REPLACED.md", swapReader, 1024)
+	created, err = namedStage(t, w.root).seed("REPLACED.md", swapReader)
 	if err == nil || created {
 		t.Fatalf("seed(replaced staging) = (%v, %v), want (false, error)", created, err)
 	}
@@ -1066,29 +988,4 @@ type errReader struct {
 
 func (e errReader) Read([]byte) (int, error) {
 	return 0, e.err
-}
-
-type zeroReadBeforeExtra struct {
-	prefix    []byte
-	extra     []byte
-	sentZero  bool
-	sentExtra bool
-}
-
-func (z *zeroReadBeforeExtra) Read(p []byte) (int, error) {
-	if len(z.prefix) > 0 {
-		n := copy(p, z.prefix)
-		z.prefix = z.prefix[n:]
-		return n, nil
-	}
-	if !z.sentZero {
-		z.sentZero = true
-		return 0, nil
-	}
-	if !z.sentExtra {
-		z.sentExtra = true
-		n := copy(p, z.extra)
-		return n, io.EOF
-	}
-	return 0, io.EOF
 }
