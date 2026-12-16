@@ -38,7 +38,12 @@
           "default": 1050000,
           "description": "Must be greater than max_output_tokens. Checked at startup."
         },
-        "max_output_tokens": { "type": "integer", "minimum": 1, "default": 128000 }
+        "max_output_tokens": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 128000,
+          "description": "Output budget including reasoning. Responses API calls require at least 16 tokens after accounting for the estimated input."
+        }
       }
     },
     "search": {
