@@ -190,6 +190,59 @@ func TestRecoverOnlyUnterminatedTail(t *testing.T) {
 	openStore(t, dir)
 }
 
+func TestRecoverInterruptedToolRound(t *testing.T) {
+	dir := t.TempDir()
+	s := openStore(t, dir)
+	step := Message{Role: "assistant", TurnID: "t1", Model: "m", ToolCalls: []ToolCall{
+		{CallID: "a", Name: "shell"}, {CallID: "b", Name: "view_image"}, {CallID: "c", Name: "shell"},
+	}}
+	partial := Message{Role: "tool", TurnID: "t1", ToolResults: []ToolResult{{CallID: "b", Output: "done"}}}
+	for _, msg := range []Message{step, partial} {
+		if _, err := s.Append("chat", msg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, invalid := range []Message{
+		{Role: "user", TurnID: "t2", Text: "too early"},
+		{Role: "tool", TurnID: "t2", ToolResults: []ToolResult{{CallID: "a"}}},
+		{Role: "tool", TurnID: "t1", ToolResults: []ToolResult{{CallID: "a"}, {CallID: "b"}}},
+	} {
+		if _, err := s.Append("chat", invalid); err == nil {
+			t.Fatal("committed an inconsistent round")
+		}
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(filepath.Join(dir, "sessions", "chat.jsonl"), os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.WriteString(`{"type":"message","seq":3,"role":"tool"`)
+	if err := errors.Join(err, f.Close()); err != nil {
+		t.Fatal(err)
+	}
+
+	const interrupted = "[tool execution interrupted by harness restart]"
+	want := []Message{step, partial, {Role: "tool", TurnID: "t1", ToolResults: []ToolResult{
+		{CallID: "a", Output: interrupted}, {CallID: "c", Output: interrupted},
+	}}}
+	for range 2 {
+		s = openStore(t, dir)
+		var got []Message
+		err := s.Replay("chat", "m", func(rec Record) error {
+			got = append(got, rec.Message)
+			return nil
+		})
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("wrong recovered round: %+v, %v", got, err)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestCorruptCommittedRecordIsNotTrimmed(t *testing.T) {
 	for name, line := range map[string]string{
 		"malformed": `{"secret-fixture":`,

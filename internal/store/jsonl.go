@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"runtime"
 	"strings"
@@ -101,7 +102,8 @@ type Store struct {
 type journal struct {
 	mu sync.Mutex
 	position
-	err error
+	round ToolRound
+	err   error
 }
 
 type position struct {
@@ -168,11 +170,9 @@ func (s *Store) init(data *os.File) error {
 		if err := protocol.ValidateChatID(chatID); err != nil {
 			return err
 		}
-		pos, err := recoverJournal(dir, name)
-		if err != nil {
+		if err := s.recoverJournal(chatID); err != nil {
 			return fmt.Errorf("recover session journal: %w", err)
 		}
-		s.journals.Store(chatID, &journal{position: pos})
 	}
 	return nil
 }
@@ -231,25 +231,33 @@ func openRegular(dir *os.File, name string, flags int) (*os.File, int64, error) 
 	return file, info.Size(), nil
 }
 
-func recoverJournal(dir *os.File, name string) (position, error) {
-	file, size, err := openRegular(dir, name, os.O_RDWR)
+func (s *Store) recoverJournal(chatID string) error {
+	file, size, err := openRegular(s.dir, chatID+".jsonl", os.O_RDWR)
 	if err != nil {
-		return position{}, err
+		return err
 	}
 	defer file.Close()
-	pos, err := scan(file, nil)
+	var round ToolRound
+	pos, err := scan(file, func(rec Record) error {
+		return round.Add(rec.Message)
+	})
 	if err != nil {
-		return position{}, err
+		return err
 	}
 	if pos.size < size {
 		if err := file.Truncate(pos.size); err != nil {
-			return position{}, errors.New("cannot trim incomplete journal record")
+			return errors.New("cannot trim incomplete journal record")
 		}
 	}
 	if err := file.Sync(); err != nil {
-		return position{}, errors.New("cannot sync recovered journal")
+		return errors.New("cannot sync recovered journal")
 	}
-	return pos, nil
+	s.journals.Store(chatID, &journal{position: pos, round: round})
+	if round.Pending() {
+		// The command may already have run. Close the round without retrying it.
+		_, err = s.Append(chatID, round.interrupted())
+	}
+	return err
 }
 
 func scan(r io.Reader, visit func(Record) error) (position, error) {
@@ -271,10 +279,8 @@ func scan(r io.Reader, visit func(Record) error) (position, error) {
 		}
 		pos.seq = rec.Seq
 		pos.size += int64(len(line))
-		if visit != nil {
-			if err := visit(rec); err != nil {
-				return position{}, err
-			}
+		if err := visit(rec); err != nil {
+			return position{}, err
 		}
 	}
 }
@@ -319,6 +325,12 @@ func (s *Store) Append(chatID string, msg Message) (uint64, error) {
 	if !msg.valid() {
 		return 0, errors.New("invalid session message")
 	}
+	// An invalid batch or failed append must not consume any pending calls.
+	next := j.round
+	next.pending = maps.Clone(next.pending)
+	if err := next.Add(msg); err != nil {
+		return 0, err
+	}
 	rec := Record{Type: "message", Seq: j.seq + 1, TS: time.Now().Unix(), Message: msg}
 	line, err := json.Marshal(rec, jsontext.PreserveRawStrings(true))
 	if err != nil {
@@ -346,6 +358,7 @@ func (s *Store) Append(chatID string, msg Message) (uint64, error) {
 	}
 	j.seq = rec.Seq
 	j.size += int64(len(line))
+	j.round = next
 	return rec.Seq, nil
 }
 

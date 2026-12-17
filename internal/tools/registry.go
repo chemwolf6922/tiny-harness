@@ -53,12 +53,9 @@ func (r *Registry) Run(ctx context.Context, chatID string, step store.Message) (
 	if step.Role != "assistant" || step.TurnID == "" || len(step.ToolCalls) == 0 {
 		return store.Message{}, errors.New("tools: expected an assistant step with tool calls")
 	}
-	seen := make(map[string]bool)
-	for _, call := range step.ToolCalls {
-		if call.CallID == "" || seen[call.CallID] {
-			return store.Message{}, errors.New("tools: missing or duplicate call ID")
-		}
-		seen[call.CallID] = true
+	var round store.ToolRound
+	if err := round.Add(step); err != nil {
+		return store.Message{}, err
 	}
 
 	results := make([]result, len(step.ToolCalls))

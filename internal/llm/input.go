@@ -5,6 +5,8 @@ package llm
 import (
 	"encoding/base64"
 	"errors"
+	"math"
+	"slices"
 
 	"github.com/chemwolf6922/tiny-harness/internal/store"
 )
@@ -31,22 +33,65 @@ type functionOutput struct {
 	store.ToolResult
 }
 
+// Prepare budgets the next request before the caller commits a new user
+// message. Images cost vision tokens, not the length of their base64 encoding.
+func (c *OpenAI) Prepare(chatID string, messages []store.Message) (Request, error) {
+	textBytes := uint64(len(c.instructions)) + uint64(len(c.tools))
+	var prefix uint64
+	tail := messages
+	for i, msg := range slices.Backward(messages) {
+		if msg.Role != "assistant" || msg.Model != c.cfg.Model || msg.Usage == nil {
+			continue
+		}
+		usage, err := ParseUsage(msg.Usage)
+		if err != nil {
+			return Request{}, ErrInvalidRequest
+		}
+		// The last input count includes the static prompt and tools. Only
+		// complete responses replay the full output, including reasoning.
+		prefix = uint64(usage.InputTokens)
+		textBytes = 0
+		tail = messages[i:]
+		if len(msg.OpaqueItems) != 0 {
+			prefix += uint64(usage.OutputTokens)
+			tail = tail[1:]
+		}
+		break
+	}
+	var images uint64
+	for _, msg := range tail {
+		textBytes += uint64(len(msg.Text))
+		images += uint64(len(msg.MediaRefs))
+		for _, call := range msg.ToolCalls {
+			textBytes += uint64(len(call.Name) + len(call.CallID) + len(call.Arguments))
+		}
+		for _, result := range msg.ToolResults {
+			textBytes += uint64(len(result.CallID) + len(result.Output))
+		}
+	}
+	// Estimate mixed English/CJK at 3.5 bytes per token and each new image
+	// at the OpenAI 1,536-patch vision budget until exact usage arrives.
+	extra := uint64(math.Ceil(float64(textBytes)/3.5)) + images*1536
+	if prefix > math.MaxInt || extra > math.MaxInt-prefix {
+		return Request{}, ErrInvalidRequest
+	}
+	req := Request{ChatID: chatID, Messages: messages, EstimatedInputTokens: int(prefix + extra)}
+	if _, err := c.outputBudget(req); err != nil {
+		return Request{}, err
+	}
+	return req, nil
+}
+
 func (c *OpenAI) input(messages []store.Message) ([]any, error) {
 	var input []any
-	pending := make(map[string]bool)
+	var round store.ToolRound
 	var images []string
 	for _, msg := range messages {
-		if len(pending) != 0 && msg.Role != "tool" {
+		if err := round.Add(msg); err != nil {
 			return nil, ErrInvalidRequest
 		}
 		switch msg.Role {
 		case "assistant":
-			for _, call := range msg.ToolCalls {
-				if call.CallID == "" || pending[call.CallID] {
-					return nil, ErrInvalidRequest
-				}
-				pending[call.CallID] = true
-			}
 			if msg.Model == c.cfg.Model && len(msg.OpaqueItems) != 0 {
 				for _, item := range msg.OpaqueItems {
 					input = append(input, item)
@@ -62,19 +107,12 @@ func (c *OpenAI) input(messages []store.Message) ([]any, error) {
 			}
 			continue
 		case "tool":
-			if len(msg.ToolResults) == 0 || msg.Text != "" {
-				return nil, ErrInvalidRequest
-			}
 			for _, result := range msg.ToolResults {
-				if !pending[result.CallID] {
-					return nil, ErrInvalidRequest
-				}
-				delete(pending, result.CallID)
 				input = append(input, functionOutput{Type: "function_call_output", ToolResult: result})
 			}
 			// Never put an image between parallel function outputs.
 			images = append(images, msg.MediaRefs...)
-			if len(pending) != 0 || len(images) == 0 {
+			if round.Pending() || len(images) == 0 {
 				continue
 			}
 		case "user":
@@ -105,7 +143,7 @@ func (c *OpenAI) input(messages []store.Message) ([]any, error) {
 		input = append(input, inputMessage{Role: "user", Content: content})
 		images = nil
 	}
-	if len(pending) != 0 {
+	if round.Pending() {
 		return nil, ErrInvalidRequest
 	}
 	return input, nil
