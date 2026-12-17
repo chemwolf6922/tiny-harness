@@ -15,6 +15,8 @@ import (
 	"github.com/chemwolf6922/tiny-harness/internal/store"
 )
 
+const attachmentsOmitted = "[Attachments omitted. Ask the user to resend them directly if needed.]"
+
 // Prepare turns an admitted or recovered intake into input for Agent.Run.
 // The chat worker calls it after acknowledgement, not on the receive path.
 func (r *Receiver) Prepare(ctx context.Context, msg store.Intake, api *Client, upload Upload) (agent.Turn, error) {
@@ -54,6 +56,9 @@ func (r *Receiver) Prepare(ctx context.Context, msg store.Intake, api *Client, u
 		}
 	}
 	lines = append(lines, body.text)
+	if body.omitted {
+		lines = append(lines, attachmentsOmitted)
+	}
 	turn := agent.Turn{ChatID: msg.ChatID, ID: msg.MessageID}
 	for i, file := range body.files {
 		var line string
@@ -140,7 +145,7 @@ func (r *Receiver) preview(ctx context.Context, api *Client, chatID, id string) 
 		omitted = omitted || body.omitted || len(body.files) != 0
 	}
 	if omitted {
-		lines = append(lines, "[Attachments omitted. Ask the user to resend them directly if needed.]")
+		lines = append(lines, attachmentsOmitted)
 	}
 	if len(lines) == 0 {
 		return "[Message has no text]", nil

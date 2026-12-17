@@ -86,7 +86,10 @@ func TestPrepareText(t *testing.T) {
 			[{"tag":"a","text":"Source","href":"https://example.org"}]]}`, "Question\nAsk @Sam\n[Source](https://example.org)"},
 		{"English before other locales", "post", `{"de_de":{"title":"DE","content":[]},"en_us":{"title":"EN","content":[]}}`, "EN"},
 		{"first locale in wire order", "post", `{"fr_fr":{"title":"FR","content":[]},"de_de":{"title":"DE","content":[]}}`, "FR"},
-		{"card", "interactive", `{"title":"Card","elements":[[{"tag":"text","text":"Update"},{"tag":"img","image_key":"unused"}]]}`, "Card\nUpdate"},
+		{"plain card", "interactive", `{"title":"Card","elements":[[{"tag":"text","text":"Update"}]]}`, "Card\nUpdate"},
+		{"card with media", "interactive", `{"title":"Card","elements":[[
+			{"tag":"text","text":"Update"},{"tag":"img","image_key":"unused"},{"tag":"media","file_key":"unused"}
+		]]}`, "Card\nUpdate\n[Attachments omitted. Ask the user to resend them directly if needed.]"},
 		{"other summary", "calendar", `{"summary":"Meeting"}`, "Meeting"},
 		{"unsupported", "sticker", `{"file_key":"private-key"}`, "[Unsupported Feishu message type]"},
 	} {
