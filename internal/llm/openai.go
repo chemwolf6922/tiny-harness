@@ -38,6 +38,7 @@ func (err *HTTPError) Error() string {
 }
 
 type Client interface {
+	Prepare(chatID string, messages []store.Message) (Request, error)
 	Respond(context.Context, Request) (*Response, error)
 }
 
@@ -118,26 +119,32 @@ type requestBody struct {
 	MaxOutputTokens int            `json:"max_output_tokens"`
 }
 
-// Respond makes one request. On ErrOutputLimit the response contains any
-// partial text and usage, never executable or replayable partial tool calls.
-func (c *OpenAI) Respond(ctx context.Context, req Request) (*Response, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if protocol.ValidateChatID(req.ChatID) != nil || len(req.Messages) == 0 || req.EstimatedInputTokens < 0 {
-		return nil, ErrInvalidRequest
-	}
-	turnID := req.Messages[len(req.Messages)-1].TurnID
-	if turnID == "" {
-		return nil, ErrInvalidRequest
+func (c *OpenAI) outputBudget(req Request) (int, error) {
+	if protocol.ValidateChatID(req.ChatID) != nil || len(req.Messages) == 0 ||
+		req.Messages[len(req.Messages)-1].TurnID == "" || req.EstimatedInputTokens < 0 {
+		return 0, ErrInvalidRequest
 	}
 	budget := min(c.cfg.MaxOutputTokens, c.cfg.ContextWindow-req.EstimatedInputTokens)
 	// The Responses API sets a minimum of 16 for max_output_tokens. Rounding
 	// up would exceed either the configured output cap or the context window.
 	const minOutputTokens = 16
 	if budget < minOutputTokens {
-		return nil, fmt.Errorf("%w: Responses requires at least %d output tokens", ErrInvalidRequest, minOutputTokens)
+		return 0, fmt.Errorf("%w: Responses requires at least %d output tokens", ErrInvalidRequest, minOutputTokens)
 	}
+	return budget, nil
+}
+
+// Respond makes one request. On ErrOutputLimit the response contains any
+// partial text and usage, never executable or replayable partial tool calls.
+func (c *OpenAI) Respond(ctx context.Context, req Request) (*Response, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	budget, err := c.outputBudget(req)
+	if err != nil {
+		return nil, err
+	}
+	turnID := req.Messages[len(req.Messages)-1].TurnID
 	input, err := c.input(req.Messages)
 	if err != nil {
 		return nil, err

@@ -42,6 +42,43 @@ func question() Request {
 const completed = `{"status":"completed","usage":{"input_tokens":200,"output_tokens":2},"output":[
 	{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hello"}]}]}`
 
+func TestPrepareToolFollowUp(t *testing.T) {
+	cfg := settings()
+	c, err := NewOpenAI(cfg, "fixed prompt", nil, func(string) ([]byte, error) {
+		return []byte("jpeg"), nil
+	}, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	history := []store.Message{
+		{Role: "user", TurnID: "t1", Text: "look at the chart"},
+		{
+			Role: "assistant", TurnID: "t1", Model: cfg.Model,
+			Usage:       []byte(`{"input_tokens":2430,"output_tokens":16}`),
+			ToolCalls:   []store.ToolCall{{CallID: "a", Name: "view_image", Arguments: "{}"}},
+			OpaqueItems: []jsontext.Value{[]byte(`{"type":"function_call","call_id":"a","name":"view_image","arguments":"{}"}`)},
+		},
+		{Role: "tool", TurnID: "t1", MediaRefs: []string{"chart"}, ToolResults: []store.ToolResult{{CallID: "a", Output: "abcdef"}}},
+	}
+	// 2,430 prior input + 16 output + 1,536 image + 2 text leaves exactly 16.
+	req, err := c.Prepare("chat", history)
+	if err != nil || req.EstimatedInputTokens != cfg.ContextWindow-16 {
+		t.Fatalf("follow-up estimate: %d, %v", req.EstimatedInputTokens, err)
+	}
+	_, wire := exchange(t, c, req, completed)
+	if !bytes.Contains(wire, []byte(`"max_output_tokens":16}`)) {
+		t.Fatal("did not reserve the remaining window for output")
+	}
+	history[2].ToolResults[0].Output += "g"
+	if _, err := c.Prepare("chat", history); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("accepted a follow-up with only 15 tokens left: %v", err)
+	}
+	history[1].Model = "previous-model"
+	if _, err := c.Prepare("chat", history); err != nil {
+		t.Fatalf("reused incompatible model usage: %v", err)
+	}
+}
+
 func TestResponsesWire(t *testing.T) {
 	for _, test := range []struct {
 		endpoint, path, effort, auth, key string

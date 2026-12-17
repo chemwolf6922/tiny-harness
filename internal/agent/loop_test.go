@@ -1,0 +1,325 @@
+//go:build linux
+
+package agent
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
+	"errors"
+	"image"
+	"image/jpeg"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+	"testing/synctest"
+
+	"github.com/chemwolf6922/tiny-harness/internal/config"
+	"github.com/chemwolf6922/tiny-harness/internal/llm"
+	"github.com/chemwolf6922/tiny-harness/internal/protocol"
+	"github.com/chemwolf6922/tiny-harness/internal/store"
+	"github.com/chemwolf6922/tiny-harness/internal/tools"
+)
+
+type provider func(context.Context, []byte) (string, error)
+
+func (p provider) RoundTrip(r *http.Request) (*http.Response, error) {
+	defer r.Body.Close()
+	data, err := io.ReadAll(r.Body)
+	if err != nil {
+		return nil, err
+	}
+	body, err := p(r.Context(), data)
+	if err != nil {
+		return nil, err
+	}
+	return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+}
+
+type sandbox struct {
+	tools.Sandbox
+	exec  func(context.Context, protocol.ExecRequest) (*protocol.ExecResponse, error)
+	photo []byte
+}
+
+func (s sandbox) Exec(ctx context.Context, req protocol.ExecRequest) (*protocol.ExecResponse, error) {
+	return s.exec(ctx, req)
+}
+
+func (s sandbox) Download(_ context.Context, chat, path string, dst io.Writer) (int64, error) {
+	if chat != "private-chat" || path != "chart.jpg" {
+		return 0, errors.New("unexpected download")
+	}
+	return io.Copy(dst, bytes.NewReader(s.photo))
+}
+
+func openAgent(t *testing.T, dir string, sb sandbox, p provider) *Agent {
+	t.Helper()
+	s, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Error(err)
+		}
+		if bytes.Contains(logs.Bytes(), []byte("private-")) {
+			t.Error("agent logged private data")
+		}
+	})
+	cfg := config.LLM{
+		Endpoint: "https://api.openai.com/v1", APIKey: "private-key", Model: "model",
+		ContextWindow: 4096, MaxOutputTokens: 1024,
+	}
+	// New captures the transport. Restore it before running any turns.
+	old := http.DefaultTransport
+	http.DefaultTransport = p
+	defer func() { http.DefaultTransport = old }()
+	a, err := New(cfg, s, sb, slog.New(slog.NewJSONHandler(&logs, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a
+}
+
+func history(t *testing.T, a *Agent, chatID string) []store.Message {
+	t.Helper()
+	var messages []store.Message
+	err := a.sessions.Replay(chatID, a.model, func(rec store.Record) error {
+		messages = append(messages, rec.Message)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return messages
+}
+
+const (
+	mixed = `{"status":"completed","usage":{"input_tokens":900,"output_tokens":100},"output":[
+		{"type":"reasoning","encrypted_content":"private-reasoning\u002f+=="},
+		{"type":"message","role":"assistant","content":[{"type":"output_text","text":"checking"}]},
+		{"type":"function_call","call_id":"image","name":"view_image","arguments":"{\"path\":\"chart.jpg\"}"},
+		{"type":"function_call","call_id":"one","name":"shell","arguments":"{\"cmd\":\"pwd\"}"}]}`
+	command = `{"status":"completed","usage":{"input_tokens":2800,"output_tokens":32},"output":[
+		{"type":"function_call","call_id":"two","name":"shell","arguments":"{\"cmd\":\"pwd\"}"}]}`
+	finished = `{"status":"completed","usage":{"input_tokens":2900,"output_tokens":12},"output":[
+		{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}]}`
+)
+
+func TestToolLoopAcrossRestart(t *testing.T) {
+	dir := t.TempDir()
+	var photo bytes.Buffer
+	if err := jpeg.Encode(&photo, image.NewGray(image.Rect(0, 0, 3, 2)), nil); err != nil {
+		t.Fatal(err)
+	}
+	var executed []string
+	sb := sandbox{photo: photo.Bytes(), exec: func(_ context.Context, req protocol.ExecRequest) (*protocol.ExecResponse, error) {
+		if req != (protocol.ExecRequest{ChatID: "private-chat", CallID: req.CallID, Cmd: "pwd"}) {
+			t.Error("unexpected data in sandbox request")
+		}
+		executed = append(executed, req.CallID)
+		return &protocol.ExecResponse{Stdout: "workspace", ExitCode: new(int)}, nil
+	}}
+	var requests [][]byte
+	send := func(_ context.Context, data []byte) (string, error) {
+		if bytes.Contains(data, []byte("private-key")) || bytes.Contains(data, []byte("private-chat")) ||
+			bytes.Contains(data, []byte("private-turn")) {
+			t.Fatal("leaked credentials or local identifiers into model input")
+		}
+		requests = append(requests, data)
+		switch len(requests) {
+		case 1:
+			return mixed, nil
+		case 2:
+			return command, nil
+		default:
+			return finished, nil
+		}
+	}
+	a := openAgent(t, dir, sb, send)
+	got, err := a.Run(t.Context(), Turn{ChatID: "private-chat", ID: "private-turn", Text: "inspect"})
+	if err != nil || got != "done" || !slices.Equal(executed, []string{"one", "two"}) {
+		t.Fatalf("tool loop: %q, %v, %v", got, executed, err)
+	}
+	if err := a.sessions.Close(); err != nil {
+		t.Fatal(err)
+	}
+	a = openAgent(t, dir, sandbox{}, send)
+	got, err = a.Run(t.Context(), Turn{ChatID: "private-chat", ID: "next", Text: "follow up"})
+	if err != nil || got != "done" || len(requests) != 4 {
+		t.Fatalf("restart: %q, %v, %d requests", got, err, len(requests))
+	}
+	for i, wire := range requests[1:] {
+		prefix, _, ok := bytes.Cut(requests[i], []byte(`],"max_output_tokens":`))
+		if !ok || !bytes.HasPrefix(wire, prefix) {
+			t.Fatalf("request %d changed the previous prefix", i+2)
+		}
+	}
+	var last struct {
+		Input []jsontext.Value `json:"input"`
+	}
+	if err := json.Unmarshal(requests[3], &last); err != nil || len(last.Input) != 12 {
+		t.Fatalf("unexpected replay: %v, %d items", err, len(last.Input))
+	}
+	for i, want := range map[int]string{
+		1:  `"encrypted_content":"private-reasoning\u002f+=="`,
+		5:  `"type":"function_call_output","call_id":"image"`,
+		6:  `"type":"function_call_output","call_id":"one"`,
+		7:  `"type":"input_image","image_url":"data:image/jpeg;base64,` + base64.StdEncoding.EncodeToString(photo.Bytes()) + `"`,
+		9:  `"type":"function_call_output","call_id":"two"`,
+		10: `"text":"done"`,
+		11: `"text":"follow up"`,
+	} {
+		if !bytes.Contains(last.Input[i], []byte(want)) {
+			t.Errorf("wrong replay item %d", i)
+		}
+	}
+}
+
+func TestChatFIFOAndStop(t *testing.T) {
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		var starts []string
+		a := openAgent(t, dir, sandbox{}, func(ctx context.Context, data []byte) (string, error) {
+			var req struct {
+				Input []struct {
+					Content []struct {
+						Text string `json:"text"`
+					} `json:"content"`
+				} `json:"input"`
+			}
+			if err := json.Unmarshal(data, &req); err != nil {
+				return "", err
+			}
+			text := req.Input[len(req.Input)-1].Content[0].Text
+			starts = append(starts, text)
+			if text == "hold" {
+				<-ctx.Done()
+				return "", ctx.Err()
+			}
+			return finished, nil
+		})
+		start := func(ctx context.Context, chat, text string) <-chan error {
+			result := make(chan error, 1)
+			go func() {
+				_, err := a.Run(ctx, Turn{ChatID: chat, ID: text, Text: text})
+				result <- err
+			}()
+			synctest.Wait()
+			return result
+		}
+		ctx := t.Context()
+		first := start(ctx, "chat", "hold")
+		second := start(ctx, "chat", "second")
+		wait, cancel := context.WithCancel(ctx)
+		skipped := start(wait, "chat", "skip")
+		last := start(ctx, "chat", "last")
+		cancel()
+		if err := <-skipped; !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled waiter: %v", err)
+		}
+		if err := <-start(ctx, "other", "other"); err != nil || !slices.Equal(starts, []string{"hold", "other"}) {
+			t.Fatalf("independent chat: %v, %v", starts, err)
+		}
+		if a.Stop("other") || !a.Stop("chat") || !errors.Is(<-first, context.Canceled) {
+			t.Fatal("stop did not cancel the active model call")
+		}
+		if err := errors.Join(<-second, <-last); err != nil || a.Stop("chat") ||
+			!slices.Equal(starts, []string{"hold", "other", "second", "last"}) {
+			t.Fatalf("wrong queue order: %v, %v", starts, err)
+		}
+		if len(history(t, a, "chat")) != 5 || len(history(t, a, "other")) != 2 {
+			t.Fatal("mixed chats or journaled a canceled waiter")
+		}
+	})
+}
+
+func TestStopDuringToolCommitsReply(t *testing.T) {
+	var a *Agent
+	sb := sandbox{exec: func(ctx context.Context, req protocol.ExecRequest) (*protocol.ExecResponse, error) {
+		if !a.Stop(req.ChatID) || ctx.Err() == nil {
+			t.Error("stop did not reach the running command")
+		}
+		return nil, ctx.Err()
+	}}
+	a = openAgent(t, t.TempDir(), sb, func(context.Context, []byte) (string, error) {
+		return mixed, nil
+	})
+	if _, err := a.Run(t.Context(), Turn{ChatID: "chat", ID: "t1", Text: "run"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("stop: %v", err)
+	}
+	got := history(t, a, "chat")
+	if len(got) != 3 || got[2].Role != "tool" || len(got[2].ToolResults) != 2 ||
+		got[2].ToolResults[1].CallID != "one" || !strings.Contains(got[2].ToolResults[1].Output, "context canceled") {
+		t.Fatalf("unclosed canceled round: %+v", got)
+	}
+}
+
+func TestPartialAnswerAndProviderFailure(t *testing.T) {
+	calls := 0
+	a := openAgent(t, t.TempDir(), sandbox{}, func(_ context.Context, wire []byte) (string, error) {
+		calls++
+		if calls == 1 {
+			return `{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},
+				"usage":{"input_tokens":960,"output_tokens":1024},"output":[
+				{"type":"message","role":"assistant","content":[{"type":"output_text","text":"so far"}]},
+				{"type":"function_call","call_id":"a","name":"shell","arguments":"private-truncated"}]}`, nil
+		}
+		if !bytes.Contains(wire, []byte(`"role":"assistant","content":"so far"`)) || bytes.Contains(wire, []byte("private-truncated")) {
+			t.Error("lost partial text or replayed an incomplete call")
+		}
+		return `{"status":"failed","error":{"code":"context_length_exceeded","message":"private-body"}}`, nil
+	})
+	got, err := a.Run(t.Context(), Turn{ChatID: "chat", ID: "t1", Text: "go"})
+	if got != "so far" || !errors.Is(err, llm.ErrOutputLimit) {
+		t.Fatalf("partial response: %q, %v", got, err)
+	}
+	got, err = a.Run(t.Context(), Turn{ChatID: "chat", ID: "t2", Text: "continue"})
+	if got != "" || !errors.Is(err, llm.ErrContextLength) || calls != 2 || len(history(t, a, "chat")) != 3 {
+		t.Fatalf("unexpected retry or error: %d, %q, %v", calls, got, err)
+	}
+}
+
+func TestTurnPersistenceBarriers(t *testing.T) {
+	var a *Agent
+	a = openAgent(t, t.TempDir(), sandbox{}, func(context.Context, []byte) (string, error) {
+		if got := history(t, a, "chat"); len(got) != 1 || got[0].Text != "run" {
+			t.Fatal("user message not committed before request")
+		}
+		return command, a.sessions.Close()
+	})
+	for _, invalid := range []Turn{
+		{ChatID: "chat", ID: "empty"},
+		{ChatID: "chat", ID: "missing", MediaRefs: []string{"0000000000000000.jpeg"}},
+		{ChatID: "chat", ID: "large", Text: strings.Repeat("x", 4*4096)},
+	} {
+		if _, err := a.Run(t.Context(), invalid); err == nil {
+			t.Fatal("accepted unusable input")
+		}
+	}
+	if _, err := a.Run(t.Context(), Turn{ChatID: "chat", ID: "t1", Text: "run"}); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("should not run a command without a durable assistant step: %v", err)
+	}
+}
+
+func TestToolResultWriteFailure(t *testing.T) {
+	var a *Agent
+	sb := sandbox{exec: func(context.Context, protocol.ExecRequest) (*protocol.ExecResponse, error) {
+		return &protocol.ExecResponse{ExitCode: new(int)}, a.sessions.Close()
+	}}
+	a = openAgent(t, t.TempDir(), sb, func(context.Context, []byte) (string, error) {
+		return command, nil
+	})
+	_, err := a.Run(t.Context(), Turn{ChatID: "chat", ID: "t1", Text: "run"})
+	if !errors.Is(err, os.ErrClosed) || !strings.Contains(err.Error(), "tools may have run") {
+		t.Fatalf("missing warning about possible tool effects: %v", err)
+	}
+}
