@@ -47,10 +47,14 @@ type ToolResult struct {
 	Output string `json:"output"`
 }
 
-type Record struct {
+type recordHeader struct {
 	Type string `json:"type"`
 	Seq  uint64 `json:"seq"`
 	TS   int64  `json:"ts"`
+}
+
+type Record struct {
+	recordHeader
 	Message
 }
 
@@ -103,6 +107,7 @@ type journal struct {
 	mu sync.Mutex
 	position
 	round ToolRound
+	inbox inbox
 	err   error
 }
 
@@ -237,9 +242,9 @@ func (s *Store) recoverJournal(chatID string) error {
 		return err
 	}
 	defer file.Close()
-	var round ToolRound
-	pos, err := scan(file, func(rec Record) error {
-		return round.Add(rec.Message)
+	j := new(journal)
+	pos, err := scan(file, chatID, &j.inbox, func(rec Record) error {
+		return j.round.Add(rec.Message)
 	})
 	if err != nil {
 		return err
@@ -252,15 +257,16 @@ func (s *Store) recoverJournal(chatID string) error {
 	if err := file.Sync(); err != nil {
 		return errors.New("cannot sync recovered journal")
 	}
-	s.journals.Store(chatID, &journal{position: pos, round: round})
-	if round.Pending() {
+	j.position = pos
+	s.journals.Store(chatID, j)
+	if j.round.Pending() {
 		// The command may already have run. Close the round without retrying it.
-		_, err = s.Append(chatID, round.interrupted())
+		_, err = s.Append(chatID, j.round.interrupted())
 	}
 	return err
 }
 
-func scan(r io.Reader, visit func(Record) error) (position, error) {
+func scan(r io.Reader, chatID string, inbox *inbox, visit func(Record) error) (position, error) {
 	reader := bufio.NewReader(r)
 	var pos position
 	for {
@@ -272,16 +278,35 @@ func scan(r io.Reader, visit func(Record) error) (position, error) {
 		if err != nil {
 			return position{}, fmt.Errorf("read journal: %w", err)
 		}
-		var rec Record
-		err = json.Unmarshal(line, &rec, json.RejectUnknownMembers(true))
-		if err != nil || rec.Type != "message" || rec.Seq != pos.seq+1 || rec.TS <= 0 || !rec.Message.valid() {
+		var h recordHeader
+		if json.Unmarshal(line, &h) != nil || h.Seq != pos.seq+1 || h.TS <= 0 {
 			return position{}, fmt.Errorf("invalid journal record at byte %d", pos.size)
 		}
-		pos.seq = rec.Seq
-		pos.size += int64(len(line))
-		if err := visit(rec); err != nil {
-			return position{}, err
+		switch h.Type {
+		case "message":
+			var rec Record
+			if json.Unmarshal(line, &rec, json.RejectUnknownMembers(true)) != nil || !rec.Message.valid() {
+				return position{}, fmt.Errorf("invalid message record at byte %d", pos.size)
+			}
+			if err := visit(rec); err != nil {
+				return position{}, err
+			}
+		case "turn_intake":
+			var rec intakeRecord
+			if json.Unmarshal(line, &rec, json.RejectUnknownMembers(true)) != nil || !rec.valid(chatID) {
+				return position{}, fmt.Errorf("invalid intake record at byte %d", pos.size)
+			}
+			if inbox != nil {
+				if err := inbox.check(rec); err != nil {
+					return position{}, fmt.Errorf("invalid intake at byte %d: %w", pos.size, err)
+				}
+				inbox.commit(rec)
+			}
+		default:
+			return position{}, fmt.Errorf("unknown journal record at byte %d", pos.size)
 		}
+		pos.seq = h.Seq
+		pos.size += int64(len(line))
 	}
 }
 
@@ -331,35 +356,46 @@ func (s *Store) Append(chatID string, msg Message) (uint64, error) {
 	if err := next.Add(msg); err != nil {
 		return 0, err
 	}
-	rec := Record{Type: "message", Seq: j.seq + 1, TS: time.Now().Unix(), Message: msg}
+	rec := Record{recordHeader: j.header("message"), Message: msg}
+	if err := j.write(s.dir, chatID, rec); err != nil {
+		return 0, err
+	}
+	j.round = next
+	return j.seq, nil
+}
+
+func (j *journal) header(kind string) recordHeader {
+	return recordHeader{Type: kind, Seq: j.seq + 1, TS: time.Now().Unix()}
+}
+
+func (j *journal) write(dir *os.File, chatID string, rec any) error {
 	line, err := json.Marshal(rec, jsontext.PreserveRawStrings(true))
 	if err != nil {
-		return 0, errors.New("cannot encode session message")
+		return errors.New("cannot encode journal record")
 	}
 	line = append(line, '\n')
 	flags := os.O_WRONLY | os.O_APPEND
 	if j.size == 0 {
 		flags |= os.O_CREATE
 	}
-	file, err := j.open(s.dir, chatID, flags)
+	file, err := j.open(dir, chatID, flags)
 	if err != nil {
-		return 0, err
+		return err
 	}
 	if _, err = file.Write(line); err == nil {
 		err = file.Sync()
 	}
 	err = errors.Join(err, file.Close())
 	if err == nil && j.size == 0 {
-		err = s.dir.Sync()
+		err = dir.Sync()
 	}
 	if err != nil {
 		j.err = fmt.Errorf("persist session journal: %w", err)
-		return 0, j.err
+		return j.err
 	}
-	j.seq = rec.Seq
+	j.seq++
 	j.size += int64(len(line))
-	j.round = next
-	return rec.Seq, nil
+	return nil
 }
 
 func (s *Store) snapshot(chatID string) (*os.File, position, error) {
@@ -378,7 +414,8 @@ func (s *Store) snapshot(chatID string) (*os.File, position, error) {
 	return file, j.position, err
 }
 
-// Replay streams a fixed prefix without holding locks across the callback.
+// Replay streams only model messages from a fixed journal prefix. Intake
+// records share the sequence but are never part of the conversation.
 // Opaque provider items are only compatible with the model that produced them.
 func (s *Store) Replay(chatID, model string, visit func(Record) error) error {
 	file, end, err := s.snapshot(chatID)
@@ -386,7 +423,7 @@ func (s *Store) Replay(chatID, model string, visit func(Record) error) error {
 		return err
 	}
 	defer file.Close()
-	pos, err := scan(io.NewSectionReader(file, 0, end.size), func(rec Record) error {
+	pos, err := scan(io.NewSectionReader(file, 0, end.size), chatID, nil, func(rec Record) error {
 		if rec.Model != model {
 			rec.OpaqueItems = nil
 		}
