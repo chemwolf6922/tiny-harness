@@ -84,6 +84,9 @@ func TestPrepareText(t *testing.T) {
 		{"flat post", "post", `{"title":"Question","content":[
 			[{"tag":"at","user_id":"@_user_1"},{"tag":"text","text":"Ask "},{"tag":"at","user_id":"@_user_10"}],
 			[{"tag":"a","text":"Source","href":"https://example.org"}]]}`, "Question\nAsk @Sam\n[Source](https://example.org)"},
+		{"post with open IDs", "post", `{"en_us":{"content":[[
+			{"tag":"at","user_id":"ou_bot"},{"tag":"at","user_id":"ou_other"}
+		]]}}`, "@Sam"},
 		{"English before other locales", "post", `{"de_de":{"title":"DE","content":[]},"en_us":{"title":"EN","content":[]}}`, "EN"},
 		{"first locale in wire order", "post", `{"fr_fr":{"title":"FR","content":[]},"de_de":{"title":"DE","content":[]}}`, "FR"},
 		{"plain card", "interactive", `{"title":"Card","elements":[[{"tag":"text","text":"Update"}]]}`, "Card\nUpdate"},
@@ -103,6 +106,22 @@ func TestPrepareText(t *testing.T) {
 				t.Fatalf("prepared turn: %+v, %v", turn, err)
 			}
 		})
+	}
+}
+
+func TestQuoteResolvesOpenIDWithoutPlaceholder(t *testing.T) {
+	r := receiver(t, t.TempDir(), noLookup)
+	msg := store.Intake{ChatID: "oc_chat", MessageID: "om_reply", MessageType: "text", RawContent: `{"text":"Yes"}`, ParentID: "om_post"}
+	api := testClient(t, "feishu", func(string) *http.Response {
+		return response(200, strings.NewReader(`{"code":0,"data":{"items":[{
+			"message_id":"om_post","chat_id":"oc_chat","msg_type":"post",
+			"body":{"content":"{\"content\":[[{\"tag\":\"at\",\"user_id\":\"ou_other\"}]]}"},
+			"mentions":[{"id":"ou_other","name":"Sam"}]
+		}]}}`))
+	})
+	turn, err := r.Prepare(t.Context(), msg, api, noUpload)
+	if err != nil || turn.Text != "[Replying to: @Sam]\nYes" {
+		t.Fatalf("quoted post: %+v, %v", turn, err)
 	}
 }
 

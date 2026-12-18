@@ -75,13 +75,19 @@ func (r *Receiver) parse(kind, raw string, mentions []store.Mention) (content, e
 	data := []byte(raw)
 	names := make(map[string]string)
 	for _, m := range mentions {
-		if m.Key == "" {
-			continue
+		name := ""
+		if m.OpenID != r.botOpenID {
+			if m.Name == "" {
+				continue
+			}
+			name = "@" + strings.TrimPrefix(m.Name, "@")
 		}
-		if m.OpenID == r.botOpenID {
-			names[m.Key] = ""
-		} else if m.Name != "" {
-			names[m.Key] = "@" + m.Name
+		// Posts can reference either the placeholder or the open ID.
+		if m.Key != "" {
+			names[m.Key] = name
+		}
+		if m.OpenID != "" {
+			names[m.OpenID] = name
 		}
 	}
 	resolve := func(key string) string {
