@@ -56,17 +56,6 @@ func TestLoadFull(t *testing.T) {
 	}
 }
 
-func TestIntegerTokenCounts(t *testing.T) {
-	input := strings.NewReplacer("65536", "4e5", "32768", "128000.0").Replace(full)
-	cfg, err := Load(strings.NewReader(input))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.LLM.ContextWindow != 400_000 || cfg.LLM.MaxOutputTokens != 128_000 {
-		t.Error("incorrect integer-valued token counts")
-	}
-}
-
 func TestLoadStrict(t *testing.T) {
 	for _, extra := range []string{
 		`"secret-unknown":true`, `"Feishu":{}`, `"llm":{}`, `"search":{"unknown":0}`,
@@ -105,6 +94,8 @@ func TestInvalidFields(t *testing.T) {
 		{"output exceeds context", `65536`, `32767`},
 		{"negative window", `65536`, `-9223372036854775808`},
 		{"quoted window", `65536`, `"65536"`},
+		{"exponent window", `65536`, `4e5`},
+		{"decimal output", `32768`, `32768.0`},
 		{"fractional window", `65536`, `65536.00000000000000001`},
 		{"out of range", `65536`, `9223372036854775808`},
 		{"zero output", `32768`, `0`},

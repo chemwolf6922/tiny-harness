@@ -1,17 +1,15 @@
 package config
 
 import (
-	"encoding/json/jsontext"
-	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
-	"math"
-	"math/big"
 	"net/url"
 	"regexp"
 	"strings"
 	"unicode"
+
+	"github.com/chemwolf6922/tiny-harness/internal/strictjson"
 )
 
 type Config struct {
@@ -60,26 +58,6 @@ func (secret Secret) valid() bool {
 	return strings.TrimSpace(string(secret)) != "" && !strings.ContainsAny(string(secret), "\r\n")
 }
 
-var rejectNull = json.UnmarshalFromFunc(func(decoder *jsontext.Decoder, _ any) error {
-	if decoder.PeekKind() == 'n' {
-		return errors.New("null config value")
-	}
-	return errors.ErrUnsupported
-})
-
-var configValues = json.JoinUnmarshalers(rejectNull, json.UnmarshalFunc(decodeTokenCount))
-
-// JSON Schema accepts integer-valued numbers like 4e5. Check them without
-// rounding a fractional token count to an integer.
-func decodeTokenCount(data []byte, count *int) error {
-	number, ok := new(big.Rat).SetString(string(data))
-	if !ok || !number.IsInt() || !number.Num().IsUint64() || number.Num().Uint64() > math.MaxInt {
-		return errors.New("invalid token count")
-	}
-	*count = int(number.Num().Uint64())
-	return nil
-}
-
 func Load(reader io.Reader) (*Config, error) {
 	data, err := io.ReadAll(reader)
 	if err != nil {
@@ -94,7 +72,7 @@ func Load(reader io.Reader) (*Config, error) {
 	// GPT-5.4 defaults; deployment names alone don't tell us model capacity.
 	document.LLM.ContextWindow = 1_050_000
 	document.LLM.MaxOutputTokens = 128_000
-	if err := json.Unmarshal(data, &document, json.RejectUnknownMembers(true), json.WithUnmarshalers(configValues)); err != nil {
+	if err := strictjson.Unmarshal(data, &document); err != nil {
 		return nil, errors.New("invalid config JSON: check field names, types and duplicate keys")
 	}
 	if err := document.validate(); err != nil {

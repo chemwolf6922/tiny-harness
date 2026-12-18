@@ -6,8 +6,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"encoding/json/jsontext"
-	"encoding/json/v2"
 	"errors"
 	"io"
 	"strings"
@@ -16,6 +14,7 @@ import (
 	"github.com/chemwolf6922/tiny-harness/internal/protocol"
 	"github.com/chemwolf6922/tiny-harness/internal/sandboxclient"
 	"github.com/chemwolf6922/tiny-harness/internal/store"
+	"github.com/chemwolf6922/tiny-harness/internal/strictjson"
 )
 
 type Sandbox interface {
@@ -79,15 +78,8 @@ func Definitions() []llm.Tool {
 	}
 }
 
-var nonNull = json.UnmarshalFromFunc(func(dec *jsontext.Decoder, _ any) error {
-	if dec.PeekKind() == 'n' {
-		return errors.New("null tool argument")
-	}
-	return errors.ErrUnsupported
-})
-
 func decode(args string, dst any) bool {
-	return json.Unmarshal([]byte(args), dst, json.RejectUnknownMembers(true), json.WithUnmarshalers(nonNull)) == nil
+	return strictjson.Unmarshal([]byte(args), dst) == nil
 }
 
 func invalidArguments() result {

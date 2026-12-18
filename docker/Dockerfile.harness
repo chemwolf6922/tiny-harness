@@ -8,6 +8,7 @@ COPY internal/config/*.go ./internal/config/
 COPY internal/protocol/*.go ./internal/protocol/
 COPY internal/sandboxclient/*.go ./internal/sandboxclient/
 COPY internal/store/*.go ./internal/store/
+COPY internal/strictjson/*.go ./internal/strictjson/
 RUN --network=none CGO_ENABLED=0 go build -trimpath -o /out/harness ./cmd/harness
 
 FROM debian:bookworm-slim

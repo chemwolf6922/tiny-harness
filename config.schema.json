@@ -36,13 +36,13 @@
           "type": "integer",
           "minimum": 2,
           "default": 1050000,
-          "description": "Must be greater than max_output_tokens. Checked at startup."
+          "description": "Use a plain integer (no decimal point or exponent). Must be greater than max_output_tokens."
         },
         "max_output_tokens": {
           "type": "integer",
           "minimum": 1,
           "default": 128000,
-          "description": "Output budget including reasoning. Responses API calls require at least 16 tokens after accounting for the estimated input."
+          "description": "Output budget including reasoning, as a plain integer (no decimal point or exponent). Responses API calls require at least 16 tokens after accounting for the estimated input."
         }
       }
     },

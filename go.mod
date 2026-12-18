@@ -7,6 +7,7 @@ require (
 	github.com/larksuite/oapi-sdk-go/v3 v3.14.0
 	github.com/openai/openai-go/v4 v4.4.0
 	golang.org/x/image v0.48.0
+	golang.org/x/sys v0.51.0
 )
 
 require (

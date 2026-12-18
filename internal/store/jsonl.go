@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/chemwolf6922/tiny-harness/internal/protocol"
+	"golang.org/x/sys/unix"
 )
 
 var ErrLocked = errors.New("harness data directory is already in use")
@@ -118,7 +119,7 @@ type position struct {
 
 // Open takes the writer lock before inspecting or repairing any journals.
 func Open(dir string) (*Store, error) {
-	data, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	data, err := os.OpenFile(dir, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
 	if err != nil {
 		return nil, errors.New("cannot open harness data directory")
 	}
@@ -136,14 +137,14 @@ func Open(dir string) (*Store, error) {
 }
 
 func (s *Store) init(data *os.File) error {
-	if err := syscall.Flock(int(s.lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		if errors.Is(err, syscall.EWOULDBLOCK) {
+	if err := unix.Flock(int(s.lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		if errors.Is(err, unix.EWOULDBLOCK) {
 			return ErrLocked
 		}
 		return fmt.Errorf("lock harness data directory: %w", err)
 	}
 	for _, name := range []string{"sessions", "media"} {
-		if err := syscall.Mkdirat(int(data.Fd()), name, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+		if err := unix.Mkdirat(int(data.Fd()), name, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
 			return fmt.Errorf("create %s directory: %w", name, err)
 		}
 	}
@@ -153,7 +154,7 @@ func (s *Store) init(data *os.File) error {
 	if err := s.openMedia(data); err != nil {
 		return fmt.Errorf("check media directory: %w", err)
 	}
-	dir, err := openAt(data, "sessions", os.O_RDONLY|syscall.O_DIRECTORY)
+	dir, err := openAt(data, "sessions", os.O_RDONLY|unix.O_DIRECTORY)
 	if err != nil {
 		return fmt.Errorf("open sessions directory: %w", err)
 	}
@@ -202,7 +203,7 @@ func (s *Store) Close() error {
 
 // All names are single components relative to a pinned directory.
 func openAt(dir *os.File, name string, flags int) (*os.File, error) {
-	fd, err := syscall.Openat(int(dir.Fd()), name, flags|syscall.O_CLOEXEC|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0o600)
+	fd, err := unix.Openat(int(dir.Fd()), name, flags|unix.O_CLOEXEC|unix.O_NONBLOCK|unix.O_NOFOLLOW, 0o600)
 	runtime.KeepAlive(dir)
 	if err != nil {
 		return nil, err
@@ -216,7 +217,7 @@ func probeAndSync(dir *os.File) error {
 	if err != nil {
 		return fmt.Errorf("create write probe: %w", err)
 	}
-	if err := errors.Join(probe.Close(), syscall.Unlinkat(int(dir.Fd()), name)); err != nil {
+	if err := errors.Join(probe.Close(), unix.Unlinkat(int(dir.Fd()), name, 0)); err != nil {
 		return fmt.Errorf("clean up write probe: %w", err)
 	}
 	return dir.Sync()
