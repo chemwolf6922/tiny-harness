@@ -787,31 +787,39 @@ func TestRootErrorPreservesIOFailures(t *testing.T) {
 }
 
 func TestCanceledUploadBeforePublication(t *testing.T) {
-	for _, existing := range []bool{false, true} {
-		t.Run(fmt.Sprintf("existing=%t", existing), func(t *testing.T) {
-			ws := newTestWorkspace(t)
-			if existing {
-				if err := ws.root.WriteFile("doc", []byte("original"), filePerm); err != nil {
-					t.Fatal(err)
+	for _, named := range []bool{false, true} {
+		for _, existing := range []bool{false, true} {
+			t.Run(fmt.Sprintf("named=%t/existing=%t", named, existing), func(t *testing.T) {
+				ws := newTestWorkspace(t)
+				if existing {
+					if err := ws.root.WriteFile("doc", []byte("original"), filePerm); err != nil {
+						t.Fatal(err)
+					}
 				}
-			}
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			src := readerFunc(func(buf []byte) (int, error) {
-				cancel()
-				return copy(buf, "replacement"), io.EOF
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				src := readerFunc(func(buf []byte) (int, error) {
+					cancel()
+					return copy(buf, "replacement"), io.EOF
+				})
+				var err error
+				if named {
+					_, err = namedStage(t, ws.root).upload(ctx, "doc", src)
+				} else {
+					_, _, err = ws.WriteFileAtomic(ctx, "chat", ws.RootDir()+"/doc", src)
+				}
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("upload error = %v, want cancellation", err)
+				}
+				data, err := ws.root.ReadFile("doc")
+				if existing && (err != nil || string(data) != "original") || !existing && !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("unexpected destination: data=%q err=%v", data, err)
+				}
+				if matches, err := filepath.Glob(filepath.Join(ws.RootDir(), ".tmp-upload-*")); err != nil || len(matches) != 0 {
+					t.Errorf("remaining staging paths = %v, err = %v", matches, err)
+				}
 			})
-			if _, _, err := ws.WriteFileAtomic(ctx, "chat", ws.RootDir()+"/doc", src); !errors.Is(err, context.Canceled) {
-				t.Fatalf("upload error = %v, want cancellation", err)
-			}
-			data, err := ws.root.ReadFile("doc")
-			if existing && (err != nil || string(data) != "original") || !existing && !errors.Is(err, os.ErrNotExist) {
-				t.Errorf("unexpected destination: data=%q err=%v", data, err)
-			}
-			if matches, err := filepath.Glob(filepath.Join(ws.RootDir(), ".tmp-upload-*")); err != nil || len(matches) != 0 {
-				t.Errorf("remaining staging paths = %v, err = %v", matches, err)
-			}
-		})
+		}
 	}
 }
 
