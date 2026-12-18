@@ -14,6 +14,8 @@ import (
 
 	"github.com/chemwolf6922/tiny-harness/internal/protocol"
 	"github.com/chemwolf6922/tiny-harness/internal/store"
+	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
+	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 )
 
 // MemberCounts returns the string fields user_count and bot_count from Get Chat.
@@ -40,60 +42,40 @@ func NewReceiver(sessions *store.Store, botOpenID string, counts MemberCounts, l
 	return &Receiver{sessions: sessions, botOpenID: botOpenID, counts: counts, logger: logger}, nil
 }
 
-type identity struct {
-	OpenID string `json:"open_id"`
-}
-
-type receiveEvent struct {
-	Schema string `json:"schema"`
-	Header struct {
-		EventType string `json:"event_type"`
-	} `json:"header"`
-	Event struct {
-		Sender struct {
-			Type string   `json:"sender_type"`
-			ID   identity `json:"sender_id"`
-		} `json:"sender"`
-		Message struct {
-			ChatID      string `json:"chat_id"`
-			MessageID   string `json:"message_id"`
-			ChatType    string `json:"chat_type"`
-			MessageType string `json:"message_type"`
-			Content     string `json:"content"`
-			ParentID    string `json:"parent_id"`
-			RootID      string `json:"root_id"`
-			Mentions    []struct {
-				Key  string   `json:"key"`
-				ID   identity `json:"id"`
-				Name string   `json:"name"`
-			} `json:"mentions"`
-		} `json:"message"`
-	} `json:"event"`
-}
-
 // Receive handles the SDK's raw im.message.receive_v1 payload. A nil error
 // permits acknowledgement; only a non-nil intake needs a new chat worker.
 func (r *Receiver) Receive(ctx context.Context, payload []byte) (*store.Intake, error) {
 	received := time.Now()
-	var e receiveEvent
-	if json.Unmarshal(payload, &e) != nil || e.Schema != "2.0" || e.Header.EventType != "im.message.receive_v1" {
+	var e larkim.P2MessageReceiveV1
+	if json.Unmarshal(payload, &e) != nil || e.EventV2Base == nil || e.Schema != "2.0" ||
+		e.EventV2Base.Header == nil || e.EventV2Base.Header.EventType != "im.message.receive_v1" ||
+		e.Event == nil || e.Event.Sender == nil || e.Event.Message == nil {
 		return nil, errors.New("feishu: invalid receive event")
 	}
 	sender, m := e.Event.Sender, e.Event.Message
-	if sender.Type == "bot" {
+	if larkcore.StringValue(sender.SenderType) == "bot" {
 		return nil, nil
 	}
-	if sender.Type != "user" || sender.ID.OpenID == "" || protocol.ValidateChatID(m.ChatID) != nil {
+	if larkcore.StringValue(sender.SenderType) != "user" || sender.SenderId == nil ||
+		larkcore.StringValue(sender.SenderId.OpenId) == "" || protocol.ValidateChatID(larkcore.StringValue(m.ChatId)) != nil {
 		return nil, errors.New("feishu: invalid sender or chat")
 	}
 	msg := store.Intake{
-		ChatID: m.ChatID, MessageID: m.MessageID, ChatType: m.ChatType, SenderOpenID: sender.ID.OpenID,
-		MessageType: m.MessageType, RawContent: m.Content, ParentID: m.ParentID, RootID: m.RootID,
+		ChatID: larkcore.StringValue(m.ChatId), MessageID: larkcore.StringValue(m.MessageId),
+		ChatType: larkcore.StringValue(m.ChatType), SenderOpenID: larkcore.StringValue(sender.SenderId.OpenId),
+		MessageType: larkcore.StringValue(m.MessageType), RawContent: larkcore.StringValue(m.Content),
+		ParentID: larkcore.StringValue(m.ParentId), RootID: larkcore.StringValue(m.RootId),
 	}
 	mentioned := false
 	for _, mention := range m.Mentions {
-		mentioned = mentioned || mention.ID.OpenID == r.botOpenID
-		msg.Mentions = append(msg.Mentions, store.Mention{Key: mention.Key, OpenID: mention.ID.OpenID, Name: mention.Name})
+		if mention == nil || mention.Id == nil {
+			return nil, errors.New("feishu: invalid mention")
+		}
+		id := larkcore.StringValue(mention.Id.OpenId)
+		mentioned = mentioned || id == r.botOpenID
+		msg.Mentions = append(msg.Mentions, store.Mention{
+			Key: larkcore.StringValue(mention.Key), OpenID: id, Name: larkcore.StringValue(mention.Name),
+		})
 	}
 	if msg.ChatType == "group" {
 		// Keep a later mention from overtaking a message waiting on Get Chat.

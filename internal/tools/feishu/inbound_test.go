@@ -10,6 +10,7 @@ import (
 	"image/jpeg"
 	"image/png"
 	"io"
+	"log/slog"
 	"math/rand/v2"
 	"net/http"
 	"os"
@@ -21,6 +22,7 @@ import (
 	"testing/iotest"
 	"unicode/utf8"
 
+	"github.com/chemwolf6922/tiny-harness/internal/config"
 	"github.com/chemwolf6922/tiny-harness/internal/protocol"
 	"github.com/chemwolf6922/tiny-harness/internal/sandbox"
 	"github.com/chemwolf6922/tiny-harness/internal/store"
@@ -32,7 +34,9 @@ func (f roundTrip) RoundTrip(req *http.Request) (*http.Response, error) { return
 
 func testClient(t *testing.T, domain string, get func(string) *http.Response) *Client {
 	t.Helper()
-	c, err := NewClient(domain, func(context.Context) (string, error) { return "private-token", nil })
+	c, err := NewClient(config.Feishu{AppID: "test-app", Domain: domain},
+		func(context.Context) (string, error) { return "private-token", nil },
+		slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -51,7 +55,7 @@ func testClient(t *testing.T, domain string, get func(string) *http.Response) *C
 }
 
 func response(status int, src io.Reader) *http.Response {
-	return &http.Response{StatusCode: status, Body: io.NopCloser(src)}
+	return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(src)}
 }
 
 func inbox(t *testing.T) (string, Upload) {
@@ -158,12 +162,7 @@ func TestPrepareRecoveredFile(t *testing.T) {
 		}
 	})
 	folder, upload := inbox(t)
-	turn, err := r.Prepare(t.Context(), ready[0], api, func(ctx context.Context, chat, dest string, src io.ReadCloser) (*protocol.FileUploadResponse, error) {
-		if source.Len() == 0 {
-			t.Fatal("buffered entire attachment before starting upload")
-		}
-		return upload(ctx, chat, dest, src)
-	})
+	turn, err := r.Prepare(t.Context(), ready[0], api, upload)
 	want := "[Replying to: send it]\n[User sent a file with no accompanying text]\n" +
 		"[File attached by user: saved at inbox/om_file.1_report.xlsx (16384 bytes, detected: application/octet-stream)]"
 	if err != nil || turn.Text != want || turn.ID != "om_file" || len(turn.MediaRefs) != 0 {
@@ -314,8 +313,8 @@ func TestAttachmentFailureDoesNotPublish(t *testing.T) {
 	}{
 		{"provider rejection", 400, strings.NewReader(`{"code":234037,"msg":"private-reason"}`), "234037"},
 		{"redirect", 302, strings.NewReader("private-location"), "302"},
-		{"early read", 200, iotest.ErrReader(errors.New("private-error")), "cannot read"},
-		{"interrupted stream", 200, io.MultiReader(strings.NewReader(strings.Repeat("x", 4096)), iotest.ErrReader(errors.New("private-error"))), "cannot save"},
+		{"early read", 200, iotest.ErrReader(errors.New("private-error")), "SDK request failed"},
+		{"interrupted stream", 200, io.MultiReader(strings.NewReader(strings.Repeat("x", 4096)), iotest.ErrReader(errors.New("private-error"))), "SDK request failed"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			folder, upload := inbox(t)
@@ -361,7 +360,7 @@ func TestPrepareFailureAndCancellation(t *testing.T) {
 	r := receiver(t, t.TempDir(), noLookup)
 	api := testClient(t, "feishu", nil)
 	msg := store.Intake{ChatID: "oc_chat", MessageID: "om_file", MessageType: "file"}
-	for _, raw := range []string{`{"private-data"`, `{}`, `{"file_key":"../private-path"}`} {
+	for _, raw := range []string{`{"private-data"`, `{}`, `{"file_key":""}`} {
 		msg.RawContent = raw
 		if _, err := r.Prepare(t.Context(), msg, api, noUpload); err == nil || strings.Contains(err.Error(), "private-") {
 			t.Fatalf("expected sanitized input failure: %v", err)

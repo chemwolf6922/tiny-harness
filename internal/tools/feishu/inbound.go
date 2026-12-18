@@ -13,6 +13,8 @@ import (
 	"github.com/chemwolf6922/tiny-harness/internal/agent"
 	"github.com/chemwolf6922/tiny-harness/internal/protocol"
 	"github.com/chemwolf6922/tiny-harness/internal/store"
+	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
+	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 )
 
 const attachmentsOmitted = "[Attachments omitted. Ask the user to resend them directly if needed.]"
@@ -103,34 +105,49 @@ func (r *Receiver) preview(ctx context.Context, api *Client, chatID, id string) 
 	if err != nil {
 		return "", err
 	}
-	root := slices.IndexFunc(items, func(item messageItem) bool { return item.ID == id })
-	if root < 0 || items[root].ChatID != chatID {
+	root := slices.IndexFunc(items, func(item *larkim.Message) bool {
+		return item != nil && larkcore.StringValue(item.MessageId) == id
+	})
+	if root < 0 || larkcore.StringValue(items[root].ChatId) != chatID {
 		return "", errors.New("feishu: unexpected message in response")
 	}
-	if items[root].Deleted {
+	if larkcore.BoolValue(items[root].Deleted) {
 		return "[Message deleted]", nil
 	}
 	var lines []string
-	if items[root].Type == "merge_forward" {
+	if larkcore.StringValue(items[root].MsgType) == "merge_forward" {
 		lines = append(lines, "[Forwarded messages]")
 	} else {
 		items = items[root : root+1]
 	}
 	omitted := false
 	for _, item := range items {
-		if item.Deleted || item.Type == "merge_forward" {
+		if item == nil {
+			return "", errors.New("feishu: invalid message in response")
+		}
+		kind := larkcore.StringValue(item.MsgType)
+		if larkcore.BoolValue(item.Deleted) || kind == "merge_forward" {
 			continue
 		}
-		switch item.Type {
+		switch kind {
 		case "image", "file", "media", "audio":
 			omitted = true
 			continue
 		}
 		var mentions []store.Mention
 		for _, m := range item.Mentions {
-			mentions = append(mentions, store.Mention{Key: m.Key, OpenID: m.ID, Name: m.Name})
+			if m == nil {
+				return "", errors.New("feishu: invalid mention in response")
+			}
+			mentions = append(mentions, store.Mention{
+				Key: larkcore.StringValue(m.Key), OpenID: larkcore.StringValue(m.Id), Name: larkcore.StringValue(m.Name),
+			})
 		}
-		body, err := r.parse(item.Type, item.Body.Content, mentions)
+		raw := ""
+		if item.Body != nil {
+			raw = larkcore.StringValue(item.Body.Content)
+		}
+		body, err := r.parse(kind, raw, mentions)
 		if errors.Is(err, errContent) && len(items) > 1 {
 			r.logger.WarnContext(ctx, "feishu: unreadable forwarded message")
 			lines = append(lines, "[Forwarded message content unavailable]")
