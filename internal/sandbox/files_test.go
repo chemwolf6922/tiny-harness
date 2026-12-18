@@ -288,6 +288,24 @@ func TestWriteFileAtomicReplacementAndRollback(t *testing.T) {
 	}
 }
 
+func TestReadlinkPinnedWithUnderreportedSize(t *testing.T) {
+	w := newTestWorkspace(t)
+	if err := w.root.Symlink("relative/target", "link"); err != nil {
+		t.Fatal(err)
+	}
+	f, err := w.root.OpenFile("link", oPath, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := w.root.Remove("link"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := readlinkPinned(f, 0); err != nil || got != "relative/target" {
+		t.Fatalf("pinned link: %q, %v", got, err)
+	}
+}
+
 func TestSymlinkContainment(t *testing.T) {
 	w := newTestWorkspace(t)
 	if err := w.EnsureChatDirs("c1"); err != nil {
@@ -830,6 +848,24 @@ func namedStage(t *testing.T, root *os.Root) *stagedFile {
 		t.Fatal(err)
 	}
 	return file
+}
+
+func TestNamedStagePublication(t *testing.T) {
+	w := newTestWorkspace(t)
+	for _, contents := range []string{"initial", "replacement"} {
+		tmp := namedStage(t, w.root)
+		staged := tmp.name
+		n, err := tmp.upload(t.Context(), "doc", strings.NewReader(contents))
+		if err != nil || n != int64(len(contents)) {
+			t.Fatalf("upload: %d, %v", n, err)
+		}
+		if got, err := w.root.ReadFile("doc"); err != nil || string(got) != contents {
+			t.Fatalf("published %q, %v", got, err)
+		}
+		if _, err := w.root.Lstat(staged); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("staging entry not removed: %v", err)
+		}
+	}
 }
 
 func TestUploadDetectsStagingTruncation(t *testing.T) {

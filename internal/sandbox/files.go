@@ -479,20 +479,22 @@ func (w *Workspace) OpenFileForRead(chatID, rawPath string) (*FileHandle, error)
 	return nil, fmt.Errorf("%w: too many levels of symbolic links", ErrInvalidPath)
 }
 
-// The symlink inode is pinned, so its size determines the entire target.
+// Virtual filesystems can report a zero size for a nonempty target. A full
+// readlinkat buffer does not distinguish an exact fit from truncation.
 func readlinkPinned(f *os.File, size int64) (string, error) {
-	buf := make([]byte, size+1)
 	var empty byte
-	n, _, errno := syscall.Syscall6(syscall.SYS_READLINKAT, f.Fd(), uintptr(unsafe.Pointer(&empty)),
-		uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)), 0, 0)
-	runtime.KeepAlive(f)
-	if errno != 0 {
-		return "", errno
+	for capacity := size + 1; ; capacity *= 2 {
+		buf := make([]byte, capacity)
+		n, _, errno := syscall.Syscall6(syscall.SYS_READLINKAT, f.Fd(), uintptr(unsafe.Pointer(&empty)),
+			uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)), 0, 0)
+		runtime.KeepAlive(f)
+		if errno != 0 {
+			return "", errno
+		}
+		if n < uintptr(len(buf)) {
+			return string(buf[:n]), nil
+		}
 	}
-	if n == uintptr(len(buf)) {
-		return "", syscall.ENAMETOOLONG
-	}
-	return string(buf[:n]), nil
 }
 
 // CreateSpoolFile atomically creates a fresh regular file at
