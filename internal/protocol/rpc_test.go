@@ -131,17 +131,15 @@ func TestJSONWireShape(t *testing.T) {
 	}
 
 	fullExecReq, err := json.Marshal(ExecRequest{
-		ChatID:         "c1",
-		CallID:         "k1",
-		Cmd:            "python3",
-		Cwd:            "sub",
-		TTY:            true,
-		Rows:           30,
-		Cols:           120,
-		YieldMs:        5000,
-		TimeoutSec:     60,
-		MaxInlineChars: 8000,
-		MaxSpoolBytes:  1024,
+		ChatID:     "c1",
+		CallID:     "k1",
+		Cmd:        "python3",
+		Cwd:        "sub",
+		TTY:        true,
+		Rows:       30,
+		Cols:       120,
+		YieldMs:    5000,
+		TimeoutSec: 60,
 	})
 	if err != nil {
 		t.Fatalf("marshal full ExecRequest: %v", err)
@@ -150,7 +148,7 @@ func TestJSONWireShape(t *testing.T) {
 	if err := json.Unmarshal(fullExecReq, &fullReqMap); err != nil {
 		t.Fatalf("unmarshal full ExecRequest: %v", err)
 	}
-	for _, key := range []string{"chat_id", "call_id", "cmd", "cwd", "tty", "rows", "cols", "yield_ms", "timeout_sec", "max_inline_chars", "max_spool_bytes"} {
+	for _, key := range []string{"chat_id", "call_id", "cmd", "cwd", "tty", "rows", "cols", "yield_ms", "timeout_sec"} {
 		if _, ok := fullReqMap[key]; !ok {
 			t.Errorf("full ExecRequest missing key %q in %s", key, fullExecReq)
 		}
@@ -159,12 +157,11 @@ func TestJSONWireShape(t *testing.T) {
 	// ExecInputRequest & ExecKillRequest JSON keys and control-key round-trip.
 	wantInput := "yes\n\x03\x1b[A"
 	inputJSON, err := json.Marshal(ExecInputRequest{
-		ChatID:         "c1",
-		SessionID:      "sess_1",
-		Input:          wantInput,
-		CloseStdin:     true,
-		YieldMs:        2000,
-		MaxInlineChars: 4000,
+		ChatID:     "c1",
+		SessionID:  "sess_1",
+		Input:      wantInput,
+		CloseStdin: true,
+		YieldMs:    2000,
 	})
 	if err != nil {
 		t.Fatalf("marshal ExecInputRequest: %v", err)
@@ -173,7 +170,7 @@ func TestJSONWireShape(t *testing.T) {
 	if err := json.Unmarshal(inputJSON, &inputMap); err != nil {
 		t.Fatalf("unmarshal ExecInputRequest: %v", err)
 	}
-	for _, key := range []string{"chat_id", "session_id", "input", "close_stdin", "yield_ms", "max_inline_chars"} {
+	for _, key := range []string{"chat_id", "session_id", "input", "close_stdin", "yield_ms"} {
 		if _, ok := inputMap[key]; !ok {
 			t.Errorf("ExecInputRequest missing key %q in %s", key, inputJSON)
 		}
