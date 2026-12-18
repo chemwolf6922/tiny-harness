@@ -22,6 +22,7 @@ type MemberCounts func(ctx context.Context, chatID string) (users, bots string, 
 type Receiver struct {
 	sessions  *store.Store
 	botOpenID string
+	startedMS int64
 	counts    MemberCounts
 	logger    *slog.Logger
 	groups    sync.Map // chat ID -> *group
@@ -37,7 +38,10 @@ func NewReceiver(sessions *store.Store, botOpenID string, counts MemberCounts, l
 	if sessions == nil || botOpenID == "" || counts == nil || logger == nil {
 		return nil, errors.New("feishu: missing store, bot identity, member lookup or logger")
 	}
-	return &Receiver{sessions: sessions, botOpenID: botOpenID, counts: counts, logger: logger}, nil
+	return &Receiver{
+		sessions: sessions, botOpenID: botOpenID, startedMS: time.Now().UnixMilli(),
+		counts: counts, logger: logger,
+	}, nil
 }
 
 type identity struct {
@@ -57,6 +61,7 @@ type receiveEvent struct {
 		Message struct {
 			ChatID      string `json:"chat_id"`
 			MessageID   string `json:"message_id"`
+			CreateTime  string `json:"create_time"`
 			ChatType    string `json:"chat_type"`
 			MessageType string `json:"message_type"`
 			Content     string `json:"content"`
@@ -85,6 +90,15 @@ func (r *Receiver) Receive(ctx context.Context, payload []byte) (*store.Intake, 
 	}
 	if sender.Type != "user" || sender.ID.OpenID == "" || protocol.ValidateChatID(m.ChatID) != nil {
 		return nil, errors.New("feishu: invalid sender or chat")
+	}
+	createdMS, err := strconv.ParseInt(m.CreateTime, 10, 64)
+	if err != nil || createdMS <= 0 {
+		return nil, errors.New("feishu: invalid message creation time")
+	}
+	// Acknowledge delayed deliveries without creating a startup backlog.
+	// Previously accepted messages resume from the journal, not this path.
+	if createdMS < r.startedMS {
+		return nil, nil
 	}
 	msg := store.Intake{
 		ChatID: m.ChatID, MessageID: m.MessageID, ChatType: m.ChatType, SenderOpenID: sender.ID.OpenID,

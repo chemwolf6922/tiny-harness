@@ -106,10 +106,10 @@ func TestPrepareText(t *testing.T) {
 	}
 }
 
-func TestPrepareRecoveredFile(t *testing.T) {
+func TestPrepareFileAcceptedBeforeRestart(t *testing.T) {
 	dir := t.TempDir()
 	r := receiver(t, dir, noLookup)
-	event := strings.Replace(fileEvent, `"group"`, `"p2p"`, 1)
+	event := strings.Replace(fileEvent(), `"group"`, `"p2p"`, 1)
 	if start, err := r.Receive(t.Context(), []byte(event)); err != nil || start == nil {
 		t.Fatalf("intake: %+v, %v", start, err)
 	}
