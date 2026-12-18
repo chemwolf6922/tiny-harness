@@ -26,21 +26,30 @@ import (
 	"github.com/chemwolf6922/tiny-harness/internal/protocol"
 	"github.com/chemwolf6922/tiny-harness/internal/sandbox"
 	"github.com/chemwolf6922/tiny-harness/internal/store"
+	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
 )
 
 type roundTrip func(*http.Request) (*http.Response, error)
 
 func (f roundTrip) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 
+func withTenantToken(next roundTrip) roundTrip {
+	return func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == larkcore.TenantAccessTokenInternalUrlPath {
+			return response(200, strings.NewReader(`{"code":0,"tenant_access_token":"private-token","expire":7200}`)), nil
+		}
+		return next(req)
+	}
+}
+
 func testClient(t *testing.T, domain string, get func(string) *http.Response) *Client {
 	t.Helper()
-	c, err := NewClient(config.Feishu{AppID: "test-app", Domain: domain},
-		func(context.Context) (string, error) { return "private-token", nil },
+	c, err := NewClient(config.Feishu{AppID: "test-app", AppSecret: "private-secret", Domain: domain},
 		slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
-	c.transport = roundTrip(func(req *http.Request) (*http.Response, error) {
+	c.transport = withTenantToken(func(req *http.Request) (*http.Response, error) {
 		host := "open.feishu.cn"
 		if domain == "lark" {
 			host = "open.larksuite.com"
@@ -82,7 +91,6 @@ func noUpload(context.Context, string, string, io.ReadCloser) (*protocol.FileUpl
 
 func TestPrepareText(t *testing.T) {
 	r := receiver(t, t.TempDir(), noLookup)
-	api := testClient(t, "feishu", nil)
 	for _, test := range []struct{ name, kind, raw, want string }{
 		{"whole mention keys", "text", `{"text":"@_user_1 ask @_user_10 about @_user_11"}`, "ask @Sam about @_user_11"},
 		{"flat post", "post", `{"title":"Question","content":[
@@ -105,7 +113,7 @@ func TestPrepareText(t *testing.T) {
 				ChatID: "oc_chat", MessageID: "om_text", MessageType: test.kind, RawContent: test.raw,
 				Mentions: []store.Mention{{Key: "@_user_1", OpenID: "ou_bot"}, {Key: "@_user_10", OpenID: "ou_other", Name: "Sam"}},
 			}
-			turn, err := r.Prepare(t.Context(), msg, api, noUpload)
+			turn, err := r.Prepare(t.Context(), msg)
 			if err != nil || turn.ChatID != msg.ChatID || turn.ID != msg.MessageID || turn.Text != test.want || len(turn.MediaRefs) != 0 {
 				t.Fatalf("prepared turn: %+v, %v", turn, err)
 			}
@@ -116,14 +124,14 @@ func TestPrepareText(t *testing.T) {
 func TestQuoteResolvesOpenIDWithoutPlaceholder(t *testing.T) {
 	r := receiver(t, t.TempDir(), noLookup)
 	msg := store.Intake{ChatID: "oc_chat", MessageID: "om_reply", MessageType: "text", RawContent: `{"text":"Yes"}`, ParentID: "om_post"}
-	api := testClient(t, "feishu", func(string) *http.Response {
+	r.api = testClient(t, "feishu", func(string) *http.Response {
 		return response(200, strings.NewReader(`{"code":0,"data":{"items":[{
 			"message_id":"om_post","chat_id":"oc_chat","msg_type":"post",
 			"body":{"content":"{\"content\":[[{\"tag\":\"at\",\"user_id\":\"ou_other\"}]]}"},
 			"mentions":[{"id":"ou_other","name":"Sam"}]
 		}]}}`))
 	})
-	turn, err := r.Prepare(t.Context(), msg, api, noUpload)
+	turn, err := r.Prepare(t.Context(), msg)
 	if err != nil || turn.Text != "[Replying to: @Sam]\nYes" {
 		t.Fatalf("quoted post: %+v, %v", turn, err)
 	}
@@ -133,7 +141,7 @@ func TestPrepareRecoveredFile(t *testing.T) {
 	dir := t.TempDir()
 	r := receiver(t, dir, noLookup)
 	event := strings.Replace(fileEvent, `"group"`, `"p2p"`, 1)
-	if start, err := r.Receive(t.Context(), []byte(event)); err != nil || start == nil {
+	if start, err := receive(r, t.Context(), event); err != nil || start == nil {
 		t.Fatalf("intake: %+v, %v", start, err)
 	}
 	if err := r.sessions.Close(); err != nil {
@@ -162,7 +170,8 @@ func TestPrepareRecoveredFile(t *testing.T) {
 		}
 	})
 	folder, upload := inbox(t)
-	turn, err := r.Prepare(t.Context(), ready[0], api, upload)
+	r.api, r.upload = api, upload
+	turn, err := r.Prepare(t.Context(), ready[0])
 	want := "[Replying to: send it]\n[User sent a file with no accompanying text]\n" +
 		"[File attached by user: saved at inbox/om_file.1_report.xlsx (16384 bytes, detected: application/octet-stream)]"
 	if err != nil || turn.Text != want || turn.ID != "om_file" || len(turn.MediaRefs) != 0 {
@@ -196,7 +205,8 @@ func TestPreparePostImages(t *testing.T) {
 		paths = append(paths, path)
 		return response(200, bytes.NewReader(images[len(paths)-1].Bytes()))
 	})
-	turn, err := r.Prepare(t.Context(), msg, api, upload)
+	r.api, r.upload = api, upload
+	turn, err := r.Prepare(t.Context(), msg)
 	if err != nil || !strings.HasPrefix(turn.Text, "Charts\n") || len(turn.MediaRefs) != 2 || !slices.Equal(paths, []string{
 		"/open-apis/im/v1/messages/om_post/resources/img_one?type=image",
 		"/open-apis/im/v1/messages/om_post/resources/img_two?type=image",
@@ -223,7 +233,7 @@ func TestPreparePostImages(t *testing.T) {
 func TestPrepareForwardAndRootReply(t *testing.T) {
 	r := receiver(t, t.TempDir(), noLookup)
 	msg := store.Intake{ChatID: "oc_chat", MessageID: "om_forward", MessageType: "merge_forward", RootID: "om_root"}
-	api := testClient(t, "feishu", func(path string) *http.Response {
+	r.api = testClient(t, "feishu", func(path string) *http.Response {
 		switch path {
 		case "/open-apis/im/v1/messages/om_root":
 			return response(200, strings.NewReader(`{"code":0,"data":{"items":[
@@ -242,7 +252,7 @@ func TestPrepareForwardAndRootReply(t *testing.T) {
 			return nil
 		}
 	})
-	turn, err := r.Prepare(t.Context(), msg, api, noUpload)
+	turn, err := r.Prepare(t.Context(), msg)
 	want := "[Replying to: original message unavailable]\n[Forwarded messages]\nLook\nHere\n" +
 		"[Attachments omitted. Ask the user to resend them directly if needed.]"
 	if err != nil || turn.Text != want {
@@ -253,7 +263,7 @@ func TestPrepareForwardAndRootReply(t *testing.T) {
 func TestForwardRetainsSiblingsAndNotesCardImages(t *testing.T) {
 	r := receiver(t, t.TempDir(), noLookup)
 	msg := store.Intake{ChatID: "oc_chat", MessageID: "om_forward", MessageType: "merge_forward"}
-	api := testClient(t, "lark", func(string) *http.Response {
+	r.api = testClient(t, "lark", func(string) *http.Response {
 		return response(200, strings.NewReader(`{"code":0,"data":{"items":[
 			{"message_id":"om_forward","chat_id":"oc_chat","msg_type":"merge_forward"},
 			{"msg_type":"calendar","body":{"content":"{\"text\":{},\"summary\":\"Meeting\",\"elements\":[{}]}"}},
@@ -261,7 +271,7 @@ func TestForwardRetainsSiblingsAndNotesCardImages(t *testing.T) {
 			{"msg_type":"interactive","body":{"content":"{\"title\":\"Agenda\",\"elements\":[[{\"tag\":\"img\",\"image_key\":\"unused\"}]]}"}}
 		]}}`))
 	})
-	turn, err := r.Prepare(t.Context(), msg, api, noUpload)
+	turn, err := r.Prepare(t.Context(), msg)
 	want := "[Forwarded messages]\nMeeting\n[Forwarded message content unavailable]\nAgenda\n" +
 		"[Attachments omitted. Ask the user to resend them directly if needed.]"
 	if err != nil || turn.Text != want {
@@ -272,7 +282,8 @@ func TestForwardRetainsSiblingsAndNotesCardImages(t *testing.T) {
 func TestPrepareAttachmentNames(t *testing.T) {
 	r := receiver(t, t.TempDir(), noLookup)
 	folder, upload := inbox(t)
-	api := testClient(t, "feishu", func(path string) *http.Response {
+	r.upload = upload
+	r.api = testClient(t, "feishu", func(path string) *http.Response {
 		if !strings.HasSuffix(path, "/resources/file_key?type=file") {
 			t.Fatalf("wrong resource: %s", path)
 		}
@@ -285,7 +296,7 @@ func TestPrepareAttachmentNames(t *testing.T) {
 		{MessageID: "om_four", MessageType: "audio", RawContent: `{"file_key":"file_key"}`},
 	} {
 		msg.ChatID = "oc_chat"
-		if _, err := r.Prepare(t.Context(), msg, api, upload); err != nil {
+		if _, err := r.Prepare(t.Context(), msg); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -323,7 +334,8 @@ func TestAttachmentFailureDoesNotPublish(t *testing.T) {
 				resp.Header = http.Header{"Location": {"https://example.org/private-location"}}
 				return resp
 			})
-			turn, err := r.Prepare(t.Context(), msg, api, upload)
+			r.api, r.upload = api, upload
+			turn, err := r.Prepare(t.Context(), msg)
 			if err == nil || !strings.Contains(err.Error(), test.want) || strings.Contains(err.Error(), "private-") || turn.Text != "" {
 				t.Fatalf("expected sanitized failure: %+v, %v", turn, err)
 			}
@@ -339,18 +351,19 @@ func TestProviderControlsAttachmentSize(t *testing.T) {
 	msg := store.Intake{ChatID: "oc_chat", MessageID: "om_large", MessageType: "file", RawContent: `{"file_key":"file_1"}`}
 	// A successful response one byte over Lark's documented 100 MB limit.
 	const size = (100 << 20) + 1
-	api := testClient(t, "feishu", func(string) *http.Response {
+	r.api = testClient(t, "feishu", func(string) *http.Response {
 		resp := response(200, io.LimitReader(rand.NewChaCha8([32]byte{}), size))
 		resp.ContentLength = size
 		return resp
 	})
 	var transferred int64
-	_, err := r.Prepare(t.Context(), msg, api, func(_ context.Context, chat, dest string, src io.ReadCloser) (*protocol.FileUploadResponse, error) {
+	r.upload = func(_ context.Context, chat, dest string, src io.ReadCloser) (*protocol.FileUploadResponse, error) {
 		defer src.Close()
 		n, err := io.Copy(io.Discard, src)
 		transferred = n
 		return &protocol.FileUploadResponse{Path: "chats/" + chat + "/" + dest, Bytes: n}, err
-	})
+	}
+	_, err := r.Prepare(t.Context(), msg)
 	if err != nil || transferred != size {
 		t.Fatalf("attachment rejected or truncated at %d bytes: %v", transferred, err)
 	}
@@ -358,27 +371,27 @@ func TestProviderControlsAttachmentSize(t *testing.T) {
 
 func TestPrepareFailureAndCancellation(t *testing.T) {
 	r := receiver(t, t.TempDir(), noLookup)
-	api := testClient(t, "feishu", nil)
 	msg := store.Intake{ChatID: "oc_chat", MessageID: "om_file", MessageType: "file"}
 	for _, raw := range []string{`{"private-data"`, `{}`, `{"file_key":""}`} {
 		msg.RawContent = raw
-		if _, err := r.Prepare(t.Context(), msg, api, noUpload); err == nil || strings.Contains(err.Error(), "private-") {
+		if _, err := r.Prepare(t.Context(), msg); err == nil || strings.Contains(err.Error(), "private-") {
 			t.Fatalf("expected sanitized input failure: %v", err)
 		}
 	}
 	msg.RawContent = `{"file_key":"file_1"}`
-	api.token = func(context.Context) (string, error) { return "", errors.New("private-provider-error") }
-	if _, err := r.Prepare(t.Context(), msg, api, noUpload); err == nil || strings.Contains(err.Error(), "private-") {
+	r.api.transport = roundTrip(func(*http.Request) (*http.Response, error) { return nil, errors.New("private-provider-error") })
+	if _, err := r.Prepare(t.Context(), msg); err == nil || strings.Contains(err.Error(), "private-") {
 		t.Fatalf("expected sanitized token failure: %v", err)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	api = testClient(t, "feishu", func(string) *http.Response { return response(200, strings.NewReader("data")) })
-	turn, err := r.Prepare(ctx, msg, api, func(ctx context.Context, _, _ string, src io.ReadCloser) (*protocol.FileUploadResponse, error) {
+	r.api = testClient(t, "feishu", func(string) *http.Response { return response(200, strings.NewReader("data")) })
+	r.upload = func(ctx context.Context, _, _ string, src io.ReadCloser) (*protocol.FileUploadResponse, error) {
 		defer src.Close()
 		cancel()
 		return nil, ctx.Err()
-	})
+	}
+	turn, err := r.Prepare(ctx, msg)
 	if !errors.Is(err, context.Canceled) || turn.Text != "" {
 		t.Fatalf("canceled upload: %+v, %v", turn, err)
 	}
@@ -391,7 +404,8 @@ func TestUnavailablePreviewKeepsOriginal(t *testing.T) {
 	api := testClient(t, "feishu", func(string) *http.Response {
 		return response(200, strings.NewReader("unsupported data"))
 	})
-	turn, err := r.Prepare(t.Context(), msg, api, upload)
+	r.api, r.upload = api, upload
+	turn, err := r.Prepare(t.Context(), msg)
 	if err != nil || len(turn.MediaRefs) != 0 || !strings.Contains(turn.Text, "preview unavailable") {
 		t.Fatalf("missing preview notice: %+v, %v", turn, err)
 	}

@@ -14,9 +14,6 @@ import (
 // SendMessage makes one Markdown send attempt. Nothing is retried or saved,
 // including when an error leaves remote delivery uncertain.
 func (c *Client) SendMessage(ctx context.Context, chatID, text string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	if err := protocol.ValidateChatID(chatID); err != nil {
 		return err
 	}
@@ -36,13 +33,12 @@ func (c *Client) SendMessage(ctx context.Context, chatID, text string) error {
 	resp, err := c.sdk.Im.Message.Create(ctx,
 		larkim.NewCreateMessageReqBuilder().ReceiveIdType("chat_id").
 			Body(larkim.NewCreateMessageReqBodyBuilder().
-				ReceiveId(chatID).MsgType("interactive").Content(string(card)).Build()).Build(),
-		token)
+				ReceiveId(chatID).MsgType("interactive").Content(string(card)).Build()).Build(), token.use)
 	if err != nil {
-		return sdkError(ctx, err)
+		return c.rejected(token, sdkError(ctx, err))
 	}
 	if !resp.Success() {
-		return &HTTPError{StatusCode: resp.StatusCode, Code: resp.Code}
+		return c.rejected(token, &HTTPError{StatusCode: resp.StatusCode, Code: resp.Code})
 	}
 	if resp.Data == nil || resp.Data.MessageId == nil || *resp.Data.MessageId == "" {
 		return errors.New("feishu: invalid send response")

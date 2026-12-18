@@ -17,6 +17,7 @@ import (
 	"testing/iotest"
 
 	"github.com/chemwolf6922/tiny-harness/internal/config"
+	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
 )
 
 func cardText(t *testing.T, data []byte) string {
@@ -57,7 +58,7 @@ func TestSendMessage(t *testing.T) {
 		} {
 			c := testClient(t, domain, nil)
 			calls := 0
-			c.transport = roundTrip(func(req *http.Request) (*http.Response, error) {
+			c.transport = withTenantToken(func(req *http.Request) (*http.Response, error) {
 				calls++
 				host := "open.feishu.cn"
 				if domain == "lark" {
@@ -79,6 +80,48 @@ func TestSendMessage(t *testing.T) {
 				t.Fatalf("send: %v, calls=%d", err, calls)
 			}
 		}
+	}
+}
+
+func TestSDKTenantTokenReusedUntilRejection(t *testing.T) {
+	c := testClient(t, "lark", nil)
+	var auth, sends int
+	c.transport = roundTrip(func(req *http.Request) (*http.Response, error) {
+		if req.Method != http.MethodPost || req.URL.Host != "open.larksuite.com" {
+			t.Fatal("wrong Lark API region")
+		}
+		if req.URL.Path == larkcore.TenantAccessTokenInternalUrlPath {
+			auth++
+			var body larkcore.SelfBuiltTenantAccessTokenReq
+			if json.UnmarshalRead(req.Body, &body) != nil || body.AppID == "" || body.AppSecret != "private-secret" {
+				t.Fatal("missing tenant credentials")
+			}
+			if auth == 1 {
+				return response(200, strings.NewReader(`{"code":0,"tenant_access_token":"private-token","expire":7200}`)), nil
+			}
+			return response(200, strings.NewReader(`{"code":0,"tenant_access_token":"private-fresh","expire":7200}`)), nil
+		}
+		sends++
+		want := "Bearer private-token"
+		if sends == 3 {
+			want = "Bearer private-fresh"
+		}
+		if req.Header.Get("Authorization") != want {
+			t.Fatal("did not use the SDK token")
+		}
+		if sends == 2 {
+			return response(200, strings.NewReader(`{"code":99991663}`)), nil
+		}
+		return response(200, strings.NewReader(`{"code":0,"data":{"message_id":"om_sent"}}`)), nil
+	})
+	if err := c.SendMessage(t.Context(), "oc_chat", "first"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.SendMessage(t.Context(), "oc_chat", "second"); err == nil || auth != 1 || sends != 2 {
+		t.Fatalf("expected one failed send with cached token: %v, token requests=%d sends=%d", err, auth, sends)
+	}
+	if err := c.SendMessage(t.Context(), "oc_chat", "third"); err != nil || auth != 2 || sends != 3 {
+		t.Fatalf("next independent send did not refresh: %v, token requests=%d sends=%d", err, auth, sends)
 	}
 }
 
@@ -107,7 +150,7 @@ func TestSendStopsWithoutRetry(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			c := testClient(t, "feishu", nil)
 			calls := 0
-			c.transport = roundTrip(func(*http.Request) (*http.Response, error) {
+			c.transport = withTenantToken(func(*http.Request) (*http.Response, error) {
 				calls++
 				if test.err != nil {
 					return nil, test.err
@@ -127,7 +170,7 @@ func TestSendStopsWithoutRetry(t *testing.T) {
 func TestSendReadFailure(t *testing.T) {
 	c := testClient(t, "feishu", nil)
 	calls := 0
-	c.transport = roundTrip(func(*http.Request) (*http.Response, error) {
+	c.transport = withTenantToken(func(*http.Request) (*http.Response, error) {
 		calls++
 		return response(200, io.MultiReader(strings.NewReader(`{"code":0,"data":{"message_id":"om_sent"}}`),
 			iotest.ErrReader(errors.New("private-read-error")))), nil
@@ -147,9 +190,16 @@ func TestSendValidationAndCancellation(t *testing.T) {
 	if err := c.SendMessage(t.Context(), "../private-chat", "Hello"); err == nil {
 		t.Fatal("expected invalid local chat identity")
 	}
-	c.token = func(context.Context) (string, error) { return "", errors.New("private-token-error") }
-	if err := c.SendMessage(t.Context(), "oc_chat", "Hello"); err == nil || strings.Contains(err.Error(), "private-") {
-		t.Fatalf("token failure: %v", err)
+	for _, body := range []string{`{"code":230099,"msg":"private-token-error"}`, `{"code":0}`} {
+		c.transport = roundTrip(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Path != larkcore.TenantAccessTokenInternalUrlPath {
+				t.Fatal("sent message after failed token request")
+			}
+			return response(200, strings.NewReader(body)), nil
+		})
+		if err := c.SendMessage(t.Context(), "oc_chat", "Hello"); err == nil || strings.Contains(err.Error(), "private-") {
+			t.Fatalf("token failure: %v", err)
+		}
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
@@ -160,7 +210,7 @@ func TestSendValidationAndCancellation(t *testing.T) {
 	ctx, cancel = context.WithCancel(t.Context())
 	defer cancel()
 	calls := 0
-	c.transport = roundTrip(func(req *http.Request) (*http.Response, error) {
+	c.transport = withTenantToken(func(req *http.Request) (*http.Response, error) {
 		calls++
 		cancel()
 		return nil, req.Context().Err()
@@ -174,8 +224,7 @@ func TestSendValidationAndCancellation(t *testing.T) {
 func TestSDKLoggingDoesNotExposeDiagnostics(t *testing.T) {
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	_, err := NewClient(config.Feishu{AppID: "test-app", Domain: "feishu"},
-		func(context.Context) (string, error) { return "private-token", nil }, logger)
+	_, err := NewClient(config.Feishu{AppID: "test-app", AppSecret: "private-secret", Domain: "feishu"}, logger)
 	if err != nil {
 		t.Fatal(err)
 	}

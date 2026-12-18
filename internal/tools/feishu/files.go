@@ -3,7 +3,7 @@
 package feishu
 
 import (
-	"bufio"
+	"bytes"
 	"cmp"
 	"context"
 	"errors"
@@ -55,36 +55,14 @@ func inboxPath(messageID string, index int, file attachment, mediaType string) (
 	return "inbox/" + prefix + name, nil
 }
 
-func (c *Client) save(ctx context.Context, msg store.Intake, index int, file attachment, upload Upload, snapshot io.Writer) (string, error) {
-	src, err := c.resource(ctx, msg.MessageID, file)
-	if err != nil {
-		return "", err
-	}
-	// DetectContentType examines at most 512 bytes. Peek keeps them in the
-	// upload and leaves any subsequent read error visible to the sandbox.
-	const sniff = 512
-	buf := bufio.NewReaderSize(src, sniff)
-	head, err := buf.Peek(sniff)
-	if err != nil && err != io.EOF {
-		src.Close()
-		return "", cmp.Or(ctx.Err(), errors.New("feishu: cannot read attachment"))
-	}
-	mediaType, _, _ := strings.Cut(http.DetectContentType(head), ";")
+func (r *Receiver) save(ctx context.Context, msg store.Intake, index int, file attachment, data []byte) (string, error) {
+	mediaType, _, _ := strings.Cut(http.DetectContentType(data), ";")
 	dest, err := inboxPath(msg.MessageID, index, file, mediaType)
 	if err != nil {
-		src.Close()
 		return "", err
 	}
-	var reader io.Reader = buf
-	if snapshot != nil {
-		reader = io.TeeReader(reader, snapshot)
-	}
-	body := struct {
-		io.Reader
-		io.Closer
-	}{reader, src}
-	saved, err := upload(ctx, msg.ChatID, dest, body)
-	if err != nil || saved == nil || saved.Path != "chats/"+msg.ChatID+"/"+dest || saved.Bytes < 0 {
+	saved, err := r.upload(ctx, msg.ChatID, dest, io.NopCloser(bytes.NewReader(data)))
+	if err != nil || saved.Path != "chats/"+msg.ChatID+"/"+dest {
 		return "", cmp.Or(ctx.Err(), errors.New("feishu: cannot save attachment"))
 	}
 	return fmt.Sprintf("[File attached by user: saved at %s (%d bytes, detected: %s)]", dest, saved.Bytes, mediaType), nil

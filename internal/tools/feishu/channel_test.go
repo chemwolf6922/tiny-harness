@@ -6,7 +6,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -32,7 +34,7 @@ const fileEvent = `{
 	}
 }`
 
-func receiver(t *testing.T, dir string, counts MemberCounts) *Receiver {
+func receiver(t *testing.T, dir string, counts func(context.Context, string) (string, string, error)) *Receiver {
 	t.Helper()
 	s, err := store.Open(dir)
 	if err != nil {
@@ -47,11 +49,30 @@ func receiver(t *testing.T, dir string, counts MemberCounts) *Receiver {
 			t.Error("logged private event or lookup data")
 		}
 	})
-	r, err := NewReceiver(s, "ou_bot", counts, slog.New(slog.NewJSONHandler(&logs, nil)))
+	api := testClient(t, "feishu", nil)
+	api.transport = withTenantToken(func(req *http.Request) (*http.Response, error) {
+		chat, ok := strings.CutPrefix(req.URL.Path, "/open-apis/im/v1/chats/")
+		if !ok || req.Method != http.MethodGet || req.Header.Get("Authorization") != "Bearer private-token" {
+			t.Error("unexpected Get Chat request")
+		}
+		users, bots, err := counts(req.Context(), chat)
+		if err != nil {
+			return nil, err
+		}
+		return response(200, strings.NewReader(fmt.Sprintf(`{"code":0,"data":{"user_count":%q,"bot_count":%q}}`, users, bots))), nil
+	})
+	r, err := NewReceiver(s, "ou_bot", api, noUpload, slog.New(slog.NewJSONHandler(&logs, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
 	return r
+}
+
+func receive(r *Receiver, ctx context.Context, payload string) (*store.Intake, error) {
+	var work *store.Intake
+	d := r.Dispatcher(func(msg store.Intake) { work = &msg })
+	_, err := d.Do(ctx, []byte(payload))
+	return work, err
 }
 
 func TestReceiveIncompleteSDKEvent(t *testing.T) {
@@ -62,7 +83,7 @@ func TestReceiveIncompleteSDKEvent(t *testing.T) {
 		strings.Replace(fileEvent, `"sender_id":{"open_id":"ou_sender"}`, `"sender_id":null`, 1),
 		strings.Replace(fileEvent, `{"key":"@_user_1","id":{"open_id":"ou_other"},"name":"bot"}`, `null`, 1),
 	} {
-		if _, err := r.Receive(t.Context(), []byte(payload)); err == nil {
+		if _, err := receive(r, t.Context(), payload); err == nil {
 			t.Fatal("accepted incomplete event")
 		}
 	}
@@ -81,7 +102,7 @@ func TestDirectMessageAcknowledgement(t *testing.T) {
 		RawContent: `{"file_key":"file_1","file_name":"report.xlsx"}`, ParentID: "om_parent", RootID: "om_root",
 		Mentions: []store.Mention{{Key: "@_user_1", OpenID: "ou_other", Name: "bot"}},
 	}
-	got, err := r.Receive(t.Context(), []byte(direct))
+	got, err := receive(r, t.Context(), direct)
 	if err != nil || !reflect.DeepEqual(got, &want) {
 		t.Fatalf("wrong normalized event: %+v, %v", got, err)
 	}
@@ -92,7 +113,7 @@ func TestDirectMessageAcknowledgement(t *testing.T) {
 	if err := r.sessions.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.Receive(t.Context(), []byte(direct)); !errors.Is(err, os.ErrClosed) {
+	if _, err := receive(r, t.Context(), direct); !errors.Is(err, os.ErrClosed) {
 		t.Fatalf("acknowledged without a writable store: %v", err)
 	}
 
@@ -102,7 +123,7 @@ func TestDirectMessageAcknowledgement(t *testing.T) {
 		t.Fatalf("lost acknowledged file: %+v, %v", ready, err)
 	}
 	retry := strings.Replace(direct, "delivery-1", "delivery-2", 1)
-	if got, err := r.Receive(t.Context(), []byte(retry)); err != nil || got != nil {
+	if got, err := receive(r, t.Context(), retry); err != nil || got != nil {
 		t.Fatalf("started a second worker for a retry: %+v, %v", got, err)
 	}
 	if next, err := r.sessions.Finish("oc_chat", "om_file"); err != nil || next != nil {
@@ -136,7 +157,7 @@ func TestGroupTriggers(t *testing.T) {
 			if test.mention {
 				body = strings.Replace(body, "ou_other", "ou_bot", 1)
 			}
-			start, err := r.Receive(t.Context(), []byte(body))
+			start, err := receive(r, t.Context(), body)
 			if err != nil || (start != nil) != test.want {
 				t.Fatalf("start=%+v, err=%v", start, err)
 			}
@@ -166,7 +187,7 @@ func TestGroupMembershipRefresh(t *testing.T) {
 				time.Sleep(5*time.Minute - time.Second)
 			}
 			body := strings.Replace(fileEvent, "om_file", id, 1)
-			start, err := r.Receive(t.Context(), []byte(body))
+			start, err := receive(r, t.Context(), body)
 			if err != nil || start == nil || lookups != 1 {
 				t.Fatalf("did not reuse group lookup: %+v, %v, lookups=%d", start, err, lookups)
 			}
@@ -175,7 +196,7 @@ func TestGroupMembershipRefresh(t *testing.T) {
 			}
 		}
 		time.Sleep(time.Second)
-		if start, err := r.Receive(t.Context(), []byte(fileEvent)); err != nil || start != nil || lookups != 2 {
+		if start, err := receive(r, t.Context(), fileEvent); err != nil || start != nil || lookups != 2 {
 			t.Fatalf("did not recheck larger group after five minutes: %+v, %v", start, err)
 		}
 	})
@@ -195,7 +216,7 @@ func TestConcurrentMessagesShareLookupTimeout(t *testing.T) {
 	before := time.Now()
 	first := make(chan error, 1)
 	go func() {
-		start, err := r.Receive(t.Context(), []byte(fileEvent))
+		start, err := receive(r, t.Context(), fileEvent)
 		if start != nil {
 			t.Error("unverified group started a worker")
 		}
@@ -203,12 +224,12 @@ func TestConcurrentMessagesShareLookupTimeout(t *testing.T) {
 	}()
 	<-started
 	second := strings.Replace(fileEvent, "om_file", "om_second", 1)
-	start, err := r.Receive(t.Context(), []byte(second))
+	start, err := receive(r, t.Context(), second)
 	if err := errors.Join(err, <-first); err != nil || start != nil || lookups != 1 || time.Since(before) >= 3*time.Second {
 		t.Fatalf("missed ACK deadline or retried in-flight lookup: %+v, %v, lookups=%d", start, err, lookups)
 	}
 	mention := strings.Replace(fileEvent, "ou_other", "ou_bot", 1)
-	if start, err := r.Receive(t.Context(), []byte(mention)); err != nil || start == nil {
+	if start, err := receive(r, t.Context(), mention); err != nil || start == nil {
 		t.Fatalf("dropped verified mention: %+v, %v", start, err)
 	}
 }
@@ -222,12 +243,12 @@ func TestUnusableEvent(t *testing.T) {
 		`{"private-content":`, strings.Replace(fileEvent, "oc_chat", "../outside", 1),
 		strings.Replace(fileEvent, "im.message.receive_v1", "other", 1),
 	} {
-		if _, err := r.Receive(t.Context(), []byte(body)); err == nil || strings.Contains(err.Error(), "private-") {
+		if _, err := receive(r, t.Context(), body); err == nil || strings.Contains(err.Error(), "private-") {
 			t.Fatalf("expected sanitized event rejection: %v", err)
 		}
 	}
 	bot := strings.Replace(fileEvent, `"sender_type":"user"`, `"sender_type":"bot"`, 1)
-	if start, err := r.Receive(t.Context(), []byte(bot)); err != nil || start != nil {
+	if start, err := receive(r, t.Context(), bot); err != nil || start != nil {
 		t.Fatalf("bot message: %+v, %v", start, err)
 	}
 }

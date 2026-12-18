@@ -8,10 +8,11 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"github.com/chemwolf6922/tiny-harness/internal/config"
 	lark "github.com/larksuite/oapi-sdk-go/v3"
@@ -20,16 +21,22 @@ import (
 )
 
 type Client struct {
-	sdk       *lark.Client
-	token     func(context.Context) (string, error)
-	transport http.RoundTripper
+	sdk         *lark.Client
+	transport   http.RoundTripper
+	credentials larkcore.SelfBuiltTenantAccessTokenReq
+	token       atomic.Pointer[tenantToken]
 }
 
-// NewClient uses the official SDK with a current tenant token supplied by the
-// caller. Token refresh must not cause the SDK to replay a send.
-func NewClient(cfg config.Feishu, token func(context.Context) (string, error), logger *slog.Logger) (*Client, error) {
-	if strings.TrimSpace(cfg.AppID) == "" || token == nil || logger == nil {
-		return nil, errors.New("feishu: missing app ID, tenant token provider or logger")
+type tenantToken struct {
+	use     larkcore.RequestOptionFunc
+	expires time.Time
+}
+
+// The SDK's global token cache also enables automatic send retries and
+// provides no way to evict a rejected token. Keep only this client's token.
+func NewClient(cfg config.Feishu, logger *slog.Logger) (*Client, error) {
+	if strings.TrimSpace(cfg.AppID) == "" || cfg.AppSecret == "" || logger == nil {
+		return nil, errors.New("feishu: missing app credentials or logger")
 	}
 	var baseURL string
 	switch cfg.Domain {
@@ -40,11 +47,15 @@ func NewClient(cfg config.Feishu, token func(context.Context) (string, error), l
 	default:
 		return nil, errors.New("feishu: invalid domain")
 	}
-	c := &Client{token: token, transport: http.DefaultTransport}
+	c := &Client{
+		transport:   http.DefaultTransport,
+		credentials: larkcore.SelfBuiltTenantAccessTokenReq{AppID: cfg.AppID, AppSecret: string(cfg.AppSecret)},
+	}
 	c.sdk = lark.NewClient(cfg.AppID, string(cfg.AppSecret),
 		lark.WithOpenBaseUrl(baseURL),
 		lark.WithEnableTokenCache(false),
 		lark.WithHttpClient(sdkHTTP{c}),
+		lark.WithLogLevel(larkcore.LogLevelWarn),
 		lark.WithLogger(sdkLogger{logger}),
 	)
 	return c, nil
@@ -62,15 +73,30 @@ func (e *HTTPError) Error() string {
 	return fmt.Sprintf("feishu: HTTP %d", e.StatusCode)
 }
 
-func (c *Client) accessToken(ctx context.Context) (larkcore.RequestOptionFunc, error) {
+func (c *Client) accessToken(ctx context.Context) (*tenantToken, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	token, err := c.token(ctx)
-	if err != nil || strings.TrimSpace(token) == "" {
-		return nil, cmp.Or(ctx.Err(), errors.New("feishu: cannot obtain tenant token"))
+	now := time.Now()
+	if token := c.token.Load(); token != nil && now.Before(token.expires) {
+		return token, nil
 	}
-	return larkcore.WithTenantAccessToken(token), nil
+	resp, err := c.sdk.GetTenantAccessTokenBySelfBuiltApp(ctx, &c.credentials)
+	if err != nil {
+		return nil, sdkError(ctx, err)
+	}
+	if !resp.Success() {
+		return nil, &HTTPError{StatusCode: resp.StatusCode, Code: resp.Code}
+	}
+	if strings.TrimSpace(resp.TenantAccessToken) == "" {
+		return nil, errors.New("feishu: missing tenant token")
+	}
+	token := &tenantToken{
+		use:     larkcore.WithTenantAccessToken(resp.TenantAccessToken),
+		expires: now.Add(time.Duration(resp.Expire) * time.Second),
+	}
+	c.token.Store(token)
+	return token, nil
 }
 
 func sdkError(ctx context.Context, err error) error {
@@ -84,7 +110,35 @@ func sdkError(ctx context.Context, err error) error {
 	return errors.New("feishu: SDK request failed")
 }
 
-func (c *Client) resource(ctx context.Context, messageID string, file attachment) (io.ReadCloser, error) {
+func (c *Client) rejected(token *tenantToken, err error) error {
+	// The SDK's invalid tenant, app and access token codes. Refresh on the
+	// next independent operation, never by retrying the current operation.
+	if status, ok := errors.AsType[*HTTPError](err); ok && (status.StatusCode == http.StatusUnauthorized ||
+		status.Code == 99991663 || status.Code == 99991664 || status.Code == 99991671) {
+		c.token.CompareAndSwap(token, nil)
+	}
+	return err
+}
+
+func (c *Client) memberCounts(ctx context.Context, chatID string) (string, string, error) {
+	token, err := c.accessToken(ctx)
+	if err != nil {
+		return "", "", err
+	}
+	resp, err := c.sdk.Im.Chat.Get(ctx, larkim.NewGetChatReqBuilder().ChatId(chatID).Build(), token.use)
+	if err != nil {
+		return "", "", c.rejected(token, sdkError(ctx, err))
+	}
+	if !resp.Success() {
+		return "", "", c.rejected(token, &HTTPError{StatusCode: resp.StatusCode, Code: resp.Code})
+	}
+	if resp.Data == nil {
+		return "", "", errors.New("feishu: invalid chat response")
+	}
+	return larkcore.StringValue(resp.Data.UserCount), larkcore.StringValue(resp.Data.BotCount), nil
+}
+
+func (c *Client) resource(ctx context.Context, messageID string, file attachment) ([]byte, error) {
 	token, err := c.accessToken(ctx)
 	if err != nil {
 		return nil, err
@@ -95,14 +149,11 @@ func (c *Client) resource(ctx context.Context, messageID string, file attachment
 	}
 	resp, err := c.sdk.Im.MessageResource.Get(ctx,
 		larkim.NewGetMessageResourceReqBuilder().MessageId(messageID).FileKey(file.key).Type(kind).Build(),
-		token, larkcore.WithFileDownload())
+		token.use, larkcore.WithFileDownload())
 	if err != nil {
-		return nil, sdkError(ctx, err)
+		return nil, c.rejected(token, sdkError(ctx, err))
 	}
-	if !resp.Success() {
-		return nil, &HTTPError{StatusCode: resp.StatusCode, Code: resp.Code}
-	}
-	return io.NopCloser(resp.File), nil
+	return resp.RawBody, nil
 }
 
 func (c *Client) messages(ctx context.Context, id string) ([]*larkim.Message, error) {
@@ -110,12 +161,12 @@ func (c *Client) messages(ctx context.Context, id string) ([]*larkim.Message, er
 	if err != nil {
 		return nil, err
 	}
-	resp, err := c.sdk.Im.Message.Get(ctx, larkim.NewGetMessageReqBuilder().MessageId(id).Build(), token)
+	resp, err := c.sdk.Im.Message.Get(ctx, larkim.NewGetMessageReqBuilder().MessageId(id).Build(), token.use)
 	if err != nil {
-		return nil, sdkError(ctx, err)
+		return nil, c.rejected(token, sdkError(ctx, err))
 	}
 	if !resp.Success() {
-		return nil, &HTTPError{StatusCode: resp.StatusCode, Code: resp.Code}
+		return nil, c.rejected(token, &HTTPError{StatusCode: resp.StatusCode, Code: resp.Code})
 	}
 	if resp.Data == nil {
 		return nil, errors.New("feishu: invalid message response")
