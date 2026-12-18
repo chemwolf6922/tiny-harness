@@ -25,6 +25,7 @@ type Client struct {
 	transport   http.RoundTripper
 	credentials larkcore.SelfBuiltTenantAccessTokenReq
 	token       atomic.Pointer[tenantToken]
+	refresh     chan struct{}
 }
 
 type tenantToken struct {
@@ -50,6 +51,7 @@ func NewClient(cfg config.Feishu, logger *slog.Logger) (*Client, error) {
 	c := &Client{
 		transport:   http.DefaultTransport,
 		credentials: larkcore.SelfBuiltTenantAccessTokenReq{AppID: cfg.AppID, AppSecret: string(cfg.AppSecret)},
+		refresh:     make(chan struct{}, 1),
 	}
 	c.sdk = lark.NewClient(cfg.AppID, string(cfg.AppSecret),
 		lark.WithOpenBaseUrl(baseURL),
@@ -74,6 +76,14 @@ func (e *HTTPError) Error() string {
 }
 
 func (c *Client) accessToken(ctx context.Context) (*tenantToken, error) {
+	// Concurrent misses must share one token identity for rejection to
+	// invalidate it. A short-lived chat lookup can cancel while waiting.
+	select {
+	case c.refresh <- struct{}{}:
+		defer func() { <-c.refresh }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

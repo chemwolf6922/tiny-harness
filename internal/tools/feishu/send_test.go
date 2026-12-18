@@ -13,8 +13,10 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/iotest"
+	"testing/synctest"
 
 	"github.com/chemwolf6922/tiny-harness/internal/config"
 	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
@@ -123,6 +125,43 @@ func TestSDKTenantTokenReusedUntilRejection(t *testing.T) {
 	if err := c.SendMessage(t.Context(), "oc_chat", "third"); err != nil || auth != 2 || sends != 3 {
 		t.Fatalf("next independent send did not refresh: %v, token requests=%d sends=%d", err, auth, sends)
 	}
+}
+
+func TestConcurrentTokenMissAndRejection(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := testClient(t, "feishu", nil)
+		var auth, sends atomic.Int32
+		release, reject := make(chan struct{}), make(chan struct{})
+		c.transport = roundTrip(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Path == larkcore.TenantAccessTokenInternalUrlPath {
+				auth.Add(1)
+				<-release
+				return response(200, strings.NewReader(`{"code":0,"tenant_access_token":"shared","expire":7200}`)), nil
+			}
+			if sends.Add(1) == 1 {
+				<-reject
+				return response(200, strings.NewReader(`{"code":99991663}`)), nil
+			}
+			return response(200, strings.NewReader(`{"code":0,"data":{"message_id":"sent"}}`)), nil
+		})
+		results := make(chan error, 2)
+		for _, chat := range []string{"one", "two"} {
+			go func() { results <- c.SendMessage(t.Context(), chat, "hello") }()
+		}
+		synctest.Wait()
+		close(release)
+		synctest.Wait()
+		close(reject)
+		if err := <-results; err != nil {
+			t.Fatal(err)
+		}
+		if err := <-results; err == nil || auth.Load() != 1 || sends.Load() != 2 {
+			t.Fatalf("independent sends: %v, auth=%d sends=%d", err, auth.Load(), sends.Load())
+		}
+		if err := c.SendMessage(t.Context(), "three", "next"); err != nil || auth.Load() != 2 || sends.Load() != 3 {
+			t.Fatalf("rejected credential not invalidated: %v, auth=%d sends=%d", err, auth.Load(), sends.Load())
+		}
+	})
 }
 
 func TestSendStopsWithoutRetry(t *testing.T) {
