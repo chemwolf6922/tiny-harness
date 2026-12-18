@@ -292,11 +292,12 @@ func scan(r io.Reader, chatID string, inbox *inbox, visit func(Record) error) (p
 				return position{}, err
 			}
 		case "turn_intake":
-			var rec intakeRecord
-			if json.Unmarshal(line, &rec, json.RejectUnknownMembers(true)) != nil || !rec.valid(chatID) {
-				return position{}, fmt.Errorf("invalid intake record at byte %d", pos.size)
-			}
+			// Intake is validated on append and recovery, never model input.
 			if inbox != nil {
+				var rec intakeRecord
+				if json.Unmarshal(line, &rec, json.RejectUnknownMembers(true)) != nil || !rec.valid(chatID) {
+					return position{}, fmt.Errorf("invalid intake record at byte %d", pos.size)
+				}
 				if err := inbox.check(rec); err != nil {
 					return position{}, fmt.Errorf("invalid intake at byte %d: %w", pos.size, err)
 				}
@@ -416,19 +417,13 @@ func (s *Store) snapshot(chatID string) (*os.File, position, error) {
 
 // Replay streams only model messages from a fixed journal prefix. Intake
 // records share the sequence but are never part of the conversation.
-// Opaque provider items are only compatible with the model that produced them.
-func (s *Store) Replay(chatID, model string, visit func(Record) error) error {
+func (s *Store) Replay(chatID string, visit func(Record) error) error {
 	file, end, err := s.snapshot(chatID)
 	if err != nil || file == nil {
 		return err
 	}
 	defer file.Close()
-	pos, err := scan(io.NewSectionReader(file, 0, end.size), chatID, nil, func(rec Record) error {
-		if rec.Model != model {
-			rec.OpaqueItems = nil
-		}
-		return visit(rec)
-	})
+	pos, err := scan(io.NewSectionReader(file, 0, end.size), chatID, nil, visit)
 	if err != nil {
 		return err
 	}

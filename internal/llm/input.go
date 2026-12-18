@@ -4,48 +4,27 @@ package llm
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"math"
 	"slices"
 
 	"github.com/chemwolf6922/tiny-harness/internal/store"
+	"github.com/openai/openai-go/v4/packages/param"
+	"github.com/openai/openai-go/v4/responses"
 )
 
-type inputMessage struct {
-	Role    string `json:"role"`
-	Content any    `json:"content"`
-}
-
-type inputPart struct {
-	Type     string `json:"type"`
-	Text     string `json:"text,omitempty"`
-	ImageURL string `json:"image_url,omitempty"`
-	Detail   string `json:"detail,omitempty"`
-}
-
-type functionCall struct {
-	Type string `json:"type"`
-	store.ToolCall
-}
-
-type functionOutput struct {
-	Type string `json:"type"`
-	store.ToolResult
-}
-
-// Prepare budgets the next request before the caller commits a new user
-// message. Images cost vision tokens, not the length of their base64 encoding.
-func (c *OpenAI) Prepare(chatID string, messages []store.Message) (Request, error) {
-	textBytes := uint64(len(c.instructions)) + uint64(len(c.tools))
+func (c *OpenAI) estimate(messages []store.Message) (int, error) {
+	textBytes := c.staticBytes
 	var prefix uint64
 	tail := messages
 	for i, msg := range slices.Backward(messages) {
 		if msg.Role != "assistant" || msg.Model != c.cfg.Model || msg.Usage == nil {
 			continue
 		}
-		usage, err := ParseUsage(msg.Usage)
-		if err != nil {
-			return Request{}, ErrInvalidRequest
+		var usage responses.ResponseUsage
+		if json.Unmarshal(msg.Usage, &usage) != nil || !validUsage(usage) {
+			return 0, ErrInvalidRequest
 		}
 		// The last input count includes the static prompt and tools. Only
 		// complete responses replay the full output, including reasoning.
@@ -73,17 +52,13 @@ func (c *OpenAI) Prepare(chatID string, messages []store.Message) (Request, erro
 	// at the OpenAI 1,536-patch vision budget until exact usage arrives.
 	extra := uint64(math.Ceil(float64(textBytes)/3.5)) + images*1536
 	if prefix > math.MaxInt || extra > math.MaxInt-prefix {
-		return Request{}, ErrInvalidRequest
+		return 0, ErrInvalidRequest
 	}
-	req := Request{ChatID: chatID, Messages: messages, EstimatedInputTokens: int(prefix + extra)}
-	if _, err := c.outputBudget(req); err != nil {
-		return Request{}, err
-	}
-	return req, nil
+	return int(prefix + extra), nil
 }
 
-func (c *OpenAI) input(messages []store.Message) ([]any, error) {
-	var input []any
+func (c *OpenAI) input(messages []store.Message) (responses.ResponseInputParam, error) {
+	var input responses.ResponseInputParam
 	var round store.ToolRound
 	var images []string
 	for _, msg := range messages {
@@ -94,21 +69,22 @@ func (c *OpenAI) input(messages []store.Message) ([]any, error) {
 		case "assistant":
 			if msg.Model == c.cfg.Model && len(msg.OpaqueItems) != 0 {
 				for _, item := range msg.OpaqueItems {
-					input = append(input, item)
+					input = append(input, param.Override[responses.ResponseInputItemUnionParam](json.RawMessage(item)))
 				}
 			} else {
-				// Model changes discard opaque items, not the conversation.
 				if msg.Text != "" || len(msg.ToolCalls) == 0 {
-					input = append(input, inputMessage{Role: "assistant", Content: msg.Text})
+					input = append(input, responses.ResponseInputItemParamOfMessage(msg.Text, "assistant"))
 				}
 				for _, call := range msg.ToolCalls {
-					input = append(input, functionCall{Type: "function_call", ToolCall: call})
+					input = append(input, responses.ResponseInputItemParamOfFunctionCall(call.Arguments, call.CallID, call.Name))
 				}
 			}
 			continue
 		case "tool":
 			for _, result := range msg.ToolResults {
-				input = append(input, functionOutput{Type: "function_call_output", ToolResult: result})
+				output := responses.ResponseInputItemParamOfFunctionCallOutput(result.Output)
+				output.OfFunctionCallOutput.CallID = param.NewOpt(result.CallID)
+				input = append(input, output)
 			}
 			// Never put an image between parallel function outputs.
 			images = append(images, msg.MediaRefs...)
@@ -120,9 +96,9 @@ func (c *OpenAI) input(messages []store.Message) ([]any, error) {
 		default:
 			return nil, ErrInvalidRequest
 		}
-		var content []inputPart
+		var content responses.ResponseInputMessageContentListParam
 		if msg.Text != "" {
-			content = append(content, inputPart{Type: "input_text", Text: msg.Text})
+			content = append(content, responses.ResponseInputContentParamOfInputText(msg.Text))
 		}
 		for _, ref := range images {
 			if c.readMedia == nil {
@@ -132,15 +108,14 @@ func (c *OpenAI) input(messages []store.Message) ([]any, error) {
 			if err != nil || len(data) == 0 {
 				return nil, errors.New("llm: cannot read frozen image")
 			}
-			content = append(content, inputPart{
-				Type: "input_image", Detail: "auto",
-				ImageURL: "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(data),
-			})
+			image := responses.ResponseInputContentParamOfInputImage(responses.ResponseInputImageDetailAuto)
+			image.OfInputImage.ImageURL = param.NewOpt("data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(data))
+			content = append(content, image)
 		}
 		if len(content) == 0 {
 			return nil, ErrInvalidRequest
 		}
-		input = append(input, inputMessage{Role: "user", Content: content})
+		input = append(input, responses.ResponseInputItemParamOfMessage(content, "user"))
 		images = nil
 	}
 	if round.Pending() {

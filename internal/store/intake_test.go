@@ -98,7 +98,7 @@ func TestIntakeBetweenToolCallAndRecovery(t *testing.T) {
 	}
 	s = openStore(t, dir)
 	var seqs []uint64
-	err := s.Replay("chat", "m", func(rec Record) error {
+	err := s.Replay("chat", func(rec Record) error {
 		if rec.TurnID != "running" || rec.Type != "message" {
 			t.Fatal("private intake leaked into model history")
 		}

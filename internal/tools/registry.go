@@ -9,7 +9,6 @@ import (
 	"errors"
 	"sync"
 
-	"github.com/chemwolf6922/tiny-harness/internal/protocol"
 	"github.com/chemwolf6922/tiny-harness/internal/store"
 )
 
@@ -44,20 +43,9 @@ func failure(message string) result {
 	}{message}, "")
 }
 
-// Run preserves call order regardless of completion order. A valid step always
-// returns one result per call; journal the reply even if the context was canceled.
+// Run dispatches a step already validated and committed by Store.Append.
+// Return one result per call in order, even if the context was canceled.
 func (r *Registry) Run(ctx context.Context, chatID string, step store.Message) (store.Message, error) {
-	if err := protocol.ValidateChatID(chatID); err != nil {
-		return store.Message{}, err
-	}
-	if step.Role != "assistant" || step.TurnID == "" || len(step.ToolCalls) == 0 {
-		return store.Message{}, errors.New("tools: expected an assistant step with tool calls")
-	}
-	var round store.ToolRound
-	if err := round.Add(step); err != nil {
-		return store.Message{}, err
-	}
-
 	results := make([]result, len(step.ToolCalls))
 	var wg sync.WaitGroup
 	// Input, EOF and kill for the same session must not race one another.
