@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -22,7 +23,7 @@ import (
 	"github.com/chemwolf6922/tiny-harness/internal/protocol"
 )
 
-func newTestServer(t *testing.T, serverOpts ...ServerOption) (*Workspace, *Runner, *Server) {
+func newTestServer(t *testing.T) (*Workspace, *Runner, *Server) {
 	t.Helper()
 	ws := newTestWorkspace(t)
 	runner, err := NewRunner(ws)
@@ -31,11 +32,18 @@ func newTestServer(t *testing.T, serverOpts ...ServerOption) (*Workspace, *Runne
 	}
 	t.Cleanup(func() { _ = runner.Close() })
 
-	srv, err := NewServer(ws, runner, serverOpts...)
+	srv, err := NewServer(runner, slog.New(slog.DiscardHandler))
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
 	return ws, runner, srv
+}
+
+func remoteTestServer(srv *Server) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.RemoteAddr = "192.0.2.1:1234"
+		srv.ServeHTTP(w, r)
+	}))
 }
 
 func decodeErrorResp(t *testing.T, body []byte) protocol.ErrorResponse {
@@ -55,11 +63,11 @@ func TestNewServerValidation(t *testing.T) {
 	}
 	defer runner.Close()
 
-	if _, err := NewServer(nil, runner); !errors.Is(err, ErrInvalidRequest) {
-		t.Errorf("NewServer(nil, runner) err = %v, want ErrInvalidRequest", err)
+	if _, err := NewServer(nil, slog.Default()); !errors.Is(err, ErrInvalidRequest) {
+		t.Errorf("NewServer without runner: %v", err)
 	}
-	if _, err := NewServer(ws, nil); !errors.Is(err, ErrInvalidRequest) {
-		t.Errorf("NewServer(ws, nil) err = %v, want ErrInvalidRequest", err)
+	if _, err := NewServer(runner, nil); !errors.Is(err, ErrInvalidRequest) {
+		t.Errorf("NewServer without logger: %v", err)
 	}
 }
 
@@ -70,9 +78,10 @@ func TestServerSelfOriginRejection(t *testing.T) {
 		netip.MustParseAddr("172.18.0.2"),
 		netip.MustParseAddr("fd00::2"),
 	}
-	_, _, srv := newTestServer(t, WithLocalAddrsFunc(func() ([]netip.Addr, error) {
+	_, _, srv := newTestServer(t)
+	srv.localAddrs = func() ([]netip.Addr, error) {
 		return fakeLocal, nil
-	}))
+	}
 
 	// /health must permit loopback and local IPs as well as remote peers.
 	for _, remote := range []string{
@@ -153,9 +162,10 @@ func TestServerSelfOriginRejection(t *testing.T) {
 	}
 
 	// If local interface enumeration fails, server fails closed with 500.
-	_, _, failSrv := newTestServer(t, WithLocalAddrsFunc(func() ([]netip.Addr, error) {
+	_, _, failSrv := newTestServer(t)
+	failSrv.localAddrs = func() ([]netip.Addr, error) {
 		return nil, errors.New("netlink unavailable")
-	}))
+	}
 
 	req2 := httptest.NewRequest(http.MethodPost, "/v1/exec", strings.NewReader(execBody))
 	req2.RemoteAddr = "172.18.0.3:49999"
@@ -166,85 +176,8 @@ func TestServerSelfOriginRejection(t *testing.T) {
 	}
 }
 
-func TestServerAllowSelfForLocalDev(t *testing.T) {
-	_, _, srv := newTestServer(t, WithAllowSelf(true))
-	ts := httptest.NewServer(srv)
-	defer ts.Close()
-
-	resp, err := http.Post(ts.URL+"/v1/exec", "application/json", strings.NewReader(`{"chat_id":"c1","call_id":"call1","cmd":"printf dev"}`))
-	if err != nil {
-		t.Fatalf("POST /v1/exec: %v", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(resp.Body)
-		t.Fatalf("status = %d, want 200 (body=%s)", resp.StatusCode, string(b))
-	}
-	var er protocol.ExecResponse
-	if err := json.NewDecoder(resp.Body).Decode(&er); err != nil {
-		t.Fatalf("decode ExecResponse: %v", err)
-	}
-	if er.Stdout != "dev" || er.ExitCode == nil || *er.ExitCode != 0 {
-		t.Errorf("ExecResponse = %+v", er)
-	}
-
-	// Valid loopback Host headers without Origin are accepted.
-	for _, host := range []string{
-		"127.0.0.1:7331",
-		"127.0.0.1",
-		"127.0.0.42:7331",
-		"[::1]:7331",
-		"[::1]",
-		"localhost:7331",
-		"LOCALHOST",
-	} {
-		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/v1/exec", strings.NewReader(`{"chat_id":"c1","call_id":"okhost","cmd":"printf ok"}`))
-		req.Host = host
-		req.Header.Set("Content-Type", "application/json")
-		rec := httptest.NewRecorder()
-		srv.ServeHTTP(rec, req)
-		if rec.Code != http.StatusOK {
-			t.Errorf("allow-self valid Host %q status = %d, want 200 (body=%s)", host, rec.Code, rec.Body.String())
-		}
-	}
-
-	// Attacker-controlled or invalid Host headers (DNS rebinding) are rejected with 403.
-	for _, host := range []string{
-		"",
-		"evil.example:7331",
-		"evil.example",
-		"localhost.evil.example:7331",
-		"127.0.0.1.evil.example:7331",
-		"192.0.2.10:7331",
-		"127.0.0.1:0",
-		"127.0.0.1:99999",
-		"[fe80::1%eth0]:7331",
-	} {
-		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/v1/exec", strings.NewReader(`{"chat_id":"c1","call_id":"badhost","cmd":"printf nope"}`))
-		req.Host = host
-		req.Header.Set("Content-Type", "application/json")
-		rec := httptest.NewRecorder()
-		srv.ServeHTTP(rec, req)
-		if rec.Code != http.StatusForbidden {
-			t.Errorf("allow-self bad Host %q status = %d, want 403 (body=%s)", host, rec.Code, rec.Body.String())
-		}
-	}
-
-	// Any Origin header (browser CSRF / same-origin rebind) is rejected with 403.
-	for _, origin := range []string{"http://127.0.0.1:7331", "http://localhost:7331", "http://evil.example", "null", ""} {
-		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/v1/exec", strings.NewReader(`{"chat_id":"c1","call_id":"badorigin","cmd":"printf nope"}`))
-		req.Header.Set("Content-Type", "application/json")
-		req.Header["Origin"] = []string{origin}
-		rec := httptest.NewRecorder()
-		srv.ServeHTTP(rec, req)
-		if rec.Code != http.StatusForbidden {
-			t.Errorf("allow-self Origin %q status = %d, want 403 (body=%s)", origin, rec.Code, rec.Body.String())
-		}
-	}
-}
-
 func TestServerMethodsRoutesAndJSONValidation(t *testing.T) {
-	_, _, srv := newTestServer(t, WithAllowSelf(true))
+	_, _, srv := newTestServer(t)
 
 	// Method checks.
 	methodTests := []struct {
@@ -281,7 +214,7 @@ func TestServerMethodsRoutesAndJSONValidation(t *testing.T) {
 		}
 	}
 
-	// Missing or wrong Content-Type -> 415 (prevents simple CORS POSTs in -allow-self mode).
+	// Missing or wrong Content-Type -> 415.
 	for _, ct := range []string{"", "text/plain", "application/x-www-form-urlencoded", "invalid/content/type"} {
 		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/v1/exec", strings.NewReader(`{"chat_id":"c1","call_id":"k1","cmd":"true"}`))
 		if ct != "" {
@@ -314,8 +247,8 @@ func TestServerMethodsRoutesAndJSONValidation(t *testing.T) {
 }
 
 func TestServerExecOneShotInteractiveAndErrors(t *testing.T) {
-	_, runner, srv := newTestServer(t, WithAllowSelf(true))
-	ts := httptest.NewServer(srv)
+	_, runner, srv := newTestServer(t)
+	ts := remoteTestServer(srv)
 	defer ts.Close()
 
 	postJSON := func(path string, payload any) (*http.Response, []byte) {
@@ -447,7 +380,7 @@ func (writer failedHandoffWriter) FlushError() error { return io.ErrClosedPipe }
 func TestServerFailedSessionHandoffRemovesSession(t *testing.T) {
 	for _, buffered := range []bool{false, true} {
 		t.Run(fmt.Sprintf("buffered=%t", buffered), func(t *testing.T) {
-			_, runner, srv := newTestServer(t, WithAllowSelf(true))
+			_, runner, srv := newTestServer(t)
 			body := strings.NewReader(`{"chat_id":"c1","call_id":"start","cmd":"cat","yield_ms":10}`)
 			req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/v1/exec", body)
 			req.Header.Set("Content-Type", "application/json")
@@ -466,8 +399,8 @@ func TestServerFailedSessionHandoffRemovesSession(t *testing.T) {
 }
 
 func TestServerExecDisconnectKillsProcessGroup(t *testing.T) {
-	ws, _, srv := newTestServer(t, WithAllowSelf(true))
-	ts := httptest.NewServer(srv)
+	ws, _, srv := newTestServer(t)
+	ts := remoteTestServer(srv)
 	defer ts.Close()
 
 	pidFile := filepath.Join(ws.RootDir(), "chats", "c1", "child.pid")
@@ -509,7 +442,7 @@ func TestServerExecDisconnectKillsProcessGroup(t *testing.T) {
 }
 
 func TestServerCanceledContextReturns503(t *testing.T) {
-	_, _, srv := newTestServer(t, WithAllowSelf(true))
+	_, _, srv := newTestServer(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
@@ -527,8 +460,8 @@ func TestServerCanceledContextReturns503(t *testing.T) {
 }
 
 func TestServerSessionControlUnaffectedByMutatedChatDirs(t *testing.T) {
-	_, _, srv := newTestServer(t, WithAllowSelf(true))
-	ts := httptest.NewServer(srv)
+	_, _, srv := newTestServer(t)
+	ts := remoteTestServer(srv)
 	defer ts.Close()
 
 	postJSON := func(path string, payload any) (int, []byte) {
@@ -603,8 +536,8 @@ func TestServerSessionControlUnaffectedByMutatedChatDirs(t *testing.T) {
 }
 
 func TestServerFilesUploadDownloadAndValidation(t *testing.T) {
-	ws, _, srv := newTestServer(t, WithAllowSelf(true))
-	ts := httptest.NewServer(srv)
+	ws, _, srv := newTestServer(t)
+	ts := remoteTestServer(srv)
 	defer ts.Close()
 
 	// Query validation errors -> 400.
@@ -727,8 +660,8 @@ func TestServerFilesUploadDownloadAndValidation(t *testing.T) {
 }
 
 func TestServerExecInputWriteTimeoutReturns504(t *testing.T) {
-	_, _, srv := newTestServer(t, WithAllowSelf(true))
-	ts := httptest.NewServer(srv)
+	_, _, srv := newTestServer(t)
+	ts := remoteTestServer(srv)
 	defer ts.Close()
 
 	// Start a non-TTY process that never reads stdin.
@@ -780,7 +713,7 @@ func TestServerExecInputWriteTimeoutReturns504(t *testing.T) {
 func TestServerFileDownloadAbortsOnConcurrentGrowth(t *testing.T) {
 	for _, size := range []int64{64, 64 << 10} {
 		t.Run(fmt.Sprintf("size_%d", size), func(t *testing.T) {
-			ws, _, srv := newTestServer(t, WithAllowSelf(true))
+			ws, _, srv := newTestServer(t)
 			if err := ws.EnsureChatDirs("c1"); err != nil {
 				t.Fatalf("EnsureChatDirs: %v", err)
 			}
@@ -798,7 +731,7 @@ func TestServerFileDownloadAbortsOnConcurrentGrowth(t *testing.T) {
 				}
 			}
 
-			ts := httptest.NewServer(srv)
+			ts := remoteTestServer(srv)
 			defer ts.Close()
 
 			resp, err := http.Get(ts.URL + "/v1/files?chat_id=c1&path=outbox/grow.bin")
@@ -817,7 +750,7 @@ func TestServerFileDownloadAbortsOnConcurrentGrowth(t *testing.T) {
 }
 
 func TestServerCanceledUploadPreservesDestination(t *testing.T) {
-	ws, _, srv := newTestServer(t, WithAllowSelf(true))
+	ws, _, srv := newTestServer(t)
 	path, _, err := ws.WriteFileAtomic(t.Context(), "c1", "inbox/doc", strings.NewReader("original"))
 	if err != nil {
 		t.Fatal(err)
@@ -840,7 +773,7 @@ func TestServerCanceledUploadPreservesDestination(t *testing.T) {
 }
 
 func TestServerBodyReadTimeoutReturns408(t *testing.T) {
-	ws, _, srv := newTestServer(t, WithAllowSelf(true))
+	ws, _, srv := newTestServer(t)
 
 	t.Run("timeout_with_last_bytes", func(t *testing.T) {
 		data := strings.NewReader(`{"chat_id":"c1","call_id":"k1","cmd":"true"}`)
@@ -916,7 +849,7 @@ func TestServerBodyReadTimeoutReturns408(t *testing.T) {
 }
 
 func TestServerExecOptionalTimeout(t *testing.T) {
-	_, _, srv := newTestServer(t, WithAllowSelf(true))
+	_, _, srv := newTestServer(t)
 
 	// Omitted timeout_sec (default: no timeout) succeeds.
 	reqDefault := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/v1/exec", strings.NewReader(`{"chat_id":"c1","call_id":"to_none","cmd":"printf ok"}`))

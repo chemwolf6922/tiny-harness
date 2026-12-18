@@ -14,7 +14,6 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"os"
 	"os/signal"
@@ -40,7 +39,6 @@ const (
 type daemonConfig struct {
 	addr         string
 	workspaceDir string
-	allowSelf    bool
 	agentsMDPath string
 }
 
@@ -63,8 +61,11 @@ func run(ctx context.Context, args []string, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	logger := slog.New(slog.NewJSONHandler(stderr, nil))
-	return runDaemon(ctx, cfg, logger, nil)
+	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", cfg.addr)
+	if err != nil {
+		return fmt.Errorf("listen %q: %w", cfg.addr, err)
+	}
+	return runDaemon(ctx, cfg, ln, slog.New(slog.NewJSONHandler(stderr, nil)))
 }
 
 func parseDaemonFlags(args []string, stderr io.Writer) (daemonConfig, error) {
@@ -74,7 +75,6 @@ func parseDaemonFlags(args []string, stderr io.Writer) (daemonConfig, error) {
 	var cfg daemonConfig
 	fs.StringVar(&cfg.addr, "addr", protocol.DefaultSandboxAddr, "TCP listen address")
 	fs.StringVar(&cfg.workspaceDir, "workspace", sandbox.DefaultWorkspaceDir, "Workspace root directory")
-	fs.BoolVar(&cfg.allowSelf, "allow-self", false, "Allow loopback/self /v1/* requests (local loopback dev mode only)")
 	fs.StringVar(&cfg.agentsMDPath, "agents-md", defaultAgentsMDPath, "Optional AGENTS.md template to seed into workspace if missing")
 
 	if err := fs.Parse(args); err != nil {
@@ -83,19 +83,11 @@ func parseDaemonFlags(args []string, stderr io.Writer) (daemonConfig, error) {
 	if fs.NArg() > 0 {
 		return daemonConfig{}, fmt.Errorf("unexpected positional arguments: %v", fs.Args())
 	}
-	if cfg.allowSelf && !isLoopbackListenAddr(cfg.addr) {
-		return daemonConfig{}, fmt.Errorf("-allow-self requires a loopback -addr (e.g. 127.0.0.1:7331), got %q", cfg.addr)
-	}
 	return cfg, nil
 }
 
-func runDaemon(ctx context.Context, cfg daemonConfig, logger *slog.Logger, onReady func(listenAddr string)) error {
-	return runDaemonWithListen(ctx, cfg, func(ctx context.Context, addr string) (net.Listener, error) {
-		return (&net.ListenConfig{}).Listen(ctx, "tcp", addr)
-	}, logger, onReady)
-}
-
-func runDaemonWithListen(ctx context.Context, cfg daemonConfig, listen func(context.Context, string) (net.Listener, error), logger *slog.Logger, onReady func(listenAddr string)) error {
+func runDaemon(ctx context.Context, cfg daemonConfig, ln net.Listener, logger *slog.Logger) error {
+	defer ln.Close()
 	ws, err := sandbox.OpenWorkspace(cfg.workspaceDir)
 	if err != nil {
 		return fmt.Errorf("open workspace: %w", err)
@@ -120,49 +112,36 @@ func runDaemonWithListen(ctx context.Context, cfg daemonConfig, listen func(cont
 		}
 	}()
 
-	rpcSrv, err := sandbox.NewServer(
-		ws,
-		runner,
-		sandbox.WithAllowSelf(cfg.allowSelf),
-		sandbox.WithLogger(logger),
-	)
+	rpcSrv, err := sandbox.NewServer(runner, logger)
 	if err != nil {
 		return fmt.Errorf("create rpc server: %w", err)
 	}
 
-	ln, err := listen(ctx, cfg.addr)
-	if err != nil {
-		return fmt.Errorf("listen %q: %w", cfg.addr, err)
-	}
-
+	// Serve reports StateNew before it can return. Even after a forced
+	// Close, wait for HTTP/1 handlers to finish before closing the workspace.
+	var connections sync.WaitGroup
+	defer connections.Wait()
 	serverCtx, cancelServer := context.WithCancel(ctx)
 	defer cancelServer()
-
-	var gate handlerGate
-	trackedHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !gate.Enter() {
-			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(defaultShutdownTimeout))
-			w.Header().Set("Connection", "close")
-			w.Header().Set("Content-Type", "application/json")
-			w.Header().Set("X-Content-Type-Options", "nosniff")
-			w.WriteHeader(http.StatusServiceUnavailable)
-			_, _ = w.Write([]byte(`{"error":"server shutting down","code":"service_unavailable"}` + "\n"))
-			return
-		}
-		defer gate.Leave()
-		rpcSrv.ServeHTTP(w, r)
-	})
 
 	// WriteTimeout is intentionally left unset so long-running /v1/exec calls
 	// with no timeout_sec are not aborted mid-execution; per-response write
 	// deadlines are enforced right before writing via http.ResponseController.
 	httpSrv := &http.Server{
-		Handler:           trackedHandler,
+		Handler:           rpcSrv,
 		ReadHeaderTimeout: defaultReadHeaderTimeout,
 		ReadTimeout:       defaultReadTimeout,
 		IdleTimeout:       defaultIdleTimeout,
 		MaxHeaderBytes:    defaultMaxHeaderBytes,
 		BaseContext:       func(net.Listener) context.Context { return serverCtx },
+		ConnState: func(_ net.Conn, state http.ConnState) {
+			switch state {
+			case http.StateNew:
+				connections.Add(1)
+			case http.StateClosed, http.StateHijacked:
+				connections.Done()
+			}
+		},
 	}
 
 	serveErr := make(chan error, 1)
@@ -175,66 +154,26 @@ func runDaemonWithListen(ctx context.Context, cfg daemonConfig, listen func(cont
 		serveErr <- err
 	}()
 
-	logger.Info("sandboxd listening", "addr", ln.Addr().String(), "workspace", ws.RootDir(), "allow_self", cfg.allowSelf)
-	if onReady != nil {
-		onReady(ln.Addr().String())
-	}
+	logger.Info("sandboxd listening", "addr", ln.Addr().String(), "workspace", ws.RootDir())
 
 	select {
 	case err := <-serveErr:
-		gate.Close()
 		cancelServer()
 		_ = httpSrv.Close()
-		gate.Wait()
 		return err
 	case <-ctx.Done():
-		gate.Close()
-		cancelServer()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), defaultShutdownTimeout)
 		defer cancel()
 		shutdownErr := httpSrv.Shutdown(shutdownCtx)
 		if shutdownErr != nil {
 			_ = httpSrv.Close()
 		}
-		// Wait for Serve and all admitted in-flight handlers (including file
-		// upload cleanup) to finish before closing runner and workspace.
 		srvErr := <-serveErr
-		gate.Wait()
 		if shutdownErr != nil {
 			return fmt.Errorf("shutdown http server: %w", shutdownErr)
 		}
 		return srvErr
 	}
-}
-
-type handlerGate struct {
-	mu      sync.Mutex
-	closing bool
-	wg      sync.WaitGroup
-}
-
-func (g *handlerGate) Enter() bool {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if g.closing {
-		return false
-	}
-	g.wg.Add(1)
-	return true
-}
-
-func (g *handlerGate) Leave() {
-	g.wg.Done()
-}
-
-func (g *handlerGate) Close() {
-	g.mu.Lock()
-	g.closing = true
-	g.mu.Unlock()
-}
-
-func (g *handlerGate) Wait() {
-	g.wg.Wait()
 }
 
 func seedAgentsMD(ws *sandbox.Workspace, srcPath string) error {
@@ -287,7 +226,6 @@ func runHealthcheck(ctx context.Context, args []string, stderr io.Writer) error 
 	}
 
 	client := &http.Client{
-		Timeout: timeout,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return errors.New("redirects are not allowed")
 		},
@@ -333,16 +271,4 @@ func healthcheckURL(addr string) (string, error) {
 		Path:   "/health",
 	}
 	return u.String(), nil
-}
-
-func isLoopbackListenAddr(addr string) bool {
-	host, _, err := net.SplitHostPort(addr)
-	if err != nil {
-		return false
-	}
-	if host == "localhost" {
-		return true
-	}
-	ip, err := netip.ParseAddr(host)
-	return err == nil && ip.Unmap().IsLoopback()
 }

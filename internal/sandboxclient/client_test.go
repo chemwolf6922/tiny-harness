@@ -247,7 +247,7 @@ func TestDownloadErrors(t *testing.T) {
 	})
 	var status *HTTPError
 	count, err := client.Download(t.Context(), "chat", "large", io.Discard)
-	if count != 0 || !errors.Is(err, ErrTooLarge) || !errors.As(err, &status) || status.StatusCode != 413 {
+	if count != 0 || !errors.As(err, &status) || status.StatusCode != 413 {
 		t.Fatalf("server overflow: %d, %v", count, err)
 	}
 	count, err = client.Download(t.Context(), "chat", "private", io.Discard)

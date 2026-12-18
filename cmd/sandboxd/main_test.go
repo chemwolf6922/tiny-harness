@@ -17,7 +17,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -25,22 +24,9 @@ import (
 	"github.com/chemwolf6922/tiny-harness/internal/protocol"
 )
 
-func TestParseDaemonFlagsAllowSelfLoopbackGuard(t *testing.T) {
-	for _, badAddr := range []string{":7331", "0.0.0.0:7331", "[::]:7331", "192.0.2.10:7331", "bad-addr"} {
-		_, err := parseDaemonFlags([]string{"-addr", badAddr, "-allow-self"}, io.Discard)
-		if err == nil {
-			t.Errorf("parseDaemonFlags(-addr %q -allow-self) succeeded, want error", badAddr)
-		}
-	}
-
-	for _, okAddr := range []string{"127.0.0.1:7331", "[::1]:7331", "localhost:7331", "127.0.0.1:0"} {
-		cfg, err := parseDaemonFlags([]string{"-addr", okAddr, "-allow-self"}, io.Discard)
-		if err != nil {
-			t.Errorf("parseDaemonFlags(-addr %q -allow-self) err = %v, want nil", okAddr, err)
-		}
-		if !cfg.allowSelf || cfg.addr != okAddr {
-			t.Errorf("cfg = %+v", cfg)
-		}
+func TestParseDaemonFlags(t *testing.T) {
+	if _, err := parseDaemonFlags([]string{"-addr", "127.0.0.1:7331", "-allow-self"}, io.Discard); err == nil {
+		t.Fatal("unexpected loopback exception")
 	}
 
 	if _, err := parseDaemonFlags([]string{"extra"}, io.Discard); err == nil {
@@ -80,6 +66,31 @@ func TestHealthcheckURL(t *testing.T) {
 	}
 }
 
+func listen(t *testing.T) net.Listener {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ln
+}
+
+// Model a caller in a separate container without a production bypass flag.
+type peerListener struct{ net.Listener }
+type peerConn struct{ net.Conn }
+
+func (l peerListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return peerConn{conn}, nil
+}
+
+func (peerConn) RemoteAddr() net.Addr {
+	return &net.TCPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 1234}
+}
+
 func TestDaemonLifecycleHealthcheckAndSelfRejection(t *testing.T) {
 	wsDir := t.TempDir()
 	templatePath := filepath.Join(t.TempDir(), "AGENTS.md")
@@ -91,28 +102,17 @@ func TestDaemonLifecycleHealthcheckAndSelfRejection(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	readyCh := make(chan string, 1)
+	ln := listen(t)
+	listenAddr := ln.Addr().String()
 	doneCh := make(chan error, 1)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-
+	cfg := daemonConfig{workspaceDir: wsDir, agentsMDPath: templatePath}
 	go func() {
-		doneCh <- runDaemon(ctx, daemonConfig{
-			addr:         "127.0.0.1:0",
-			workspaceDir: wsDir,
-			allowSelf:    false,
-			agentsMDPath: templatePath,
-		}, logger, func(listenAddr string) {
-			readyCh <- listenAddr
-		})
+		doneCh <- runDaemon(ctx, cfg, ln, logger)
 	}()
 
-	var listenAddr string
-	select {
-	case listenAddr = <-readyCh:
-	case err := <-doneCh:
-		t.Fatalf("daemon exited early: %v", err)
-	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for daemon startup")
+	if err := run(context.Background(), []string{"healthcheck", "-addr", listenAddr, "-timeout", "2s"}, io.Discard); err != nil {
+		t.Fatalf("healthcheck failed: %v", err)
 	}
 
 	// AGENTS.md was seeded into workspace root.
@@ -121,12 +121,7 @@ func TestDaemonLifecycleHealthcheckAndSelfRejection(t *testing.T) {
 		t.Fatalf("seeded %d of %d bytes (err=%v)", len(seeded), len(template), err)
 	}
 
-	// Built-in healthcheck subcommand succeeds over loopback.
-	if err := run(context.Background(), []string{"healthcheck", "-addr", listenAddr, "-timeout", "2s"}, io.Discard); err != nil {
-		t.Fatalf("healthcheck failed: %v", err)
-	}
-
-	// Default daemon (allowSelf=false) rejects loopback /v1/exec with 403.
+	// The same loopback caller cannot execute commands.
 	resp, err := http.Post("http://"+listenAddr+"/v1/exec", "application/json", strings.NewReader(`{"chat_id":"c1","call_id":"k1","cmd":"true"}`))
 	if err != nil {
 		t.Fatalf("POST /v1/exec: %v", err)
@@ -147,23 +142,20 @@ func TestDaemonLifecycleHealthcheckAndSelfRejection(t *testing.T) {
 		t.Fatal("timed out waiting for daemon shutdown")
 	}
 
-	// Restarting with modified template preserves existing workspace AGENTS.md
-	// and tolerates a missing template path.
+	// Restarting preserves the existing workspace instructions.
 	if err := os.WriteFile(filepath.Join(wsDir, "AGENTS.md"), []byte("# Custom\n"), 0o644); err != nil {
 		t.Fatalf("write custom AGENTS.md: %v", err)
 	}
 	ctx2, cancel2 := context.WithCancel(context.Background())
-	ready2 := make(chan string, 1)
+	ln2 := listen(t)
 	done2 := make(chan error, 1)
 	go func() {
-		done2 <- runDaemon(ctx2, daemonConfig{
-			addr:         "127.0.0.1:0",
-			workspaceDir: wsDir,
-			allowSelf:    false,
-			agentsMDPath: templatePath,
-		}, logger, func(a string) { ready2 <- a })
+		done2 <- runDaemon(ctx2, cfg, ln2, logger)
 	}()
-	<-ready2
+	if err := runHealthcheck(ctx2, []string{"-addr", ln2.Addr().String()}, io.Discard); err != nil {
+		cancel2()
+		t.Fatal(err)
+	}
 	cancel2()
 	if err := <-done2; err != nil {
 		t.Fatalf("second runDaemon err = %v", err)
@@ -179,20 +171,18 @@ func TestDaemonShutdownKillsInFlightExec(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	readyCh := make(chan string, 1)
+	ln := peerListener{listen(t)}
+	listenAddr := ln.Addr().String()
 	doneCh := make(chan error, 1)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
 	go func() {
 		doneCh <- runDaemon(ctx, daemonConfig{
-			addr:         "127.0.0.1:0",
 			workspaceDir: wsDir,
-			allowSelf:    true,
 			agentsMDPath: filepath.Join(wsDir, "does-not-exist.md"),
-		}, logger, func(a string) { readyCh <- a })
+		}, ln, logger)
 	}()
 
-	listenAddr := <-readyCh
 	pidFile := filepath.Join(wsDir, "chats", "c1", "child.pid")
 	payload, _ := json.Marshal(protocol.ExecRequest{
 		ChatID: "c1",
@@ -276,33 +266,20 @@ func (l *failAfterFirstAcceptListener) Accept() (net.Conn, error) {
 
 func TestDaemonServeErrorCancelsActiveExec(t *testing.T) {
 	wsDir := t.TempDir()
-	baseLn, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("net.Listen: %v", err)
-	}
 	failCh := make(chan error, 1)
-	fln := &failAfterFirstAcceptListener{Listener: baseLn, failCh: failCh}
+	fln := &failAfterFirstAcceptListener{Listener: peerListener{listen(t)}, failCh: failCh}
 
-	readyCh := make(chan string, 1)
+	listenAddr := fln.Addr().String()
 	doneCh := make(chan error, 1)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
 	go func() {
-		doneCh <- runDaemonWithListen(
-			context.Background(),
-			daemonConfig{
-				addr:         "127.0.0.1:0",
-				workspaceDir: wsDir,
-				allowSelf:    true,
-				agentsMDPath: filepath.Join(wsDir, "missing.md"),
-			},
-			func(context.Context, string) (net.Listener, error) { return fln, nil },
-			logger,
-			func(a string) { readyCh <- a },
-		)
+		doneCh <- runDaemon(context.Background(), daemonConfig{
+			workspaceDir: wsDir,
+			agentsMDPath: filepath.Join(wsDir, "missing.md"),
+		}, fln, logger)
 	}()
 
-	listenAddr := <-readyCh
 	pidFile := filepath.Join(wsDir, "chats", "c1", "serveerr.pid")
 	payload, _ := json.Marshal(protocol.ExecRequest{
 		ChatID: "c1",
@@ -343,7 +320,7 @@ func TestDaemonServeErrorCancelsActiveExec(t *testing.T) {
 	select {
 	case err := <-doneCh:
 		if !errors.Is(err, wantErr) {
-			t.Fatalf("runDaemonWithListen err = %v, want %v", err, wantErr)
+			t.Fatalf("runDaemon err = %v, want %v", err, wantErr)
 		}
 	case <-time.After(4 * time.Second):
 		t.Fatal("daemon hung waiting for active handler after permanent Serve error")
@@ -420,52 +397,5 @@ func TestRunHealthcheckResponses(t *testing.T) {
 	defer tsBig.Close()
 	if err := runHealthcheck(t.Context(), []string{"-addr", tsBig.Listener.Addr().String()}, io.Discard); err != nil {
 		t.Errorf("large healthcheck response: %v", err)
-	}
-}
-
-func TestHandlerGateBlocksAdmissionAfterClose(t *testing.T) {
-	var gate handlerGate
-
-	if !gate.Enter() {
-		t.Fatal("initial Enter() = false, want true")
-	}
-
-	gate.Close()
-
-	if gate.Enter() {
-		t.Fatal("Enter() after Close() = true, want false")
-	}
-
-	waitDone := make(chan struct{})
-	go func() {
-		gate.Wait()
-		close(waitDone)
-	}()
-
-	select {
-	case <-waitDone:
-		t.Fatal("Wait() returned while admitted handler was still active")
-	case <-time.After(30 * time.Millisecond):
-	}
-
-	// Concurrent post-Close admissions must all be rejected without racing Wait().
-	var racers sync.WaitGroup
-	for range 16 {
-		racers.Add(1)
-		go func() {
-			defer racers.Done()
-			if gate.Enter() {
-				t.Errorf("concurrent Enter() after Close() returned true")
-				gate.Leave()
-			}
-		}()
-	}
-	racers.Wait()
-
-	gate.Leave()
-	select {
-	case <-waitDone:
-	case <-time.After(time.Second):
-		t.Fatal("Wait() did not return after active handler called Leave()")
 	}
 }

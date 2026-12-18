@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -27,11 +28,14 @@ func sandboxClient(t *testing.T) *Client {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { runner.Close() })
-	server, err := sandbox.NewServer(workspace, runner, sandbox.WithAllowSelf(true))
+	server, err := sandbox.NewServer(runner, slog.New(slog.DiscardHandler))
 	if err != nil {
 		t.Fatal(err)
 	}
-	return testClient(t, server.ServeHTTP)
+	return testClient(t, func(w http.ResponseWriter, req *http.Request) {
+		req.RemoteAddr = "192.0.2.1:1234"
+		server.ServeHTTP(w, req)
+	})
 }
 
 func TestExecRoundTrip(t *testing.T) {
