@@ -4,8 +4,6 @@
 package llm
 
 import (
-	"bytes"
-	"cmp"
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
@@ -13,12 +11,14 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"slices"
 
 	"github.com/cespare/xxhash/v2"
 	"github.com/chemwolf6922/tiny-harness/internal/config"
-	"github.com/chemwolf6922/tiny-harness/internal/protocol"
 	"github.com/chemwolf6922/tiny-harness/internal/store"
+	"github.com/openai/openai-go/v4/option"
+	"github.com/openai/openai-go/v4/packages/param"
+	"github.com/openai/openai-go/v4/responses"
+	"github.com/openai/openai-go/v4/shared"
 )
 
 var (
@@ -38,19 +38,13 @@ func (err *HTTPError) Error() string {
 }
 
 type Client interface {
-	Prepare(chatID string, messages []store.Message) (Request, error)
-	Respond(context.Context, Request) (*Response, error)
+	Prepare(chatID string, messages []store.Message) (*Request, error)
+	Respond(context.Context, *Request) (*store.Message, error)
 }
 
 type Request struct {
-	ChatID               string
-	Messages             []store.Message
-	EstimatedInputTokens int
-}
-
-type Response struct {
-	Message store.Message
-	Usage   Usage
+	turnID string
+	params responses.ResponseNewParams
 }
 
 type Tool struct {
@@ -61,12 +55,13 @@ type Tool struct {
 }
 
 type OpenAI struct {
-	cfg          config.LLM
-	instructions string
-	tools        jsontext.Value
-	readMedia    func(string) ([]byte, error)
-	logger       *slog.Logger
-	transport    http.RoundTripper
+	cfg         config.LLM
+	api         responses.ResponseService
+	http        *http.Client
+	defaults    responses.ResponseNewParams
+	staticBytes uint64
+	readMedia   func(string) ([]byte, error)
+	logger      *slog.Logger
 }
 
 // NewOpenAI fixes the model, instructions and function schemas for all calls.
@@ -77,105 +72,109 @@ func NewOpenAI(cfg config.LLM, instructions string, tools []Tool, readMedia func
 	if logger == nil {
 		return nil, errors.New("llm: missing logger")
 	}
-	type function struct {
-		Type string `json:"type"`
-		Tool
+	auth := option.WithAPIKey(string(cfg.APIKey))
+	if cfg.Endpoint != "https://api.openai.com/v1" {
+		// Azure v1 uses the deployment as the model, without an api-version query.
+		auth = option.WithHeader("api-key", string(cfg.APIKey))
 	}
-	functions := make([]function, len(tools))
-	for i, tool := range tools {
-		if tool.Name == "" || tool.Parameters.Kind() != '{' {
-			return nil, errors.New("llm: invalid function definition")
+	c := &OpenAI{
+		cfg: cfg, readMedia: readMedia, logger: logger,
+		http: &http.Client{
+			Transport:     http.DefaultTransport,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+	}
+	// Only the caller's context bounds model thinking time.
+	c.api = responses.NewResponseService(option.WithBaseURL(cfg.Endpoint), auth,
+		option.WithHTTPClient(c.http), option.WithMaxRetries(0), option.WithMiddleware(skipRejectedBody))
+	c.defaults = responses.ResponseNewParams{
+		Model:     cfg.Model,
+		Store:     param.NewOpt(false),
+		Include:   []responses.ResponseIncludable{responses.ResponseIncludableReasoningEncryptedContent},
+		Reasoning: shared.ReasoningParam{Effort: shared.ReasoningEffort(cfg.ReasoningEffort)},
+	}
+	if instructions != "" {
+		c.defaults.Instructions = param.NewOpt(instructions)
+	}
+	for _, tool := range tools {
+		var schema map[string]any
+		if err := json.Unmarshal(tool.Parameters, &schema); err != nil {
+			return nil, errors.New("llm: invalid function schema")
 		}
-		functions[i] = function{Type: "function", Tool: tool}
+		fn := responses.ToolParamOfFunction(tool.Name, schema, tool.Strict)
+		fn.OfFunction.Description = param.NewOpt(tool.Description)
+		c.defaults.Tools = append(c.defaults.Tools, fn)
 	}
-	slices.SortFunc(functions, func(a, b function) int { return cmp.Compare(a.Name, b.Name) })
-	for i := 1; i < len(functions); i++ {
-		if functions[i-1].Name == functions[i].Name {
-			return nil, errors.New("llm: duplicate function name")
-		}
-	}
-	// Sort keys only in the static schemas, never in provider replay items.
-	definitions, err := json.Marshal(functions, jsontext.ReorderRawObjects(true))
+	definitions, err := json.Marshal(c.defaults.Tools)
 	if err != nil {
 		return nil, errors.New("llm: invalid function schema")
 	}
-	return &OpenAI{
-		cfg: cfg, instructions: instructions, tools: definitions,
-		readMedia: readMedia, logger: logger, transport: http.DefaultTransport,
-	}, nil
+	c.staticBytes = uint64(len(instructions) + len(definitions))
+	return c, nil
 }
 
-type requestBody struct {
-	Model     string   `json:"model"`
-	Store     bool     `json:"store"`
-	Include   []string `json:"include"`
-	Reasoning struct {
-		Effort string `json:"effort"`
-	} `json:"reasoning,omitzero"`
-	PromptCacheKey  string         `json:"prompt_cache_key"`
-	Tools           jsontext.Value `json:"tools"`
-	Instructions    string         `json:"instructions,omitempty"`
-	Input           []any          `json:"input"`
-	MaxOutputTokens int            `json:"max_output_tokens"`
-}
-
-func (c *OpenAI) outputBudget(req Request) (int, error) {
-	if protocol.ValidateChatID(req.ChatID) != nil || len(req.Messages) == 0 ||
-		req.Messages[len(req.Messages)-1].TurnID == "" || req.EstimatedInputTokens < 0 {
-		return 0, ErrInvalidRequest
+// Only 4xx bodies can supply an input-overflow diagnostic. Do not wait for
+// a redirect or upstream failure to finish streaming its error page.
+func skipRejectedBody(r *http.Request, next option.MiddlewareNext) (*http.Response, error) {
+	resp, err := next(r)
+	if err == nil && resp.StatusCode != http.StatusOK && resp.StatusCode/100 != 4 {
+		resp.Body.Close()
+		resp.Body = http.NoBody
 	}
-	budget := min(c.cfg.MaxOutputTokens, c.cfg.ContextWindow-req.EstimatedInputTokens)
+	return resp, err
+}
+
+// Prepare assembles the complete input before the agent commits a new user turn.
+func (c *OpenAI) Prepare(chatID string, messages []store.Message) (*Request, error) {
+	if chatID == "" || len(messages) == 0 || messages[len(messages)-1].TurnID == "" {
+		return nil, ErrInvalidRequest
+	}
+	estimate, err := c.estimate(messages)
+	if err != nil {
+		return nil, err
+	}
+	budget := min(c.cfg.MaxOutputTokens, c.cfg.ContextWindow-estimate)
 	// The Responses API sets a minimum of 16 for max_output_tokens. Rounding
 	// up would exceed either the configured output cap or the context window.
 	const minOutputTokens = 16
 	if budget < minOutputTokens {
-		return 0, fmt.Errorf("%w: Responses requires at least %d output tokens", ErrInvalidRequest, minOutputTokens)
+		return nil, fmt.Errorf("%w: Responses requires at least %d output tokens", ErrInvalidRequest, minOutputTokens)
 	}
-	return budget, nil
+	input, err := c.input(messages)
+	if err != nil {
+		return nil, err
+	}
+	p := c.defaults
+	p.PromptCacheKey = param.NewOpt(fmt.Sprintf("th:%016x", xxhash.Sum64String(chatID)))
+	p.MaxOutputTokens = param.NewOpt(int64(budget))
+	p.Input.OfInputItemList = input
+	return &Request{turnID: messages[len(messages)-1].TurnID, params: p}, nil
 }
 
 // Respond makes one request. On ErrOutputLimit the response contains any
 // partial text and usage, never executable or replayable partial tool calls.
-func (c *OpenAI) Respond(ctx context.Context, req Request) (*Response, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
+func (c *OpenAI) Respond(ctx context.Context, req *Request) (*store.Message, error) {
+	var httpResp *http.Response
+	var data []byte
+	// The SDK's streaming JSON decoder accepts a valid first document followed
+	// by junk. Require one complete document before admitting executable calls.
+	_, err := c.api.New(ctx, req.params, option.WithResponseInto(&httpResp), option.WithResponseBodyInto(&data))
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
-	budget, err := c.outputBudget(req)
+	if httpResp != nil && httpResp.StatusCode != http.StatusOK {
+		status := &HTTPError{StatusCode: httpResp.StatusCode}
+		if apiErr, ok := errors.AsType[*responses.Error](err); ok && status.StatusCode/100 == 4 && apiErr.Code == "context_length_exceeded" {
+			return nil, fmt.Errorf("%w: %w", status, ErrContextLength)
+		}
+		return nil, status
+	}
 	if err != nil {
-		return nil, err
+		return nil, ErrTransport
 	}
-	turnID := req.Messages[len(req.Messages)-1].TurnID
-	input, err := c.input(req.Messages)
-	if err != nil {
-		return nil, err
+	var body responses.Response
+	if json.Unmarshal(data, &body) != nil {
+		return nil, ErrInvalidResponse
 	}
-	body := requestBody{
-		Model: c.cfg.Model, Include: []string{"reasoning.encrypted_content"},
-		// Cache routing only. Keep raw chat IDs out of provider metadata.
-		PromptCacheKey: fmt.Sprintf("th:%016x", xxhash.Sum64String(req.ChatID)),
-		Tools:          c.tools, Instructions: c.instructions, Input: input,
-		MaxOutputTokens: budget,
-	}
-	body.Reasoning.Effort = c.cfg.ReasoningEffort
-	data, err := json.Marshal(body, jsontext.PreserveRawStrings(true))
-	if err != nil {
-		return nil, ErrInvalidRequest
-	}
-	r, err := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.Endpoint+"/responses", bytes.NewReader(data))
-	if err != nil {
-		return nil, ErrInvalidRequest
-	}
-	r.Header.Set("Content-Type", "application/json")
-	if r.URL.Host == "api.openai.com" {
-		r.Header.Set("Authorization", "Bearer "+string(c.cfg.APIKey))
-	} else {
-		r.Header.Set("api-key", string(c.cfg.APIKey))
-	}
-	// A single RoundTrip never follows a redirect, even on the same host.
-	resp, err := c.transport.RoundTrip(r)
-	if err != nil {
-		return nil, cmp.Or(ctx.Err(), ErrTransport)
-	}
-	defer resp.Body.Close()
-	return c.decode(ctx, resp, turnID)
+	return c.decode(ctx, &body, req.turnID)
 }

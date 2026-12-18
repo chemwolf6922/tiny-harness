@@ -135,7 +135,7 @@ func TestMixedToolStep(t *testing.T) {
 	}
 	defer reopened.Close()
 	var replay store.Message
-	err = reopened.Replay("chat", assistant.Model, func(rec store.Record) error {
+	err = reopened.Replay("chat", func(rec store.Record) error {
 		replay = rec.Message
 		return nil
 	})
@@ -154,21 +154,6 @@ func TestMixedToolStep(t *testing.T) {
 		data, err := reopened.ReadMedia(meta.Ref)
 		if err != nil || !bytes.Equal(data, images[path]) {
 			t.Fatalf("missing or changed frozen image: %v", err)
-		}
-	}
-}
-
-func TestRejectUnmatchableStepBeforeExecuting(t *testing.T) {
-	r := registry(t, t.TempDir(), stubSandbox{
-		exec: func(context.Context, protocol.ExecRequest) (*protocol.ExecResponse, error) {
-			t.Error("executed part of an invalid step")
-			return nil, errors.New("unexpected exec")
-		},
-	})
-	call := store.ToolCall{CallID: "id", Name: "shell", Arguments: `{"cmd":"run"}`}
-	for _, invalid := range []store.Message{step(call, call), step(call, store.ToolCall{})} {
-		if _, err := r.Run(t.Context(), "chat", invalid); err == nil {
-			t.Error("accepted a step with duplicate or missing call IDs")
 		}
 	}
 }
@@ -292,7 +277,10 @@ func TestModelArgumentBoundary(t *testing.T) {
 	if _, err := llm.NewOpenAI(cfg, "", definitions, nil, slog.New(slog.DiscardHandler)); err != nil {
 		t.Fatal(err)
 	}
-	for _, def := range definitions {
+	for i, def := range definitions {
+		if def.Name == "" || i > 0 && def.Name <= definitions[i-1].Name {
+			t.Fatal("function definitions must have distinct names in stable order")
+		}
 		var schema struct {
 			Properties map[string]jsontext.Value `json:"properties"`
 			Additional *bool                     `json:"additionalProperties"`

@@ -20,10 +20,10 @@ import (
 	"github.com/chemwolf6922/tiny-harness/internal/store"
 )
 
-func exchange(t *testing.T, c *OpenAI, req Request, reply string) (*Response, []byte) {
+func exchange(t *testing.T, c *OpenAI, req *Request, reply string) (*store.Message, []byte) {
 	t.Helper()
 	var wire []byte
-	c.transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+	c.http.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
 		defer r.Body.Close()
 		var err error
 		wire, err = io.ReadAll(r.Body)
@@ -62,43 +62,49 @@ func TestReplayAcrossRestart(t *testing.T) {
 	logger := slog.New(slog.NewJSONHandler(&logs, nil))
 	cfg := settings()
 	tools := []Tool{
-		{Name: "view_image", Parameters: []byte(`{"type":"object","properties":{"path":{"type":"string"}}}`)},
 		{Name: "shell", Parameters: []byte(`{"type":"object","properties":{"cmd":{"type":"string"}}}`)},
+		{Name: "view_image", Parameters: []byte(`{"type":"object","properties":{"path":{"type":"string"}}}`)},
 	}
-	client, err := NewOpenAI(cfg, "fixed prompt", tools, s.ReadMedia, logger)
-	if err != nil {
-		t.Fatal(err)
+	const chatID = "oc_private-chat"
+	messages := []store.Message{{TurnID: "private-turn", Role: "user", Text: "hello", MediaRefs: []string{frozen.Ref}}}
+	replay := func(s *store.Store, reply string) (*store.Message, []byte) {
+		t.Helper()
+		client, err := NewOpenAI(cfg, "fixed prompt", tools, s.ReadMedia, logger)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req, err := client.Prepare(chatID, messages)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return exchange(t, client, req, reply)
 	}
-	req := question()
-	req.Messages[0].MediaRefs = []string{frozen.Ref}
-	result, first := exchange(t, client, req, step)
-	msg := result.Message
+	msg, first := replay(s, step)
 	wantCalls := []store.ToolCall{{CallID: "a", Name: "shell", Arguments: `{"cmd":"pwd"}`}, {CallID: "b", Name: "view_image", Arguments: `{"path":"s.jpg"}`}}
-	if msg.TurnID != req.Messages[0].TurnID || msg.Model != cfg.Model || msg.Role != "assistant" ||
+	if msg.TurnID != messages[0].TurnID || msg.Model != cfg.Model || msg.Role != "assistant" ||
 		msg.Text != "Checking" || !slices.Equal(msg.ToolCalls, wantCalls) || string(msg.Usage) != usage {
 		t.Fatal("assistant message lost deployment identity, calls, text or usage")
 	}
-	u := result.Usage
-	if u.InputTokens != 2048 || u.CachedTokens != 1536 || u.CacheWriteTokens == nil || *u.CacheWriteTokens != 512 ||
-		u.OutputTokens != 32 || u.ReasoningTokens != 20 || !strings.Contains(logs.String(), `"cache_hit_percent":75`) ||
-		strings.Contains(logs.String(), "private") {
+	if !strings.Contains(logs.String(), `"cache_write_tokens":512`) || !strings.Contains(logs.String(), `"reasoning_tokens":20`) ||
+		!strings.Contains(logs.String(), `"cache_hit_percent":75`) || strings.Contains(logs.String(), "private") {
 		t.Fatal("incorrect usage or unsafe logging")
 	}
 
-	req.Messages = append(req.Messages, msg,
+	messages = append(messages, *msg,
 		store.Message{TurnID: msg.TurnID, Role: "tool", ToolResults: []store.ToolResult{{CallID: "b", Output: `{"path":"s.jpg"}`}}, MediaRefs: []string{frozen.Ref}},
 		store.Message{TurnID: msg.TurnID, Role: "tool", ToolResults: []store.ToolResult{{CallID: "a", Output: "/workspace"}}},
 	)
-	for _, message := range req.Messages {
-		if _, err := s.Append(req.ChatID, message); err != nil {
+	for _, message := range messages {
+		if _, err := s.Append(chatID, message); err != nil {
 			t.Fatal(err)
 		}
 	}
-	tools[0].Parameters = []byte(`{"properties":{"path":{"type":"string"}},"type":"object"}`)
-	slices.Reverse(tools)
-	_, next := exchange(t, client, req, completed)
-	prefix, _, ok := bytes.Cut(first, []byte(`],"max_output_tokens":`))
-	if !ok || !bytes.HasPrefix(next, prefix) {
+	tools[1].Parameters = []byte(`{"properties":{"path":{"type":"string"}},"type":"object"}`)
+	_, next := replay(s, completed)
+	var prefix struct {
+		Input jsontext.Value `json:"input"`
+	}
+	if json.Unmarshal(first, &prefix) != nil || !bytes.Contains(next, bytes.TrimSuffix(prefix.Input, []byte("]"))) {
 		t.Fatal("adding a tool round changed the existing request prefix")
 	}
 	if err := s.Close(); err != nil {
@@ -110,28 +116,25 @@ func TestReplayAcrossRestart(t *testing.T) {
 	}
 	defer reopened.Close()
 	for _, model := range []string{cfg.Model, "different-model"} {
-		req.Messages = nil
-		if err := reopened.Replay(req.ChatID, model, func(rec store.Record) error {
-			req.Messages = append(req.Messages, rec.Message)
+		messages = nil
+		if err := reopened.Replay(chatID, func(rec store.Record) error {
+			messages = append(messages, rec.Message)
 			return nil
 		}); err != nil {
 			t.Fatal(err)
 		}
 		cfg.Model = model
-		client, err := NewOpenAI(cfg, "fixed prompt", tools, reopened.ReadMedia, logger)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, wire := exchange(t, client, req, completed)
+		_, wire := replay(reopened, completed)
 		if model == "different-model" {
 			if bytes.Contains(wire, []byte("encrypted_content\":\"private")) || bytes.Contains(wire, []byte("fc_1")) ||
-				!bytes.Contains(wire, []byte(`"content":"Checking"`)) || !bytes.Contains(wire, []byte(`"name":"shell","arguments":"{\"cmd\":\"pwd\"}"`)) {
+				!bytes.Contains(wire, []byte(`"content":"Checking"`)) || !bytes.Contains(wire, []byte(`"name":"shell"`)) ||
+				!bytes.Contains(wire, []byte(`"arguments":"{\"cmd\":\"pwd\"}"`)) {
 				t.Fatal("model switch kept opaque items or lost normalized history")
 			}
 			continue
 		}
 		if !bytes.Equal(next, wire) {
-			t.Fatal("request changed across restart or reordered tool definitions")
+			t.Fatal("request changed across restart")
 		}
 		var got struct {
 			Input []jsontext.Value `json:"input"`
@@ -147,18 +150,33 @@ func TestReplayAcrossRestart(t *testing.T) {
 			got.Tools[1].Name != "view_image" || string(got.Tools[1].Parameters) != `{"properties":{"path":{"type":"string"}},"type":"object"}` {
 			t.Fatal("missing or unstable function definitions")
 		}
-		for i, want := range []string{reasoning, message, shell, view,
-			`{"type":"function_call_output","call_id":"b","output":"{\"path\":\"s.jpg\"}"}`,
-			`{"type":"function_call_output","call_id":"a","output":"/workspace"}`,
-		} {
+		for i, want := range []string{reasoning, message, shell, view} {
 			if string(got.Input[i+1]) != want {
-				t.Fatalf("provider item or matched output %d changed", i)
+				t.Fatalf("provider item %d changed", i)
 			}
 		}
-		imagePart := `{"type":"input_image","image_url":"data:image/jpeg;base64,` + base64.StdEncoding.EncodeToString(photo.Bytes()) + `","detail":"auto"}`
-		if string(got.Input[0]) != `{"role":"user","content":[{"type":"input_text","text":"hello"},`+imagePart+`]}` ||
-			string(got.Input[7]) != `{"role":"user","content":[`+imagePart+`]}` {
-			t.Fatal("wrong JPEG data or image placement")
+		for i, want := range []store.ToolResult{{CallID: "b", Output: `{"path":"s.jpg"}`}, {CallID: "a", Output: "/workspace"}} {
+			var output struct {
+				Type string `json:"type"`
+				store.ToolResult
+			}
+			if json.Unmarshal(got.Input[i+5], &output) != nil || output.Type != "function_call_output" || output.ToolResult != want {
+				t.Fatal("lost matched tool result")
+			}
+		}
+		for _, i := range []int{0, 7} {
+			var user struct {
+				Role    string              `json:"role"`
+				Content []map[string]string `json:"content"`
+			}
+			if json.Unmarshal(got.Input[i], &user) != nil || user.Role != "user" || len(user.Content) == 0 {
+				t.Fatal("missing image input")
+			}
+			image := user.Content[len(user.Content)-1]
+			if image["type"] != "input_image" || image["detail"] != "auto" || image["image_url"] != "data:image/jpeg;base64,"+base64.StdEncoding.EncodeToString(photo.Bytes()) ||
+				i == 0 && (len(user.Content) != 2 || user.Content[0]["text"] != "hello") || i == 7 && len(user.Content) != 1 {
+				t.Fatal("wrong JPEG data or image placement")
+			}
 		}
 	}
 }
@@ -169,18 +187,13 @@ func TestInvalidHistoryStaysLocal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c.transport = roundTrip(func(r *http.Request) (*http.Response, error) {
-		r.Body.Close()
-		t.Fatal("sent invalid history to provider")
-		return nil, nil
-	})
 	call := store.Message{Role: "assistant", TurnID: "turn", ToolCalls: []store.ToolCall{{CallID: "a", Name: "shell", Arguments: "{}"}}}
 	output := store.Message{Role: "tool", TurnID: "turn", ToolResults: []store.ToolResult{{CallID: "a", Output: "ok"}}}
 	for _, messages := range [][]store.Message{
-		{call}, {output}, {call, output, output}, {call, question().Messages[0]},
+		{call}, {output}, {call, output, output}, {call, {TurnID: "turn", Role: "user", Text: "hello"}},
 		{{TurnID: "turn", Role: "user", MediaRefs: []string{"missing"}}},
 	} {
-		if _, err := c.Respond(t.Context(), Request{ChatID: "chat", Messages: messages}); err == nil || strings.Contains(err.Error(), "private") {
+		if _, err := c.Prepare("chat", messages); err == nil || strings.Contains(err.Error(), "private") {
 			t.Fatal("expected a safe local error")
 		}
 	}

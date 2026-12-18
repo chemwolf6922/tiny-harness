@@ -83,7 +83,7 @@ func TestFrozenImageReplayAfterRestart(t *testing.T) {
 		t.Fatalf("incomplete snapshot survived recovery: %v", err)
 	}
 	var got []byte
-	err = s.Replay("oc_one", "model", func(rec Record) error {
+	err = s.Replay("oc_one", func(rec Record) error {
 		if len(rec.MediaRefs) != 1 || rec.MediaRefs[0] != meta.Ref {
 			t.Fatal("lost media reference")
 		}

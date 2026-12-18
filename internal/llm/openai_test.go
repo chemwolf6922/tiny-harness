@@ -16,6 +16,8 @@ import (
 	"strings"
 	"testing"
 	"testing/iotest"
+	"testing/synctest"
+	"time"
 
 	"github.com/chemwolf6922/tiny-harness/internal/config"
 	"github.com/chemwolf6922/tiny-harness/internal/store"
@@ -32,11 +34,13 @@ func settings() config.LLM {
 	}
 }
 
-func question() Request {
-	return Request{
-		ChatID: "oc_private-chat", EstimatedInputTokens: 200,
-		Messages: []store.Message{{TurnID: "private-turn", Role: "user", Text: "hello"}},
+func question(t *testing.T, c *OpenAI, chatID string) *Request {
+	t.Helper()
+	req, err := c.Prepare(chatID, []store.Message{{TurnID: "private-turn", Role: "user", Text: "hello"}})
+	if err != nil {
+		t.Fatal(err)
 	}
+	return req
 }
 
 const completed = `{"status":"completed","usage":{"input_tokens":200,"output_tokens":2},"output":[
@@ -44,7 +48,9 @@ const completed = `{"status":"completed","usage":{"input_tokens":200,"output_tok
 
 func TestPrepareToolFollowUp(t *testing.T) {
 	cfg := settings()
+	reads := 0
 	c, err := NewOpenAI(cfg, "fixed prompt", nil, func(string) ([]byte, error) {
+		reads++
 		return []byte("jpeg"), nil
 	}, slog.New(slog.DiscardHandler))
 	if err != nil {
@@ -62,14 +68,17 @@ func TestPrepareToolFollowUp(t *testing.T) {
 	}
 	// 2,430 prior input + 16 output + 1,536 image + 2 text leaves exactly 16.
 	req, err := c.Prepare("chat", history)
-	if err != nil || req.EstimatedInputTokens != cfg.ContextWindow-16 {
-		t.Fatalf("follow-up estimate: %d, %v", req.EstimatedInputTokens, err)
-	}
-	_, wire := exchange(t, c, req, completed)
-	if !bytes.Contains(wire, []byte(`"max_output_tokens":16}`)) {
-		t.Fatal("did not reserve the remaining window for output")
+	if err != nil || reads != 1 {
+		t.Fatalf("preparing frozen image: %d reads, %v", reads, err)
 	}
 	history[2].ToolResults[0].Output += "g"
+	_, wire := exchange(t, c, req, completed)
+	var body struct {
+		Budget int `json:"max_output_tokens"`
+	}
+	if json.Unmarshal(wire, &body) != nil || body.Budget != 16 || reads != 1 || bytes.Contains(wire, []byte("abcdefg")) {
+		t.Fatal("respond did not use the prepared input and remaining budget")
+	}
 	if _, err := c.Prepare("chat", history); !errors.Is(err, ErrInvalidRequest) {
 		t.Fatalf("accepted a follow-up with only 15 tokens left: %v", err)
 	}
@@ -95,7 +104,7 @@ func TestResponsesWire(t *testing.T) {
 			}
 			var keys []string
 			var budgets []int
-			c.transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+			c.http.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
 				defer r.Body.Close()
 				if r.Method != "POST" || r.URL.String() != cfg.Endpoint+"responses" || r.URL.RequestURI() != test.path ||
 					r.Header.Get("Content-Type") != "application/json" || r.Header.Get("Authorization") != test.auth ||
@@ -125,24 +134,37 @@ func TestResponsesWire(t *testing.T) {
 				budgets = append(budgets, budget)
 				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(completed))}, nil
 			})
-			req := question()
-			for _, chat := range []string{req.ChatID, req.ChatID, strings.Repeat("a", 64)} {
-				req.ChatID = chat
-				result, err := c.Respond(t.Context(), req)
-				if err != nil || result.Message.Text != "hello" || result.Usage.CacheWriteTokens != nil {
+			for _, chat := range []string{"oc_private-chat", "oc_private-chat", strings.Repeat("a", 64)} {
+				result, err := c.Respond(t.Context(), question(t, c, chat))
+				if err != nil || result.Text != "hello" || bytes.Contains(result.Usage, []byte("cache_write_tokens")) {
 					t.Fatalf("unexpected result: %v", err)
 				}
-				req.EstimatedInputTokens = cfg.ContextWindow - 16
 			}
-			if keys[0] != keys[1] || keys[0] == keys[2] || budgets[0] != cfg.MaxOutputTokens || budgets[1] != 16 {
+			if keys[0] != keys[1] || keys[0] == keys[2] || budgets[0] != cfg.MaxOutputTokens {
 				t.Fatalf("cache routing or output budget changed: %v, %v", keys, budgets)
-			}
-			req.EstimatedInputTokens = cfg.ContextWindow - 15
-			if _, err := c.Respond(t.Context(), req); !errors.Is(err, ErrInvalidRequest) || len(keys) != 3 {
-				t.Fatal("sent request below the provider's output minimum")
 			}
 		})
 	}
+}
+
+func TestLongModelResponseHasNoLocalDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, err := NewOpenAI(settings(), "", nil, nil, slog.New(slog.DiscardHandler))
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.http.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+			defer r.Body.Close()
+			if _, hasDeadline := r.Context().Deadline(); hasDeadline {
+				t.Fatal("SDK imposed a model deadline")
+			}
+			time.Sleep(time.Hour)
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(completed))}, nil
+		})
+		if _, err := c.Respond(t.Context(), question(t, c, "chat")); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 func TestEndpointAndRedirects(t *testing.T) {
@@ -168,18 +190,25 @@ func TestEndpointAndRedirects(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			c.transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+			c.http.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
 				local := r.Clone(r.Context())
 				local.URL.Host = server.Listener.Addr().String()
 				return server.Client().Transport.RoundTrip(local)
 			})
-			_, err = c.Respond(t.Context(), question())
+			_, err = c.Respond(t.Context(), question(t, c, "chat"))
 			var status *HTTPError
 			if !errors.As(err, &status) || status.StatusCode != 307 || strings.Contains(err.Error(), "private-") {
 				t.Fatalf("redirect: %v", err)
 			}
 		})
 	}
+}
+
+type unexpectedBody struct{ t *testing.T }
+
+func (b unexpectedBody) Read([]byte) (int, error) {
+	b.t.Error("waited for the body of a rejected response")
+	return 0, io.EOF
 }
 
 func TestProviderFailures(t *testing.T) {
@@ -199,6 +228,8 @@ func TestProviderFailures(t *testing.T) {
 		{"filtered", 200, `{"status":"incomplete","incomplete_details":{"reason":"content_filter"},"usage":{"input_tokens":47,"output_tokens":8,"extra":"private-value"}}`, nil},
 		{"trailing data", 200, completed + `private-junk`, ErrInvalidResponse},
 		{"bad usage", 200, strings.Replace(completed, `"input_tokens":200`, `"input_tokens":"private-count"`, 1), ErrInvalidResponse},
+		{"boolean usage", 200, strings.Replace(completed, `"input_tokens":200`, `"input_tokens":true`, 1), ErrInvalidResponse},
+		{"numeric call ID", 200, `{"status":"completed","usage":{"input_tokens":1,"output_tokens":2},"output":[{"type":"function_call","call_id":12,"name":"shell","arguments":"{}"}]}`, ErrInvalidResponse},
 		{"missing text", 200, strings.Replace(completed, `"text":"hello"`, `"other":"private-text"`, 1), ErrInvalidResponse},
 		{"unknown item", 200, strings.Replace(completed, `"message"`, `"private-type"`, 1), ErrInvalidResponse},
 		{"transport", 0, "", ErrTransport},
@@ -214,7 +245,7 @@ func TestProviderFailures(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			calls := 0
-			c.transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+			c.http.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
 				r.Body.Close()
 				calls++
 				if test.want == context.Canceled {
@@ -224,6 +255,9 @@ func TestProviderFailures(t *testing.T) {
 					return nil, errors.New("private-transport")
 				}
 				var body io.Reader = strings.NewReader(test.body)
+				if test.status == 503 {
+					body = unexpectedBody{t}
+				}
 				if test.name == "interrupted body" {
 					body = iotest.DataErrReader(iotest.TimeoutReader(body))
 				}
@@ -232,7 +266,7 @@ func TestProviderFailures(t *testing.T) {
 					Header: http.Header{"X-Error": {"private-header"}}, Body: io.NopCloser(body),
 				}, nil
 			})
-			result, err := c.Respond(ctx, question())
+			result, err := c.Respond(ctx, question(t, c, "chat"))
 			if err == nil || result != nil || calls != 1 || (test.want != nil && !errors.Is(err, test.want)) ||
 				errors.Is(err, ErrContextLength) != (test.want == ErrContextLength) || errors.Is(err, ErrOutputLimit) {
 				t.Fatalf("unexpected error classification or retry: %v", err)
@@ -260,14 +294,14 @@ func TestOutputExhaustion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c.transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+	c.http.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
 		r.Body.Close()
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
 	})
-	result, err := c.Respond(t.Context(), question())
+	result, err := c.Respond(t.Context(), question(t, c, "chat"))
 	if !errors.Is(err, ErrOutputLimit) || errors.Is(err, ErrContextLength) || result == nil ||
-		result.Message.Text != "so far" || len(result.Message.ToolCalls) != 0 || len(result.Message.OpaqueItems) != 0 ||
-		result.Usage.ReasoningTokens != 7 {
+		result.Text != "so far" || len(result.ToolCalls) != 0 || len(result.OpaqueItems) != 0 ||
+		!bytes.Contains(result.Usage, []byte(`"reasoning_tokens":7`)) {
 		t.Fatalf("partial output discarded or incomplete call admitted: %v", err)
 	}
 }

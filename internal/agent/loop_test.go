@@ -92,7 +92,7 @@ func openAgent(t *testing.T, dir string, sb sandbox, p provider) *Agent {
 func history(t *testing.T, a *Agent, chatID string) []store.Message {
 	t.Helper()
 	var messages []store.Message
-	err := a.sessions.Replay(chatID, a.model, func(rec store.Record) error {
+	err := a.sessions.Replay(chatID, func(rec store.Record) error {
 		messages = append(messages, rec.Message)
 		return nil
 	})
@@ -157,11 +157,17 @@ func TestToolLoopAcrossRestart(t *testing.T) {
 	if err != nil || got != "done" || len(requests) != 4 {
 		t.Fatalf("restart: %q, %v, %d requests", got, err, len(requests))
 	}
-	for i, wire := range requests[1:] {
-		prefix, _, ok := bytes.Cut(requests[i], []byte(`],"max_output_tokens":`))
-		if !ok || !bytes.HasPrefix(wire, prefix) {
-			t.Fatalf("request %d changed the previous prefix", i+2)
+	var previous map[string]jsontext.Value
+	for i, wire := range requests {
+		var current map[string]jsontext.Value
+		if err := json.Unmarshal(wire, &current); err != nil {
+			t.Fatal(err)
 		}
+		if i > 0 && (!bytes.HasPrefix(current["input"], bytes.TrimSuffix(previous["input"], []byte("]"))) ||
+			!bytes.Equal(current["tools"], previous["tools"]) || !bytes.Equal(current["instructions"], previous["instructions"])) {
+			t.Fatalf("request %d changed the previous prefix", i+1)
+		}
+		previous = current
 	}
 	var last struct {
 		Input []jsontext.Value `json:"input"`
@@ -171,10 +177,10 @@ func TestToolLoopAcrossRestart(t *testing.T) {
 	}
 	for i, want := range map[int]string{
 		1:  `"encrypted_content":"private-reasoning\u002f+=="`,
-		5:  `"type":"function_call_output","call_id":"image"`,
-		6:  `"type":"function_call_output","call_id":"one"`,
-		7:  `"type":"input_image","image_url":"data:image/jpeg;base64,` + base64.StdEncoding.EncodeToString(photo.Bytes()) + `"`,
-		9:  `"type":"function_call_output","call_id":"two"`,
+		5:  `"call_id":"image"`,
+		6:  `"call_id":"one"`,
+		7:  `"image_url":"data:image/jpeg;base64,` + base64.StdEncoding.EncodeToString(photo.Bytes()) + `"`,
+		9:  `"call_id":"two"`,
 		10: `"text":"done"`,
 		11: `"text":"follow up"`,
 	} {
@@ -217,14 +223,18 @@ func TestChatFIFOAndStop(t *testing.T) {
 			return result
 		}
 		ctx := t.Context()
+		for _, text := range []string{"hold", "second", "last"} {
+			work, err := a.sessions.Enqueue(store.Intake{
+				ChatID: "chat", MessageID: text, ChatType: "p2p", SenderOpenID: "user",
+				MessageType: "text", RawContent: text,
+			})
+			if err != nil || (work != nil) != (text == "hold") {
+				t.Fatalf("unexpected worker selection: %+v, %v", work, err)
+			}
+		}
 		first := start(ctx, "chat", "hold")
-		second := start(ctx, "chat", "second")
-		wait, cancel := context.WithCancel(ctx)
-		skipped := start(wait, "chat", "skip")
-		last := start(ctx, "chat", "last")
-		cancel()
-		if err := <-skipped; !errors.Is(err, context.Canceled) {
-			t.Fatalf("canceled waiter: %v", err)
+		if err := <-start(ctx, "chat", "overlap"); err == nil {
+			t.Fatal("ran two workers in one chat")
 		}
 		if err := <-start(ctx, "other", "other"); err != nil || !slices.Equal(starts, []string{"hold", "other"}) {
 			t.Fatalf("independent chat: %v, %v", starts, err)
@@ -232,14 +242,36 @@ func TestChatFIFOAndStop(t *testing.T) {
 		if a.Stop("other") || !a.Stop("chat") || !errors.Is(<-first, context.Canceled) {
 			t.Fatal("stop did not cancel the active model call")
 		}
-		if err := errors.Join(<-second, <-last); err != nil || a.Stop("chat") ||
-			!slices.Equal(starts, []string{"hold", "other", "second", "last"}) {
+		work, err := a.sessions.Finish("chat", "hold")
+		for work != nil {
+			if err := <-start(ctx, work.ChatID, work.MessageID); err != nil {
+				t.Fatal(err)
+			}
+			work, err = a.sessions.Finish(work.ChatID, work.MessageID)
+		}
+		if err != nil || a.Stop("chat") || !slices.Equal(starts, []string{"hold", "other", "second", "last"}) {
 			t.Fatalf("wrong queue order: %v, %v", starts, err)
 		}
 		if len(history(t, a, "chat")) != 5 || len(history(t, a, "other")) != 2 {
-			t.Fatal("mixed chats or journaled a canceled waiter")
+			t.Fatal("mixed chats or journaled an overlapping turn")
 		}
 	})
+}
+
+func TestRejectUnmatchableStepBeforeExecuting(t *testing.T) {
+	for _, id := range []string{"one", ""} {
+		a := openAgent(t, t.TempDir(), sandbox{
+			exec: func(context.Context, protocol.ExecRequest) (*protocol.ExecResponse, error) {
+				t.Error("executed part of an invalid step")
+				return nil, errors.New("unexpected exec")
+			},
+		}, func(context.Context, []byte) (string, error) {
+			return strings.Replace(mixed, `"call_id":"image"`, `"call_id":"`+id+`"`, 1), nil
+		})
+		if _, err := a.Run(t.Context(), Turn{ChatID: "chat", ID: "t1", Text: "run"}); err == nil || len(history(t, a, "chat")) != 1 {
+			t.Fatal("accepted a step with duplicate or missing call IDs")
+		}
+	}
 }
 
 func TestStopDuringToolCommitsReply(t *testing.T) {
@@ -273,7 +305,7 @@ func TestPartialAnswerAndProviderFailure(t *testing.T) {
 				{"type":"message","role":"assistant","content":[{"type":"output_text","text":"so far"}]},
 				{"type":"function_call","call_id":"a","name":"shell","arguments":"private-truncated"}]}`, nil
 		}
-		if !bytes.Contains(wire, []byte(`"role":"assistant","content":"so far"`)) || bytes.Contains(wire, []byte("private-truncated")) {
+		if !bytes.Contains(wire, []byte(`"role":"assistant"`)) || !bytes.Contains(wire, []byte(`"content":"so far"`)) || bytes.Contains(wire, []byte("private-truncated")) {
 			t.Error("lost partial text or replayed an incomplete call")
 		}
 		return `{"status":"failed","error":{"code":"context_length_exceeded","message":"private-body"}}`, nil

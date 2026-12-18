@@ -101,22 +101,17 @@ func TestReplayAfterRestart(t *testing.T) {
 	}
 
 	s = openStore(t, dir)
-	for _, model := range []string{"model-b", "model-a"} {
-		count := 0
-		err := s.Replay("oc_one", model, func(rec Record) error {
-			want := messages[count]
-			if model == "model-b" {
-				want.OpaqueItems = nil
-			}
-			count++
-			if rec.Seq != uint64(count) || rec.TS <= 0 || !reflect.DeepEqual(rec.Message, want) {
-				t.Fatalf("record %d changed on replay for %s: %+v", count, model, rec)
-			}
-			return nil
-		})
-		if err != nil || count != len(messages) {
-			t.Fatalf("replay: count=%d, err=%v", count, err)
+	count := 0
+	err := s.Replay("oc_one", func(rec Record) error {
+		want := messages[count]
+		count++
+		if rec.Seq != uint64(count) || rec.TS <= 0 || !reflect.DeepEqual(rec.Message, want) {
+			t.Fatalf("record %d changed on replay: %+v", count, rec)
 		}
+		return nil
+	})
+	if err != nil || count != len(messages) {
+		t.Fatalf("replay: count=%d, err=%v", count, err)
 	}
 }
 
@@ -143,7 +138,7 @@ func TestConcurrentAppendAndSnapshot(t *testing.T) {
 	s = openStore(t, dir)
 	for _, chat := range chats {
 		seen := make(map[string]bool)
-		err := s.Replay(chat, "model", func(rec Record) error {
+		err := s.Replay(chat, func(rec Record) error {
 			if rec.Seq != uint64(len(seen)+1) || seen[rec.TurnID] || !strings.HasPrefix(rec.TurnID, chat+"_") {
 				t.Fatalf("wrong sequence, duplicate or cross-chat record: %+v", rec)
 			}
@@ -230,7 +225,7 @@ func TestRecoverInterruptedToolRound(t *testing.T) {
 	for range 2 {
 		s = openStore(t, dir)
 		var got []Message
-		err := s.Replay("chat", "m", func(rec Record) error {
+		err := s.Replay("chat", func(rec Record) error {
 			got = append(got, rec.Message)
 			return nil
 		})
@@ -298,7 +293,7 @@ func TestLargeRecordAndTornTail(t *testing.T) {
 		t.Fatalf("append after recovery: seq=%d, err=%v", seq, err)
 	}
 	var replayed int
-	err = s.Replay("oc_one", "model", func(rec Record) error {
+	err = s.Replay("oc_one", func(rec Record) error {
 		replayed++
 		if rec.Seq == 1 && rec.Text != msg.Text {
 			t.Error("large message changed on replay")
@@ -328,7 +323,7 @@ func TestJournalRequiresPrivatePermissions(t *testing.T) {
 	if _, err := s.Append("oc_one", msg); err == nil {
 		t.Error("appended to a group-readable journal")
 	}
-	if err := s.Replay("oc_one", "model", func(Record) error { return nil }); err == nil {
+	if err := s.Replay("oc_one", func(Record) error { return nil }); err == nil {
 		t.Error("replayed a group-readable journal")
 	}
 	if err := s.Close(); err != nil {
