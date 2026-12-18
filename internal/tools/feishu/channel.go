@@ -5,7 +5,6 @@ package feishu
 
 import (
 	"context"
-	"encoding/json/v2"
 	"errors"
 	"log/slog"
 	"strconv"
@@ -15,16 +14,16 @@ import (
 	"github.com/chemwolf6922/tiny-harness/internal/protocol"
 	"github.com/chemwolf6922/tiny-harness/internal/store"
 	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
+	larkevent "github.com/larksuite/oapi-sdk-go/v3/event"
+	"github.com/larksuite/oapi-sdk-go/v3/event/dispatcher"
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 )
-
-// MemberCounts returns the string fields user_count and bot_count from Get Chat.
-type MemberCounts func(ctx context.Context, chatID string) (users, bots string, err error)
 
 type Receiver struct {
 	sessions  *store.Store
 	botOpenID string
-	counts    MemberCounts
+	api       *Client
+	upload    Upload
 	logger    *slog.Logger
 	groups    sync.Map // chat ID -> *group
 }
@@ -35,20 +34,30 @@ type group struct {
 	expires time.Time
 }
 
-func NewReceiver(sessions *store.Store, botOpenID string, counts MemberCounts, logger *slog.Logger) (*Receiver, error) {
-	if sessions == nil || botOpenID == "" || counts == nil || logger == nil {
-		return nil, errors.New("feishu: missing store, bot identity, member lookup or logger")
+func NewReceiver(sessions *store.Store, botOpenID string, api *Client, upload Upload, logger *slog.Logger) (*Receiver, error) {
+	if sessions == nil || botOpenID == "" || api == nil || upload == nil || logger == nil {
+		return nil, errors.New("feishu: missing store, bot identity, client, upload or logger")
 	}
-	return &Receiver{sessions: sessions, botOpenID: botOpenID, counts: counts, logger: logger}, nil
+	return &Receiver{sessions: sessions, botOpenID: botOpenID, api: api, upload: upload, logger: logger}, nil
 }
 
-// Receive handles the SDK's raw im.message.receive_v1 payload. A nil error
-// permits acknowledgement; only a non-nil intake needs a new chat worker.
-func (r *Receiver) Receive(ctx context.Context, payload []byte) (*store.Intake, error) {
+// Dispatcher is for the SDK's trusted WebSocket connection. start schedules
+// a chat worker after durable intake; it must not run the turn inline.
+func (r *Receiver) Dispatcher(start func(store.Intake)) *dispatcher.EventDispatcher {
+	d := dispatcher.NewEventDispatcher("", "")
+	d.InitConfig(larkevent.WithLogger(sdkLogger{r.logger}))
+	return d.OnP2MessageReceiveV1(func(ctx context.Context, event *larkim.P2MessageReceiveV1) error {
+		work, err := r.receive(ctx, event)
+		if work != nil {
+			start(*work)
+		}
+		return err
+	})
+}
+
+func (r *Receiver) receive(ctx context.Context, e *larkim.P2MessageReceiveV1) (*store.Intake, error) {
 	received := time.Now()
-	var e larkim.P2MessageReceiveV1
-	if json.Unmarshal(payload, &e) != nil || e.EventV2Base == nil || e.Schema != "2.0" ||
-		e.EventV2Base.Header == nil || e.EventV2Base.Header.EventType != "im.message.receive_v1" ||
+	if e.EventV2Base == nil || e.Schema != "2.0" || e.EventV2Base.Header == nil ||
 		e.Event == nil || e.Event.Sender == nil || e.Event.Message == nil {
 		return nil, errors.New("feishu: invalid receive event")
 	}
@@ -101,7 +110,7 @@ func (r *Receiver) isPair(ctx context.Context, chatID string, g *group, received
 	// for syncing the journal and sending the acknowledgement.
 	lookup, cancel := context.WithDeadline(ctx, received.Add(2*time.Second))
 	defer cancel()
-	users, bots, err := r.counts(lookup, chatID)
+	users, bots, err := r.api.memberCounts(lookup, chatID)
 	u, userErr := strconv.ParseUint(users, 10, 64)
 	b, botErr := strconv.ParseUint(bots, 10, 64)
 	if err != nil || lookup.Err() != nil || userErr != nil || botErr != nil {

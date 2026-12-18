@@ -3,7 +3,6 @@
 package feishu
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"errors"
@@ -11,7 +10,6 @@ import (
 	"strings"
 
 	"github.com/chemwolf6922/tiny-harness/internal/agent"
-	"github.com/chemwolf6922/tiny-harness/internal/protocol"
 	"github.com/chemwolf6922/tiny-harness/internal/store"
 	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
@@ -21,17 +19,14 @@ const attachmentsOmitted = "[Attachments omitted. Ask the user to resend them di
 
 // Prepare turns an admitted or recovered intake into input for Agent.Run.
 // The chat worker calls it after acknowledgement, not on the receive path.
-func (r *Receiver) Prepare(ctx context.Context, msg store.Intake, api *Client, upload Upload) (agent.Turn, error) {
+func (r *Receiver) Prepare(ctx context.Context, msg store.Intake) (agent.Turn, error) {
 	if err := ctx.Err(); err != nil {
 		return agent.Turn{}, err
-	}
-	if api == nil || upload == nil || protocol.ValidateChatID(msg.ChatID) != nil || msg.MessageID == "" || msg.MessageType == "" {
-		return agent.Turn{}, errors.New("feishu: missing client, upload or message identity")
 	}
 	var body content
 	var err error
 	if msg.MessageType == "merge_forward" {
-		body.text, err = r.preview(ctx, api, msg.ChatID, msg.MessageID)
+		body.text, err = r.preview(ctx, msg.ChatID, msg.MessageID)
 	} else {
 		body, err = r.parse(msg.MessageType, msg.RawContent, msg.Mentions)
 	}
@@ -40,7 +35,7 @@ func (r *Receiver) Prepare(ctx context.Context, msg store.Intake, api *Client, u
 	}
 	var lines []string
 	if parent := cmp.Or(msg.ParentID, msg.RootID); parent != "" {
-		quote, err := r.preview(ctx, api, msg.ChatID, parent)
+		quote, err := r.preview(ctx, msg.ChatID, parent)
 		if err != nil {
 			if ctx.Err() != nil {
 				return agent.Turn{}, ctx.Err()
@@ -64,16 +59,16 @@ func (r *Receiver) Prepare(ctx context.Context, msg store.Intake, api *Client, u
 	turn := agent.Turn{ChatID: msg.ChatID, ID: msg.MessageID}
 	for i, file := range body.files {
 		var line string
+		load := func() ([]byte, error) {
+			data, err := r.api.resource(ctx, msg.MessageID, file)
+			if err != nil {
+				return nil, err
+			}
+			line, err = r.save(ctx, msg, i, file, data)
+			return data, err
+		}
 		if file.kind == "image" {
-			image, err := r.sessions.FreezeImageFrom(ctx, func() ([]byte, error) {
-				var original bytes.Buffer
-				var err error
-				line, err = api.save(ctx, msg, i, file, upload, &original)
-				if err != nil {
-					return nil, err
-				}
-				return original.Bytes(), nil
-			})
+			image, err := r.sessions.FreezeImageFrom(ctx, load)
 			switch {
 			case errors.Is(err, store.ErrInvalidImage):
 				r.logger.WarnContext(ctx, "feishu: image saved without a preview", "error", err)
@@ -83,11 +78,8 @@ func (r *Receiver) Prepare(ctx context.Context, msg store.Intake, api *Client, u
 			default:
 				turn.MediaRefs = append(turn.MediaRefs, image.Ref)
 			}
-		} else {
-			line, err = api.save(ctx, msg, i, file, upload, nil)
-			if err != nil {
-				return agent.Turn{}, err
-			}
+		} else if _, err := load(); err != nil {
+			return agent.Turn{}, err
 		}
 		lines = append(lines, line)
 	}
@@ -100,8 +92,8 @@ func (r *Receiver) Prepare(ctx context.Context, msg store.Intake, api *Client, u
 
 // Get Message returns the requested message and, for a merge-forward, its
 // children. Never retrieve resources from quoted or forwarded messages.
-func (r *Receiver) preview(ctx context.Context, api *Client, chatID, id string) (string, error) {
-	items, err := api.messages(ctx, id)
+func (r *Receiver) preview(ctx context.Context, chatID, id string) (string, error) {
+	items, err := r.api.messages(ctx, id)
 	if err != nil {
 		return "", err
 	}

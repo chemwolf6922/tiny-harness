@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/chemwolf6922/tiny-harness/internal/store"
+	"github.com/larksuite/oapi-sdk-go/v3/channel/normalize"
 )
 
 type attachment struct {
@@ -114,7 +115,15 @@ func (r *Receiver) parse(kind, raw string, mentions []store.Mention) (content, e
 		if err != nil {
 			return content{}, err
 		}
-	case "image", "file", "audio", "media":
+	case "file", "media":
+		_, resources := normalize.ParseContent(kind, raw)
+		if len(resources) == 0 {
+			return content{}, errContent
+		}
+		file := resources[0]
+		return content{files: []attachment{{kind: kind, key: file.FileKey, name: file.FileName}}}, nil
+	case "image", "audio":
+		// The SDK normalizer discards file_name on these two message types.
 		var e element
 		if json.Unmarshal(data, &e) != nil {
 			return content{}, errContent
