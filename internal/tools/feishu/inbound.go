@@ -17,7 +17,7 @@ import (
 
 const attachmentsOmitted = "[Attachments omitted. Ask the user to resend them directly if needed.]"
 
-// Prepare builds input for Agent.Run from an already journaled message.
+// Prepare turns an admitted or recovered intake into input for Agent.Run.
 // The chat worker calls it after acknowledgement, not on the receive path.
 func (r *Receiver) Prepare(ctx context.Context, msg store.Intake, api *Client, upload Upload) (agent.Turn, error) {
 	if err := ctx.Err(); err != nil {
