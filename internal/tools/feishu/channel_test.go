@@ -54,6 +54,20 @@ func receiver(t *testing.T, dir string, counts MemberCounts) *Receiver {
 	return r
 }
 
+func TestReceiveIncompleteSDKEvent(t *testing.T) {
+	r := receiver(t, t.TempDir(), noLookup)
+	for _, payload := range []string{
+		`null`,
+		`{"schema":"2.0","header":{"event_type":"im.message.receive_v1"}}`,
+		strings.Replace(fileEvent, `"sender_id":{"open_id":"ou_sender"}`, `"sender_id":null`, 1),
+		strings.Replace(fileEvent, `{"key":"@_user_1","id":{"open_id":"ou_other"},"name":"bot"}`, `null`, 1),
+	} {
+		if _, err := r.Receive(t.Context(), []byte(payload)); err == nil {
+			t.Fatal("accepted incomplete event")
+		}
+	}
+}
+
 func TestDirectMessageAcknowledgement(t *testing.T) {
 	dir := t.TempDir()
 	noLookup := func(context.Context, string) (string, string, error) {

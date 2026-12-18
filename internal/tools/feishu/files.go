@@ -56,7 +56,7 @@ func inboxPath(messageID string, index int, file attachment, mediaType string) (
 }
 
 func (c *Client) save(ctx context.Context, msg store.Intake, index int, file attachment, upload Upload, snapshot io.Writer) (string, error) {
-	src, err := c.get(ctx, msg.MessageID, &file)
+	src, err := c.resource(ctx, msg.MessageID, file)
 	if err != nil {
 		return "", err
 	}

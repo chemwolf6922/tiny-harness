@@ -1,0 +1,190 @@
+//go:build linux
+
+package feishu
+
+import (
+	"bytes"
+	"context"
+	"encoding/json/v2"
+	"errors"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"testing"
+	"testing/iotest"
+
+	"github.com/chemwolf6922/tiny-harness/internal/config"
+)
+
+func cardText(t *testing.T, data []byte) string {
+	t.Helper()
+	var request struct {
+		ReceiveID string `json:"receive_id"`
+		Type      string `json:"msg_type"`
+		Content   string `json:"content"`
+	}
+	if err := json.Unmarshal(data, &request, json.RejectUnknownMembers(true)); err != nil {
+		t.Fatal(err)
+	}
+	var card struct {
+		Schema string `json:"schema"`
+		Body   struct {
+			Elements []struct {
+				Tag     string `json:"tag"`
+				Content string `json:"content"`
+			} `json:"elements"`
+		} `json:"body"`
+	}
+	if err := json.Unmarshal([]byte(request.Content), &card, json.RejectUnknownMembers(true)); err != nil {
+		t.Fatal(err)
+	}
+	if request.ReceiveID != "oc_chat" || request.Type != "interactive" || card.Schema != "2.0" ||
+		len(card.Body.Elements) != 1 || card.Body.Elements[0].Tag != "markdown" {
+		t.Fatalf("unexpected message: %s", data)
+	}
+	return card.Body.Elements[0].Content
+}
+
+func TestSendMessage(t *testing.T) {
+	for _, domain := range []string{"feishu", "lark"} {
+		for _, text := range []string{
+			"# Result\n\n[Source](https://example.org)\n\"quoted\" \\ 中文",
+			strings.Repeat("```go\n\"中文\"\\\n```\n", 20000),
+			"",
+		} {
+			c := testClient(t, domain, nil)
+			calls := 0
+			c.transport = roundTrip(func(req *http.Request) (*http.Response, error) {
+				calls++
+				host := "open.feishu.cn"
+				if domain == "lark" {
+					host = "open.larksuite.com"
+				}
+				if req.Method != "POST" || req.URL.Scheme != "https" || req.URL.Host != host ||
+					req.URL.RequestURI() != "/open-apis/im/v1/messages?receive_id_type=chat_id" ||
+					req.Header.Get("Authorization") != "Bearer private-token" ||
+					!strings.HasPrefix(req.Header.Get("Content-Type"), "application/json") {
+					t.Fatal("unexpected SDK send request")
+				}
+				data, err := io.ReadAll(req.Body)
+				if err != nil || cardText(t, data) != text {
+					t.Fatalf("message changed: %v", err)
+				}
+				return response(200, strings.NewReader(`{"code":0,"data":{"message_id":"om_sent"}}`)), nil
+			})
+			if err := c.SendMessage(t.Context(), "oc_chat", text); err != nil || calls != 1 {
+				t.Fatalf("send: %v, calls=%d", err, calls)
+			}
+		}
+	}
+}
+
+func TestSendStopsWithoutRetry(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		status int
+		body   string
+		err    error
+		want   string
+	}{
+		{"oversized message", 400, `{"code":230025,"msg":"private-body"}`, nil, "230025"},
+		{"rate limit", 429, `{"code":230020,"msg":"private-body"}`, nil, "429"},
+		{"server failure", 503, "private-body", nil, "503"},
+		{"provider failure", 200, `{"code":230099,"msg":"private-body"}`, nil, "230099"},
+		{"expired token", 200, `{"code":99991663,"msg":"private-body"}`, nil, "99991663"},
+		{"redirect", 302, "private-body", nil, "302"},
+		{"invalid response", 200, "private-body", nil, "SDK request failed"},
+		{"missing status", 200, `{}`, nil, "invalid send response"},
+		{"truncated response", 200, `{"code":0`, nil, "SDK request failed"},
+		{"trailing data", 200, `{"code":0} private-body`, nil, "SDK request failed"},
+		{"transport failure", 0, "", errors.New("private-transport"), "SDK request failed"},
+		{"dial failure", 0, "", &url.Error{Op: "Post", URL: "https://private-url",
+			Err: &net.OpError{Op: "dial", Err: errors.New("private-dial")}}, "SDK request failed"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			c := testClient(t, "feishu", nil)
+			calls := 0
+			c.transport = roundTrip(func(*http.Request) (*http.Response, error) {
+				calls++
+				if test.err != nil {
+					return nil, test.err
+				}
+				resp := response(test.status, strings.NewReader(test.body))
+				resp.Header.Set("Location", "https://example.org/private-location")
+				return resp, nil
+			})
+			err := c.SendMessage(t.Context(), "oc_chat", strings.Repeat("x", 200000))
+			if err == nil || !strings.Contains(err.Error(), test.want) || strings.Contains(err.Error(), "private-") || calls != 1 {
+				t.Fatalf("expected one-shot failure: %v, calls=%d", err, calls)
+			}
+		})
+	}
+}
+
+func TestSendReadFailure(t *testing.T) {
+	c := testClient(t, "feishu", nil)
+	calls := 0
+	c.transport = roundTrip(func(*http.Request) (*http.Response, error) {
+		calls++
+		return response(200, io.MultiReader(strings.NewReader(`{"code":0,"data":{"message_id":"om_sent"}}`),
+			iotest.ErrReader(errors.New("private-read-error")))), nil
+	})
+	err := c.SendMessage(t.Context(), "oc_chat", "Hello")
+	if err == nil || strings.Contains(err.Error(), "private-") || calls != 1 {
+		t.Fatalf("read failure: %v, calls=%d", err, calls)
+	}
+}
+
+func TestSendValidationAndCancellation(t *testing.T) {
+	c := testClient(t, "feishu", nil)
+	c.transport = roundTrip(func(*http.Request) (*http.Response, error) {
+		t.Fatal("unexpected send")
+		return nil, nil
+	})
+	if err := c.SendMessage(t.Context(), "../private-chat", "Hello"); err == nil {
+		t.Fatal("expected invalid local chat identity")
+	}
+	c.token = func(context.Context) (string, error) { return "", errors.New("private-token-error") }
+	if err := c.SendMessage(t.Context(), "oc_chat", "Hello"); err == nil || strings.Contains(err.Error(), "private-") {
+		t.Fatalf("token failure: %v", err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := c.SendMessage(ctx, "oc_chat", "Hello"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected cancellation: %v", err)
+	}
+	c = testClient(t, "lark", nil)
+	ctx, cancel = context.WithCancel(t.Context())
+	defer cancel()
+	calls := 0
+	c.transport = roundTrip(func(req *http.Request) (*http.Response, error) {
+		calls++
+		cancel()
+		return nil, req.Context().Err()
+	})
+	err := c.SendMessage(ctx, "oc_chat", "Hello")
+	if !errors.Is(err, context.Canceled) || calls != 1 {
+		t.Fatalf("canceled send: %v, calls=%d", err, calls)
+	}
+}
+
+func TestSDKLoggingDoesNotExposeDiagnostics(t *testing.T) {
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	_, err := NewClient(config.Feishu{AppID: "test-app", Domain: "feishu"},
+		func(context.Context) (string, error) { return "private-token", nil }, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	safe := sdkLogger{logger}
+	safe.Debug(t.Context(), "private-header")
+	safe.Info(t.Context(), "private-body")
+	safe.Warn(t.Context(), "private-key")
+	safe.Error(t.Context(), errors.New("private-transport"))
+	if strings.Contains(logs.String(), "private-") || !strings.Contains(logs.String(), "SDK error") {
+		t.Fatalf("unsafe or missing SDK logs: %s", logs.String())
+	}
+}

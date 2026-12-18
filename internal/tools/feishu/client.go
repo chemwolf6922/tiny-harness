@@ -9,32 +9,44 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
-	"regexp"
 	"strings"
+
+	"github.com/chemwolf6922/tiny-harness/internal/config"
+	lark "github.com/larksuite/oapi-sdk-go/v3"
+	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
+	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 )
 
 type Client struct {
-	baseURL   string
+	sdk       *lark.Client
 	token     func(context.Context) (string, error)
 	transport http.RoundTripper
 }
 
-// NewClient uses the configured region and asks the SDK for a current tenant
-// token per request. Resource bodies must bypass the SDK's response buffering.
-func NewClient(domain string, token func(context.Context) (string, error)) (*Client, error) {
-	if token == nil {
-		return nil, errors.New("feishu: missing tenant token provider")
+// NewClient uses the official SDK with a current tenant token supplied by the
+// caller. Token refresh must not cause the SDK to replay a send.
+func NewClient(cfg config.Feishu, token func(context.Context) (string, error), logger *slog.Logger) (*Client, error) {
+	if strings.TrimSpace(cfg.AppID) == "" || token == nil || logger == nil {
+		return nil, errors.New("feishu: missing app ID, tenant token provider or logger")
 	}
-	c := &Client{token: token, transport: http.DefaultTransport}
-	switch domain {
+	var baseURL string
+	switch cfg.Domain {
 	case "feishu":
-		c.baseURL = "https://open.feishu.cn/open-apis"
+		baseURL = lark.FeishuBaseUrl
 	case "lark":
-		c.baseURL = "https://open.larksuite.com/open-apis"
+		baseURL = lark.LarkBaseUrl
 	default:
 		return nil, errors.New("feishu: invalid domain")
 	}
+	c := &Client{token: token, transport: http.DefaultTransport}
+	c.sdk = lark.NewClient(cfg.AppID, string(cfg.AppSecret),
+		lark.WithOpenBaseUrl(baseURL),
+		lark.WithEnableTokenCache(false),
+		lark.WithHttpClient(sdkHTTP{c}),
+		lark.WithLogger(sdkLogger{logger}),
+	)
 	return c, nil
 }
 
@@ -50,86 +62,100 @@ func (e *HTTPError) Error() string {
 	return fmt.Sprintf("feishu: HTTP %d", e.StatusCode)
 }
 
-var remoteID = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
-
-func (c *Client) get(ctx context.Context, messageID string, file *attachment) (io.ReadCloser, error) {
+func (c *Client) accessToken(ctx context.Context) (larkcore.RequestOptionFunc, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
-	}
-	if !remoteID.MatchString(messageID) {
-		return nil, errors.New("feishu: invalid message ID")
-	}
-	endpoint := c.baseURL + "/im/v1/messages/" + messageID
-	if file != nil {
-		if !remoteID.MatchString(file.key) {
-			return nil, errors.New("feishu: invalid resource key")
-		}
-		kind := "file"
-		if file.kind == "image" {
-			kind = "image"
-		}
-		endpoint += "/resources/" + file.key + "?type=" + kind
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return nil, errors.New("feishu: invalid request")
 	}
 	token, err := c.token(ctx)
 	if err != nil || strings.TrimSpace(token) == "" {
 		return nil, cmp.Or(ctx.Err(), errors.New("feishu: cannot obtain tenant token"))
 	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	// One RoundTrip never follows a redirect, even on the same host.
-	resp, err := c.transport.RoundTrip(req)
-	if err != nil {
-		return nil, cmp.Or(ctx.Err(), errors.New("feishu: transport failure"))
-	}
-	if resp.StatusCode == http.StatusOK {
-		return resp.Body, nil
-	}
-	defer resp.Body.Close()
-	status := &HTTPError{StatusCode: resp.StatusCode}
-	var body struct {
-		Code int `json:"code"`
-	}
-	if resp.StatusCode/100 == 4 && json.UnmarshalRead(resp.Body, &body) == nil {
-		status.Code = body.Code
-	}
-	return nil, cmp.Or(ctx.Err(), error(status))
+	return larkcore.WithTenantAccessToken(token), nil
 }
 
-type messageItem struct {
-	ID      string `json:"message_id"`
-	ChatID  string `json:"chat_id"`
-	Type    string `json:"msg_type"`
-	Deleted bool   `json:"deleted"`
-	Body    struct {
-		Content string `json:"content"`
-	} `json:"body"`
-	Mentions []struct {
-		Key  string `json:"key"`
-		ID   string `json:"id"`
-		Name string `json:"name"`
-	} `json:"mentions"`
+func sdkError(ctx context.Context, err error) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	var status *HTTPError
+	if errors.As(err, &status) {
+		return status
+	}
+	return errors.New("feishu: SDK request failed")
 }
 
-func (c *Client) messages(ctx context.Context, id string) ([]messageItem, error) {
-	src, err := c.get(ctx, id, nil)
+func (c *Client) resource(ctx context.Context, messageID string, file attachment) (io.ReadCloser, error) {
+	token, err := c.accessToken(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer src.Close()
-	var body struct {
-		Code *int `json:"code"`
-		Data struct {
-			Items []messageItem `json:"items"`
-		} `json:"data"`
+	kind := "file"
+	if file.kind == "image" {
+		kind = "image"
 	}
-	if json.UnmarshalRead(src, &body) != nil || body.Code == nil {
-		return nil, cmp.Or(ctx.Err(), errors.New("feishu: invalid message response"))
+	resp, err := c.sdk.Im.MessageResource.Get(ctx,
+		larkim.NewGetMessageResourceReqBuilder().MessageId(messageID).FileKey(file.key).Type(kind).Build(),
+		token, larkcore.WithFileDownload())
+	if err != nil {
+		return nil, sdkError(ctx, err)
 	}
-	if *body.Code != 0 {
-		return nil, &HTTPError{StatusCode: http.StatusOK, Code: *body.Code}
+	if !resp.Success() {
+		return nil, &HTTPError{StatusCode: resp.StatusCode, Code: resp.Code}
 	}
-	return body.Data.Items, nil
+	return io.NopCloser(resp.File), nil
+}
+
+func (c *Client) messages(ctx context.Context, id string) ([]*larkim.Message, error) {
+	token, err := c.accessToken(ctx)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.sdk.Im.Message.Get(ctx, larkim.NewGetMessageReqBuilder().MessageId(id).Build(), token)
+	if err != nil {
+		return nil, sdkError(ctx, err)
+	}
+	if !resp.Success() {
+		return nil, &HTTPError{StatusCode: resp.StatusCode, Code: resp.Code}
+	}
+	if resp.Data == nil {
+		return nil, errors.New("feishu: invalid message response")
+	}
+	return resp.Data.Items, nil
+}
+
+type sdkHTTP struct{ client *Client }
+
+func (h sdkHTTP) Do(req *http.Request) (*http.Response, error) {
+	// RoundTrip rejects redirects. Sanitizing transport errors here also
+	// prevents the SDK from recognizing dial errors and retrying a send.
+	resp, err := h.client.transport.RoundTrip(req)
+	if err != nil {
+		return nil, cmp.Or(req.Context().Err(), errors.New("feishu: transport failure"))
+	}
+	if resp.StatusCode == http.StatusOK {
+		return resp, nil
+	}
+	defer resp.Body.Close()
+	status := &HTTPError{StatusCode: resp.StatusCode}
+	var body larkcore.CodeError
+	if resp.StatusCode/100 == 4 && json.UnmarshalRead(resp.Body, &body) == nil {
+		status.Code = body.Code
+	}
+	return nil, status
+}
+
+// SDK diagnostics may include request headers or raw upstream bodies.
+type sdkLogger struct{ logger *slog.Logger }
+
+func (l sdkLogger) Debug(ctx context.Context, _ ...any) {
+	l.logger.DebugContext(ctx, "feishu: SDK diagnostic")
+}
+func (l sdkLogger) Info(ctx context.Context, _ ...any) {
+	l.logger.InfoContext(ctx, "feishu: SDK event")
+}
+func (l sdkLogger) Warn(ctx context.Context, _ ...any) {
+	l.logger.WarnContext(ctx, "feishu: SDK warning")
+}
+func (l sdkLogger) Error(ctx context.Context, _ ...any) {
+	l.logger.ErrorContext(ctx, "feishu: SDK error")
 }
