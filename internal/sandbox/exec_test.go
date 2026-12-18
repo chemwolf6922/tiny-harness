@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -20,7 +21,7 @@ import (
 	"github.com/chemwolf6922/tiny-harness/internal/protocol"
 )
 
-func newTestRunner(t *testing.T, opts ...RunnerOption) (*Workspace, *Runner) {
+func newTestRunner(t *testing.T) (*Workspace, *Runner) {
 	t.Helper()
 	ws, err := OpenWorkspace(t.TempDir())
 	if err != nil {
@@ -28,7 +29,7 @@ func newTestRunner(t *testing.T, opts ...RunnerOption) (*Workspace, *Runner) {
 	}
 	t.Cleanup(func() { _ = ws.Close() })
 
-	r, err := NewRunner(ws, opts...)
+	r, err := NewRunner(ws)
 	if err != nil {
 		t.Fatalf("NewRunner: %v", err)
 	}
@@ -40,7 +41,7 @@ func addTestSession(r *Runner, id string) *execSession {
 	s := &execSession{
 		id:        id,
 		chatID:    "chat",
-		collector: newOutputCollector(nil, "chat", "call", 0, 0),
+		collector: newOutputCollector(nil, "chat", "call"),
 		outputCh:  make(chan struct{}, 1),
 		done:      make(chan struct{}),
 	}
@@ -287,20 +288,13 @@ func TestExecSpoolsAndDrainsPastCapWithoutDeadlock(t *testing.T) {
 	t.Parallel()
 	ws, r := newTestRunner(t)
 
-	const (
-		totalBytes = 256 * 1024 // well above Linux 64 KiB pipe buffer
-		spoolCap   = 4096
-		inlineCap  = 240
-	)
-
-	// Emit 256 KiB of 'A's with head/tail markers.
+	// Keep writing well past the cap to exercise pipe draining.
+	const totalBytes = protocol.MaxSpoolBytes + 256*1024
 	cmd := fmt.Sprintf(`printf "HEAD:"; head -c %d /dev/zero | tr '\0' 'A'; printf ":TAIL\n"`, totalBytes)
 	resp, err := r.Exec(context.Background(), protocol.ExecRequest{
-		ChatID:         "oc_spool",
-		CallID:         "call_spool_1",
-		Cmd:            cmd,
-		MaxInlineChars: inlineCap,
-		MaxSpoolBytes:  spoolCap,
+		ChatID: "oc_spool",
+		CallID: "call_spool_1",
+		Cmd:    cmd,
 	})
 	if err != nil {
 		t.Fatalf("Exec: %v", err)
@@ -323,8 +317,8 @@ func TestExecSpoolsAndDrainsPastCapWithoutDeadlock(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Stat spool file: %v", err)
 	}
-	if fi.Size() != spoolCap {
-		t.Fatalf("spool file size = %d, want %d", fi.Size(), spoolCap)
+	if fi.Size() != protocol.MaxSpoolBytes {
+		t.Fatalf("spool file size = %d, want %d", fi.Size(), protocol.MaxSpoolBytes)
 	}
 }
 
@@ -493,7 +487,7 @@ func TestExecRetainedExitAndRetentionExpiry(t *testing.T) {
 
 	t.Run("reaped_between_calls", func(t *testing.T) {
 		t.Parallel()
-		_, r := newTestRunner(t, WithExitedRetention(2*time.Second))
+		_, r := newTestRunner(t)
 
 		s1, err := r.Exec(context.Background(), protocol.ExecRequest{
 			ChatID:  "oc_retain",
@@ -598,7 +592,7 @@ func TestExecInteractiveSessionLifetimeTimeout(t *testing.T) {
 
 func TestExecKillKillsProcessGroupAndEscapedGrandchildDoesNotHang(t *testing.T) {
 	t.Parallel()
-	ws, r := newTestRunner(t, WithKillDrainGrace(120*time.Millisecond))
+	ws, r := newTestRunner(t)
 
 	if err := ws.EnsureChatDirs("oc_kill"); err != nil {
 		t.Fatalf("EnsureChatDirs: %v", err)
@@ -860,14 +854,12 @@ func TestExecValidationErrors(t *testing.T) {
 		{ChatID: "oc_ok", CallID: "bad/id", Cmd: "echo hi"},
 		{ChatID: "oc_ok", CallID: "c1", Cmd: "   "},
 		{ChatID: "oc_ok", CallID: "c1", Cmd: "echo\x00hi"},
-		{ChatID: "oc_ok", CallID: "c1", Cmd: "echo hi", Rows: -1},
-		{ChatID: "oc_ok", CallID: "c1", Cmd: "echo hi", Rows: 70000},
-		{ChatID: "oc_ok", CallID: "c1", Cmd: "echo hi", Cols: -1},
-		{ChatID: "oc_ok", CallID: "c1", Cmd: "echo hi", Cols: 70000},
+		{ChatID: "oc_ok", CallID: "c1", Cmd: "echo hi", TTY: true, Rows: -1},
+		{ChatID: "oc_ok", CallID: "c1", Cmd: "echo hi", TTY: true, Rows: 70000},
+		{ChatID: "oc_ok", CallID: "c1", Cmd: "echo hi", TTY: true, Cols: -1},
+		{ChatID: "oc_ok", CallID: "c1", Cmd: "echo hi", TTY: true, Cols: 70000},
 		{ChatID: "oc_ok", CallID: "c1", Cmd: "echo hi", YieldMs: -1},
 		{ChatID: "oc_ok", CallID: "c1", Cmd: "echo hi", TimeoutSec: -1},
-		{ChatID: "oc_ok", CallID: "c1", Cmd: "echo hi", MaxInlineChars: -1},
-		{ChatID: "oc_ok", CallID: "c1", Cmd: "echo hi", MaxSpoolBytes: -1},
 	}
 	if int64(math.MaxInt) > maxRepresentableTimeoutS {
 		overflowTimeout := int64(maxRepresentableTimeoutS) + 1
@@ -890,7 +882,6 @@ func TestExecValidationErrors(t *testing.T) {
 		{ChatID: "bad/id", SessionID: "sess_1"},
 		{ChatID: "oc_ok", SessionID: "bad/id"},
 		{ChatID: "oc_ok", SessionID: "sess_1", YieldMs: -1},
-		{ChatID: "oc_ok", SessionID: "sess_1", MaxInlineChars: -1},
 	}
 	if int64(math.MaxInt) > math.MaxInt64/int64(time.Millisecond) {
 		badInputs = append(badInputs, protocol.ExecInputRequest{
@@ -1092,7 +1083,7 @@ func TestStartSessionPinnedCwdSurvivesConcurrentRename(t *testing.T) {
 	_ = dirFile.Close()
 
 	<-s.done
-	resp := s.finalResponse(protocol.MaxInlineChars)
+	resp := s.finalResponse()
 	if resp.ExitCode == nil || *resp.ExitCode != 0 {
 		t.Fatalf("expected exit 0, got %+v", resp)
 	}
@@ -1277,6 +1268,30 @@ func TestExecInputBlockedWriteCancelDeadlineAndRecovery(t *testing.T) {
 	}
 }
 
+func TestInputDuringTeardown(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	s := &execSession{stdinPipe: w, writeSem: make(chan struct{}, 1), done: make(chan struct{})}
+	s.writeSem <- struct{}{}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	deadline := time.Now().Add(time.Second)
+	if err := s.writeInput(ctx, w, "canceled", deadline); !errors.Is(err, context.Canceled) {
+		t.Fatalf("write after cancellation: %v", err)
+	}
+	s.exited = true
+	s.closeAllFDs()
+	if err := s.writeAndMaybeClose(t.Context(), "late", false, deadline); err != nil {
+		t.Fatalf("input during session teardown: %v", err)
+	}
+	if n, err := r.Read(make([]byte, 1)); n != 0 || !errors.Is(err, io.EOF) {
+		t.Fatalf("unexpected child input: %d, %v", n, err)
+	}
+}
+
 func TestExecInputCanceledBeforeSnapshotPreservesOutput(t *testing.T) {
 	_, runner := newTestRunner(t)
 	session := addTestSession(runner, "pending")
@@ -1287,7 +1302,7 @@ func TestExecInputCanceledBeforeSnapshotPreservesOutput(t *testing.T) {
 	result := make(chan error, 1)
 	go func() {
 		close(started)
-		_, err := runner.liveOrKilledResponse(ctx, session, 100)
+		_, err := runner.liveOrKilledResponse(ctx, session)
 		result <- err
 	}()
 	<-started
@@ -1344,7 +1359,7 @@ func TestExecInputStalePollNeverReturnsRunningAfterFinalResponse(t *testing.T) {
 
 	// A stale poll that held a reference to sess before removal must NOT return
 	// Running:true; liveOrKilledResponse must return terminal status without stealing output.
-	staleResp, err := r.liveOrKilledResponse(context.Background(), sess, protocol.MaxInlineChars)
+	staleResp, err := r.liveOrKilledResponse(context.Background(), sess)
 	if err != nil {
 		t.Fatalf("stale liveOrKilledResponse: %v", err)
 	}
@@ -1408,115 +1423,36 @@ func TestExecCleanExitTerminatesBackgroundProcessGroupChild(t *testing.T) {
 }
 
 func TestExecInputCancelledPollRestoresOutputNotification(t *testing.T) {
-	t.Parallel()
-	_, r := newTestRunner(t)
-
-	// Use a long coalesce window and explicit hooks so Poll 1 is deterministically
-	// canceled while coalescing regardless of goroutine scheduling delays.
-	waiting := make(chan struct{}, 1)
-	coalescing := make(chan struct{}, 1)
-	r.pollCoalesce = 2 * time.Second
-	r.onPollWait = func() {
-		select {
-		case waiting <- struct{}{}:
-		default:
-		}
-	}
-	r.onPollCoalesce = func() {
-		select {
-		case coalescing <- struct{}{}:
-		default:
-		}
-	}
-
-	s, err := r.Exec(context.Background(), protocol.ExecRequest{
-		ChatID:  "oc_renotify",
-		CallID:  "call_renotify",
-		Cmd:     `sleep 30`,
-		YieldMs: 40,
-	})
-	if err != nil || !s.Running {
-		t.Fatalf("start: resp=%+v err=%v", s, err)
-	}
-
-	r.mu.Lock()
-	sess := r.sessions[s.SessionID]
-	r.mu.Unlock()
-	if sess == nil {
-		t.Fatalf("session %s missing", s.SessionID)
-	}
-
-	ctx1, cancel1 := context.WithCancel(context.Background())
-	defer cancel1()
-
-	p1Err := make(chan error, 1)
-	go func() {
-		_, err := r.ExecInput(ctx1, protocol.ExecInputRequest{
-			ChatID:    "oc_renotify",
-			SessionID: s.SessionID,
-			YieldMs:   5000,
-		})
-		p1Err <- err
-	}()
-
-	// Wait until Poll 1 has passed HasUnread() and is entering the outputCh select.
-	select {
-	case <-waiting:
-	case <-time.After(2 * time.Second):
-		t.Fatalf("timed out waiting for Poll 1 to enter wait select")
-	}
-
-	// Deliver unread output and wait until Poll 1 explicitly enters coalescing.
-	sess.collector.WriteStdout([]byte("hello-peer\n"))
-	sess.notifyOutput()
-	select {
-	case <-coalescing:
-	case <-time.After(2 * time.Second):
-		t.Fatalf("timed out waiting for Poll 1 to enter coalesce window")
-	}
-
-	// Cancel Poll 1 while it is guaranteed to be inside the 2s coalesce select.
-	cancel1()
-	select {
-	case err := <-p1Err:
+	synctest.Test(t, func(t *testing.T) {
+		_, r := newTestRunner(t)
+		s := addTestSession(r, "live")
+		req := protocol.ExecInputRequest{ChatID: "chat", SessionID: s.id}
+		ctx, cancel := context.WithCancel(t.Context())
+		result := make(chan error, 1)
+		go func() {
+			_, err := r.ExecInput(ctx, req)
+			result <- err
+		}()
+		synctest.Wait()
+		s.collector.WriteStdout([]byte("hello-peer\n"))
+		s.notifyOutput()
+		synctest.Wait() // The poll is coalescing; no fake time has elapsed.
+		cancel()
+		err := <-result
 		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("Poll 1: expected context.Canceled, got %v", err)
+			t.Fatalf("expected canceled poll, got %v", err)
 		}
-	case <-time.After(1 * time.Second):
-		t.Fatalf("Poll 1 did not return after cancel")
-	}
-
-	// Verify Poll 1 restored the outputCh notification token.
-	select {
-	case <-sess.outputCh:
-		sess.notifyOutput()
-	default:
-		t.Fatalf("expected canceled Poll 1 to restore outputCh notification")
-	}
-
-	// Peer poll must receive the unconsumed output immediately.
-	pollStart := time.Now()
-	p2Resp, err := r.ExecInput(context.Background(), protocol.ExecInputRequest{
-		ChatID:    "oc_renotify",
-		SessionID: s.SessionID,
-		YieldMs:   5000,
+		select {
+		case <-s.outputCh:
+		default:
+			t.Fatal("canceled poll did not restore the notification")
+		}
+		start := time.Now()
+		resp, err := r.ExecInput(t.Context(), req)
+		if err != nil || resp.Stdout != "hello-peer\n" || time.Since(start) != 0 {
+			t.Fatalf("expected immediate unread output, got %+v, %v", resp, err)
+		}
 	})
-	if err != nil {
-		t.Fatalf("Poll 2: %v", err)
-	}
-	if time.Since(pollStart) > 500*time.Millisecond {
-		t.Fatalf("Poll 2 waited %v, expected immediate unread output", time.Since(pollStart))
-	}
-	if p2Resp.Stdout != "hello-peer\n" {
-		t.Fatalf("Poll 2 stdout = %q, want %q", p2Resp.Stdout, "hello-peer\n")
-	}
-
-	if _, err := r.ExecKill(context.Background(), protocol.ExecKillRequest{
-		ChatID:    "oc_renotify",
-		SessionID: s.SessionID,
-	}); err != nil {
-		t.Fatalf("ExecKill: %v", err)
-	}
 }
 
 func TestMonitorClearsTimedOutOnCleanExitRace(t *testing.T) {

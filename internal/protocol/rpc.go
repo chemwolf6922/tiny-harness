@@ -85,21 +85,18 @@ type HealthResponse struct {
 //     it caps total session lifetime from launch (including time between polls).
 //
 // TimeoutSec is optional: zero/omitted means no exec timeout, and no maximum
-// timeout or yield ceiling is enforced. Zero values for Rows, Cols, YieldMs (in TTY mode),
-// MaxInlineChars, and MaxSpoolBytes use server defaults. PTY dimensions
-// (Rows/Cols) are launch-only.
+// timeout or yield ceiling is enforced. Zero values for Rows, Cols and YieldMs
+// (in TTY mode) use server defaults. PTY dimensions are launch-only.
 type ExecRequest struct {
-	ChatID         string `json:"chat_id"`
-	CallID         string `json:"call_id"`
-	Cmd            string `json:"cmd"`
-	Cwd            string `json:"cwd,omitempty"`
-	TTY            bool   `json:"tty,omitempty"`
-	Rows           int    `json:"rows,omitempty"`
-	Cols           int    `json:"cols,omitempty"`
-	YieldMs        int    `json:"yield_ms,omitempty"`
-	TimeoutSec     int    `json:"timeout_sec,omitempty"`
-	MaxInlineChars int    `json:"max_inline_chars,omitempty"`
-	MaxSpoolBytes  int64  `json:"max_spool_bytes,omitempty"`
+	ChatID     string `json:"chat_id"`
+	CallID     string `json:"call_id"`
+	Cmd        string `json:"cmd"`
+	Cwd        string `json:"cwd,omitempty"`
+	TTY        bool   `json:"tty,omitempty"`
+	Rows       int    `json:"rows,omitempty"`
+	Cols       int    `json:"cols,omitempty"`
+	YieldMs    int    `json:"yield_ms,omitempty"`
+	TimeoutSec int    `json:"timeout_sec,omitempty"`
 }
 
 // ExecInputRequest is the request body for POST /v1/exec/input.
@@ -114,12 +111,11 @@ type ExecRequest struct {
 // terminal status for (ChatID, SessionID) until reaped by the next /v1/exec/input
 // or /v1/exec/kill call (or 30 minutes after exit, whichever comes first).
 type ExecInputRequest struct {
-	ChatID         string `json:"chat_id"`
-	SessionID      string `json:"session_id"`
-	Input          string `json:"input,omitempty"`
-	CloseStdin     bool   `json:"close_stdin,omitempty"`
-	YieldMs        int    `json:"yield_ms,omitempty"`
-	MaxInlineChars int    `json:"max_inline_chars,omitempty"`
+	ChatID     string `json:"chat_id"`
+	SessionID  string `json:"session_id"`
+	Input      string `json:"input,omitempty"`
+	CloseStdin bool   `json:"close_stdin,omitempty"`
+	YieldMs    int    `json:"yield_ms,omitempty"`
 }
 
 // ExecKillRequest is the request body for POST /v1/exec/kill.
