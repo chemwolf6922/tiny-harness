@@ -16,8 +16,6 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
-	"strconv"
-	"strings"
 	"time"
 
 	"github.com/chemwolf6922/tiny-harness/internal/protocol"
@@ -33,66 +31,21 @@ var (
 	errRequestBodyTimeout = errors.New("request body read timed out")
 )
 
-// ServerOption configures a Server instance.
-type ServerOption func(*Server)
-
-// WithAllowSelf allows /v1/* operational requests originating from loopback or
-// local host interface IPs. Intended only for local loopback CLI dev mode.
-func WithAllowSelf(allow bool) ServerOption {
-	return func(s *Server) {
-		s.allowSelf = allow
-	}
-}
-
-// WithLocalAddrsFunc overrides local interface IP enumeration for testing.
-func WithLocalAddrsFunc(fn func() ([]netip.Addr, error)) ServerOption {
-	return func(s *Server) {
-		if fn != nil {
-			s.localAddrs = fn
-		}
-	}
-}
-
-// WithLogger configures the structured logger used for server errors.
-func WithLogger(logger *slog.Logger) ServerOption {
-	return func(s *Server) {
-		if logger != nil {
-			s.logger = logger
-		}
-	}
-}
-
 // Server exposes Container B's stdlib-only HTTP/1.1 RPC API over a Workspace
 // and Runner.
 type Server struct {
 	ws              *Workspace
 	runner          *Runner
-	allowSelf       bool
 	localAddrs      func() ([]netip.Addr, error)
 	logger          *slog.Logger
 	onAfterOpenRead func()
 }
 
-// NewServer constructs an HTTP RPC Server backed by ws and runner.
-func NewServer(ws *Workspace, runner *Runner, opts ...ServerOption) (*Server, error) {
-	if ws == nil {
-		return nil, fmt.Errorf("%w: workspace is nil", ErrInvalidRequest)
+func NewServer(runner *Runner, logger *slog.Logger) (*Server, error) {
+	if runner == nil || logger == nil {
+		return nil, fmt.Errorf("%w: runner and logger are required", ErrInvalidRequest)
 	}
-	if runner == nil {
-		return nil, fmt.Errorf("%w: runner is nil", ErrInvalidRequest)
-	}
-	s := &Server{
-		ws:         ws,
-		runner:     runner,
-		localAddrs: defaultLocalAddrs,
-		logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
-	}
-	for _, opt := range opts {
-		if opt != nil {
-			opt(s)
-		}
-	}
-	return s, nil
+	return &Server{ws: runner.ws, runner: runner, localAddrs: defaultLocalAddrs, logger: logger}, nil
 }
 
 // ServeHTTP dispatches exact RPC routes without implicit redirects and enforces
@@ -104,21 +57,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if s.allowSelf {
-		if !isAllowSelfRequestAllowed(r) {
-			writeError(w, http.StatusForbidden, "forbidden", "non-loopback Host or browser Origin headers are forbidden in allow-self mode")
-			return
+	if err := s.checkPeerAllowed(r.RemoteAddr); err != nil {
+		if errors.Is(err, errPeerForbidden) {
+			writeError(w, http.StatusForbidden, "forbidden")
+		} else {
+			s.logger.Error("peer address check failed", "err", err)
+			writeError(w, http.StatusInternalServerError, "internal_error")
 		}
-	} else {
-		if err := s.checkPeerAllowed(r.RemoteAddr); err != nil {
-			if errors.Is(err, errPeerForbidden) {
-				writeError(w, http.StatusForbidden, "forbidden", "self-originated requests are forbidden")
-				return
-			}
-			s.logger.Error("peer address check failed", "remote_addr", r.RemoteAddr, "err", err)
-			writeError(w, http.StatusInternalServerError, "internal_error", "internal server error")
-			return
-		}
+		return
 	}
 
 	switch r.URL.Path {
@@ -131,16 +77,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/v1/files":
 		s.handleFiles(w, r)
 	default:
-		writeError(w, http.StatusNotFound, "not_found", "endpoint not found")
+		writeError(w, http.StatusNotFound, "not_found")
 	}
 }
 
 func (s *Server) checkPeerAllowed(remoteAddr string) error {
-	addr, ok := parsePeerAddr(remoteAddr)
-	if !ok {
+	peer, err := netip.ParseAddrPort(remoteAddr)
+	if err != nil {
 		return errPeerForbidden
 	}
-	addr = addr.Unmap().WithZone("")
+	addr := peer.Addr().Unmap().WithZone("")
 	if addr.IsLoopback() || addr.IsUnspecified() {
 		return errPeerForbidden
 	}
@@ -150,68 +96,11 @@ func (s *Server) checkPeerAllowed(remoteAddr string) error {
 		return fmt.Errorf("list local interface addresses: %w", err)
 	}
 	for _, local := range localAddrs {
-		if !local.IsValid() {
-			continue
-		}
 		if local.Unmap().WithZone("") == addr {
 			return errPeerForbidden
 		}
 	}
 	return nil
-}
-
-// isAllowSelfRequestAllowed guards loopback dev mode against browser CSRF and
-// DNS rebinding by rejecting any Origin header and requiring the Host header to
-// name localhost or a loopback IP literal (with optional valid TCP port).
-func isAllowSelfRequestAllowed(r *http.Request) bool {
-	if len(r.Header.Values("Origin")) > 0 {
-		return false
-	}
-	return isLoopbackHostHeader(r.Host)
-}
-
-func isLoopbackHostHeader(hostHeader string) bool {
-	if hostHeader == "" {
-		return false
-	}
-	host := hostHeader
-	bracketed := false
-	if h, port, err := net.SplitHostPort(hostHeader); err == nil {
-		p, pErr := strconv.Atoi(port)
-		if pErr != nil || p < 1 || p > 65535 {
-			return false
-		}
-		bracketed = strings.HasPrefix(hostHeader, "[")
-		host = h
-	} else if strings.HasPrefix(hostHeader, "[") && strings.HasSuffix(hostHeader, "]") {
-		bracketed = true
-		host = hostHeader[1 : len(hostHeader)-1]
-	}
-
-	if bracketed {
-		ip, err := netip.ParseAddr(host)
-		return err == nil && ip.Is6() && ip.Zone() == "" && ip.Unmap().IsLoopback()
-	}
-	if strings.EqualFold(host, "localhost") {
-		return true
-	}
-	ip, err := netip.ParseAddr(host)
-	return err == nil && ip.Zone() == "" && ip.Unmap().IsLoopback()
-}
-
-func parsePeerAddr(remoteAddr string) (netip.Addr, bool) {
-	if ap, err := netip.ParseAddrPort(remoteAddr); err == nil && ap.Addr().IsValid() {
-		return ap.Addr(), true
-	}
-	host, _, err := net.SplitHostPort(remoteAddr)
-	if err != nil {
-		return netip.Addr{}, false
-	}
-	addr, err := netip.ParseAddr(host)
-	if err != nil || !addr.IsValid() {
-		return netip.Addr{}, false
-	}
-	return addr, true
 }
 
 func defaultLocalAddrs() ([]netip.Addr, error) {
@@ -230,7 +119,7 @@ func defaultLocalAddrs() ([]netip.Addr, error) {
 		default:
 			continue
 		}
-		if addr, ok := netip.AddrFromSlice(ip); ok && addr.IsValid() {
+		if addr, ok := netip.AddrFromSlice(ip); ok {
 			out = append(out, addr.Unmap().WithZone(""))
 		}
 	}
@@ -240,7 +129,7 @@ func defaultLocalAddrs() ([]netip.Addr, error) {
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", http.MethodGet)
-		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed")
 		return
 	}
 
@@ -308,7 +197,7 @@ func (s *Server) handleFiles(w http.ResponseWriter, r *http.Request) {
 		s.handleFileGet(w, r)
 	default:
 		w.Header().Set("Allow", "GET, PUT")
-		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed")
 	}
 }
 
@@ -374,12 +263,12 @@ func (s *Server) handleFileGet(w http.ResponseWriter, r *http.Request) {
 func requirePostJSON(w http.ResponseWriter, r *http.Request) bool {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
-		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed")
 		return false
 	}
 	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || mediaType != "application/json" {
-		writeError(w, http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be application/json")
+		writeError(w, http.StatusUnsupportedMediaType, "unsupported_media_type")
 		return false
 	}
 	return true
@@ -391,9 +280,6 @@ type requestBodyReader struct {
 }
 
 func (b requestBodyReader) Read(p []byte) (int, error) {
-	if b.r == nil {
-		return 0, io.EOF
-	}
 	n, err := b.r.Read(p)
 	// The JSON decoder ignores an error accompanying data. A failed body
 	// read invalidates the entire request, even if those bytes complete it.
@@ -427,52 +313,37 @@ func parseFileQuery(r *http.Request) (chatID, rawPath string, err error) {
 	if len(paths) != 1 || paths[0] == "" {
 		return "", "", fmt.Errorf("%w: path query parameter is required", ErrInvalidRequest)
 	}
-	if err := protocol.ValidateChatID(chatIDs[0]); err != nil {
-		return "", "", fmt.Errorf("%w: %v", ErrInvalidPath, err)
-	}
 	return chatIDs[0], paths[0], nil
 }
 
 func (s *Server) writeMappedError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, ErrInvalidPath):
-		writeError(w, http.StatusBadRequest, "invalid_path", err.Error())
+		writeError(w, http.StatusBadRequest, "invalid_path")
 	case errors.Is(err, ErrNotRegularFile):
-		writeError(w, http.StatusBadRequest, "not_regular_file", err.Error())
-	case errors.Is(err, ErrInvalidRequest):
-		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
-	case errors.Is(err, io.ErrUnexpectedEOF):
-		writeError(w, http.StatusBadRequest, "invalid_request", "incomplete request body")
+		writeError(w, http.StatusBadRequest, "not_regular_file")
+	case errors.Is(err, ErrInvalidRequest), errors.Is(err, io.ErrUnexpectedEOF):
+		writeError(w, http.StatusBadRequest, "invalid_request")
 	case errors.Is(err, ErrSessionNotFound):
-		writeError(w, http.StatusNotFound, "session_not_found", err.Error())
+		writeError(w, http.StatusNotFound, "session_not_found")
 	case errors.Is(err, ErrNotFound):
-		writeError(w, http.StatusNotFound, "not_found", err.Error())
-	case errors.Is(err, ErrRunnerClosed):
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", err.Error())
-	case errors.Is(err, errRequestBodyTimeout):
+		writeError(w, http.StatusNotFound, "not_found")
+	case errors.Is(err, errRequestBodyTimeout), errors.Is(err, context.DeadlineExceeded), errors.Is(r.Context().Err(), context.DeadlineExceeded):
 		w.Header().Set("Connection", "close")
-		writeError(w, http.StatusRequestTimeout, "request_timeout", "request timed out")
-	case errors.Is(err, context.Canceled), errors.Is(r.Context().Err(), context.Canceled):
-		// Write an explicit non-200 error so a connected client (e.g., during
-		// daemon shutdown canceling BaseContext) never receives an implicit empty 200 OK.
+		writeError(w, http.StatusRequestTimeout, "request_timeout")
+	case errors.Is(err, ErrRunnerClosed), errors.Is(err, context.Canceled), errors.Is(r.Context().Err(), context.Canceled):
 		w.Header().Set("Connection", "close")
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "request canceled")
-	case errors.Is(err, context.DeadlineExceeded), errors.Is(r.Context().Err(), context.DeadlineExceeded):
-		w.Header().Set("Connection", "close")
-		writeError(w, http.StatusRequestTimeout, "request_timeout", "request timed out")
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable")
 	case errors.Is(err, os.ErrDeadlineExceeded):
-		writeError(w, http.StatusGatewayTimeout, "input_timeout", "timed out writing input to session")
+		writeError(w, http.StatusGatewayTimeout, "input_timeout")
 	default:
 		s.logger.Error("sandboxd internal error", "method", r.Method, "path", r.URL.Path, "err", err)
-		writeError(w, http.StatusInternalServerError, "internal_error", "internal server error")
+		writeError(w, http.StatusInternalServerError, "internal_error")
 	}
 }
 
-func writeError(w http.ResponseWriter, status int, code, msg string) {
-	writeJSON(w, status, protocol.ErrorResponse{
-		Error: msg,
-		Code:  code,
-	})
+func writeError(w http.ResponseWriter, status int, code string) {
+	writeJSON(w, status, protocol.ErrorResponse{Error: http.StatusText(status), Code: code})
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) error {

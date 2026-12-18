@@ -20,7 +20,6 @@ import (
 )
 
 var (
-	ErrTooLarge        = errors.New("sandbox: size limit exceeded")
 	ErrInvalidRequest  = errors.New("sandbox: invalid request")
 	ErrInvalidResponse = errors.New("sandbox: invalid response")
 	ErrTransport       = errors.New("sandbox: transport failure")
@@ -33,10 +32,6 @@ type HTTPError struct {
 
 func (err *HTTPError) Error() string {
 	return fmt.Sprintf("sandbox: HTTP %d", err.StatusCode)
-}
-
-func (err *HTTPError) Is(target error) bool {
-	return target == ErrTooLarge && err.StatusCode == http.StatusRequestEntityTooLarge
 }
 
 type Client struct {
@@ -71,33 +66,21 @@ func (client *Client) Exec(ctx context.Context, req protocol.ExecRequest) (*prot
 	if err := protocol.ValidateCallID(req.CallID); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
 	}
-	resp, err := client.postExec(ctx, "/v1/exec", req.ChatID, req)
-	if err == nil && resp.Running && !req.TTY && req.YieldMs == 0 {
-		return nil, ErrInvalidResponse
-	}
-	return resp, err
+	return client.postExec(ctx, "/v1/exec", req.ChatID, req)
 }
 
 func (client *Client) ExecInput(ctx context.Context, req protocol.ExecInputRequest) (*protocol.ExecResponse, error) {
 	if err := protocol.ValidateSessionID(req.SessionID); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
 	}
-	resp, err := client.postExec(ctx, "/v1/exec/input", req.ChatID, req)
-	if err == nil && resp.Running && resp.SessionID != req.SessionID {
-		return nil, ErrInvalidResponse
-	}
-	return resp, err
+	return client.postExec(ctx, "/v1/exec/input", req.ChatID, req)
 }
 
 func (client *Client) ExecKill(ctx context.Context, req protocol.ExecKillRequest) (*protocol.ExecResponse, error) {
 	if err := protocol.ValidateSessionID(req.SessionID); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
 	}
-	resp, err := client.postExec(ctx, "/v1/exec/kill", req.ChatID, req)
-	if err == nil && resp.Running {
-		return nil, ErrInvalidResponse
-	}
-	return resp, err
+	return client.postExec(ctx, "/v1/exec/kill", req.ChatID, req)
 }
 
 func (client *Client) postExec(ctx context.Context, path, chatID string, payload any) (*protocol.ExecResponse, error) {
@@ -117,14 +100,27 @@ func (client *Client) postExec(ctx context.Context, path, chatID string, payload
 	if err != nil {
 		return nil, err
 	}
-	if resp.Running {
-		if resp.ExitCode != nil || resp.TimedOut || protocol.ValidateSessionID(resp.SessionID) != nil {
-			return nil, ErrInvalidResponse
-		}
-	} else if resp.ExitCode == nil || resp.SessionID != "" {
+	if !validExecResponse(payload, resp) {
 		return nil, ErrInvalidResponse
 	}
 	return resp, nil
+}
+
+func validExecResponse(request any, resp *protocol.ExecResponse) bool {
+	if !resp.Running {
+		return resp.ExitCode != nil && resp.SessionID == ""
+	}
+	if resp.ExitCode != nil || resp.TimedOut {
+		return false
+	}
+	switch req := request.(type) {
+	case protocol.ExecRequest:
+		return (req.TTY || req.YieldMs > 0) && protocol.ValidateSessionID(resp.SessionID) == nil
+	case protocol.ExecInputRequest:
+		return req.SessionID == resp.SessionID
+	default: // A kill never returns a live session.
+		return false
+	}
 }
 
 func (client *Client) fileRequest(ctx context.Context, method, chatID, path string, body io.Reader) (*http.Request, error) {

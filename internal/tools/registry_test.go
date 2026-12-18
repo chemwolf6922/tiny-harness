@@ -84,13 +84,14 @@ func TestMixedToolStep(t *testing.T) {
 	dir := t.TempDir()
 	images := map[string][]byte{"inbox/a.jpg": photo(t, 3), "outbox/b.jpg": photo(t, 5)}
 	want := protocol.ExecRequest{
-		ChatID: "chat", CallID: "b", Cmd: "run", Cwd: "outbox", TTY: true,
+		ChatID: "chat", Cmd: "run", Cwd: "outbox", TTY: true,
 		Rows: 40, Cols: 100, YieldMs: 90000, TimeoutSec: 7200,
 	}
 	exit := 42
 	r := registry(t, dir, stubSandbox{
 		exec: func(_ context.Context, req protocol.ExecRequest) (*protocol.ExecResponse, error) {
-			if req != want {
+			want.CallID = req.CallID
+			if req != want || req.CallID == "b" || protocol.ValidateCallID(req.CallID) != nil {
 				t.Errorf("wrong exec request: %+v", req)
 			}
 			return &protocol.ExecResponse{ExitCode: &exit, Stdout: "preview", Stderr: "failed", Truncated: true, SpoolPath: ".tmp/tool_b.txt"}, nil

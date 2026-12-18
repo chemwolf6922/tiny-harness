@@ -146,7 +146,7 @@ func TestToolLoopAcrossRestart(t *testing.T) {
 	}
 	a := openAgent(t, dir, sb, send)
 	got, err := a.Run(t.Context(), Turn{ChatID: "private-chat", ID: "private-turn", Text: "inspect"})
-	if err != nil || got != "done" || !slices.Equal(executed, []string{"one", "two"}) {
+	if err != nil || got != "done" || len(executed) != 2 || executed[0] == executed[1] {
 		t.Fatalf("tool loop: %q, %v, %v", got, executed, err)
 	}
 	if err := a.sessions.Close(); err != nil {

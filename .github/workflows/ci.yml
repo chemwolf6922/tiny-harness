@@ -30,11 +30,6 @@ jobs:
         run: |
           set -euo pipefail
           go list -m >/dev/null
-          go_files="$(find . -path './.git' -prune -o -name '*.go' -print)"
-          if [ -z "$go_files" ]; then
-            echo "No Go source files yet; skipping go vet and go test."
-            exit 0
-          fi
           go vet ./...
           go test -race -count=1 ./...
 

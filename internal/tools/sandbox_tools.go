@@ -113,14 +113,9 @@ func (r *Registry) prepare(ctx context.Context, chatID string, call store.ToolCa
 			return "", invalidArguments
 		}
 		return "", func() result {
-			// Only the sandbox spool filename needs a restricted identifier.
-			// Keep the provider's opaque ID for matching the result.
-			id := call.CallID
-			if protocol.ValidateCallID(id) != nil {
-				id = rand.Text()
-			}
+			// The spool name is local; the provider's ID only pairs tool results.
 			return shellResult(r.sandbox.Exec(ctx, protocol.ExecRequest{
-				ChatID: chatID, CallID: id, Cmd: args.Cmd, Cwd: args.Cwd, TTY: args.TTY,
+				ChatID: chatID, CallID: rand.Text(), Cmd: args.Cmd, Cwd: args.Cwd, TTY: args.TTY,
 				Rows: args.Rows, Cols: args.Cols, YieldMs: args.YieldMs, TimeoutSec: args.TimeoutSec,
 			}))
 		}
