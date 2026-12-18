@@ -3,9 +3,9 @@
 package sandbox
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -29,13 +29,11 @@ const (
 	dirPerm  os.FileMode = 0o755
 	filePerm os.FileMode = 0o644
 
-	maxTempCreateAttempts = 8
-	maxSymlinkHops        = 8
-
-	// Linux openat/linkat flags not exported by stdlib syscall.
+	// Match os.Root's link traversal budget when resolving final O_PATH links.
+	maxSymlinkHops = 8
+	// Linux flags not exported by syscall.
 	oPath           = 0x200000
 	oTmpfile        = 0x400000 | syscall.O_DIRECTORY
-	atFDCWD         = -100
 	atSymlinkFollow = 0x400
 )
 
@@ -65,9 +63,9 @@ func OpenWorkspace(dir string) (*Workspace, error) {
 	if err != nil {
 		return nil, fmt.Errorf("resolve workspace dir: %w", err)
 	}
-	cleanDir := filepath.ToSlash(filepath.Clean(absDir))
-	if cleanDir == "/" {
-		return nil, fmt.Errorf("%w: workspace root cannot be /", ErrInvalidPath)
+	slash, err := os.Stat("/")
+	if err != nil {
+		return nil, fmt.Errorf("stat filesystem root: %w", err)
 	}
 
 	root, err := os.OpenRoot(absDir)
@@ -80,7 +78,7 @@ func OpenWorkspace(dir string) (*Workspace, error) {
 		_ = root.Close()
 		return nil, fmt.Errorf("stat workspace root: %w", mapRootError(err))
 	}
-	if slashInfo, slashErr := os.Stat("/"); slashErr == nil && os.SameFile(rootInfo, slashInfo) {
+	if os.SameFile(rootInfo, slash) {
 		_ = root.Close()
 		return nil, fmt.Errorf("%w: workspace root cannot be /", ErrInvalidPath)
 	}
@@ -93,7 +91,7 @@ func OpenWorkspace(dir string) (*Workspace, error) {
 	}
 
 	return &Workspace{
-		rootDir: cleanDir,
+		rootDir: filepath.ToSlash(absDir),
 		root:    root,
 	}, nil
 }
@@ -117,6 +115,10 @@ func (w *Workspace) EnsureChatDirs(chatID string) error {
 	if err := protocol.ValidateChatID(chatID); err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidPath, err)
 	}
+	return w.makeChatDirs(chatID)
+}
+
+func (w *Workspace) makeChatDirs(chatID string) error {
 	base := path.Join("chats", chatID)
 	for _, sub := range []string{"inbox", "outbox", ".tmp"} {
 		if err := w.root.MkdirAll(path.Join(base, sub), dirPerm); err != nil {
@@ -146,19 +148,15 @@ func (w *Workspace) ResolvePath(chatID, rawPath string) (string, error) {
 		if cleaned == w.rootDir {
 			return ".", nil
 		}
-		prefix := w.rootDir + "/"
-		if !strings.HasPrefix(cleaned, prefix) {
-			return "", fmt.Errorf("%w: path outside workspace", ErrInvalidPath)
-		}
-		rel := strings.TrimPrefix(cleaned, prefix)
-		if rel == "" || rel == ".." || strings.HasPrefix(rel, "../") {
+		rel, ok := strings.CutPrefix(cleaned, w.rootDir+"/")
+		if !ok {
 			return "", fmt.Errorf("%w: path outside workspace", ErrInvalidPath)
 		}
 		return rel, nil
 	}
 
-	joined := path.Clean(path.Join("chats", chatID, rawPath))
-	if joined == "" || joined == ".." || strings.HasPrefix(joined, "../") || strings.HasPrefix(joined, "/") {
+	joined := path.Join("chats", chatID, rawPath)
+	if joined == ".." || strings.HasPrefix(joined, "../") {
 		return "", fmt.Errorf("%w: path escapes workspace", ErrInvalidPath)
 	}
 	return joined, nil
@@ -185,36 +183,15 @@ func (w *Workspace) resolveFilePath(chatID, rawPath string) (string, error) {
 // via os.Root with O_RDONLY|O_DIRECTORY so callers can pin cmd.Dir to
 // /proc/self/fd/<fd> without TOCTOU rename races.
 func (w *Workspace) OpenDirPinned(chatID, rawDir string) (*os.File, error) {
-	if err := w.EnsureChatDirs(chatID); err != nil {
+	relDir, err := w.ResolvePath(chatID, cmp.Or(rawDir, "."))
+	if err != nil {
 		return nil, err
 	}
-
-	var relDir string
-	if rawDir == "" {
-		relDir = path.Join("chats", chatID)
-	} else {
-		var err error
-		relDir, err = w.ResolvePath(chatID, rawDir)
-		if err != nil {
-			return nil, err
-		}
+	if err := w.makeChatDirs(chatID); err != nil {
+		return nil, err
 	}
-
 	f, err := w.root.OpenFile(relDir, os.O_RDONLY|syscall.O_DIRECTORY, 0)
-	if err != nil {
-		return nil, mapRootError(err)
-	}
-
-	fi, err := f.Stat()
-	if err != nil {
-		_ = f.Close()
-		return nil, mapRootError(err)
-	}
-	if !fi.IsDir() {
-		_ = f.Close()
-		return nil, fmt.Errorf("%w: target is not a directory", ErrInvalidPath)
-	}
-	return f, nil
+	return f, mapRootError(err)
 }
 
 // FileHandle pins a regular file and its size at the start of a download.
@@ -238,26 +215,14 @@ func (h *FileHandle) CopyTo(dst io.Writer) (int64, error) {
 	return n, err
 }
 
-// WriteFileAtomic streams r into an unnamed O_TMPFILE inode
-// inside a descriptor-pinned parent os.Root (falling back to a named staging
-// file only if the filesystem does not support O_TMPFILE), calls Sync(), and
-// atomically commits it to the target path. New files are linked directly from
-// the unnamed descriptor with zero staging pathname; existing regular files are
-// replaced atomically via os.Root.Rename.
-//
-// Threat model note: Container B runs sandboxd and agent shell processes under
-// the same non-root UID (cap_drop: [ALL], no CAP_SETUID), so any file in
-// /workspace is already writable by the agent before and after WriteFileAtomic.
-// Linux has no atomic linkat-replace primitive for O_TMPFILE, so overwrites and
-// non-O_TMPFILE filesystems stage in the pinned parent os.Root and commit via
-// os.Root.Rename, which guarantees workspace confinement (never following
-// symlinks at source or destination) and atomic replacement.
+// WriteFileAtomic stages and syncs the upload in its pinned parent directory.
+// Keep the inode unnamed while streaming when the filesystem supports it.
 func (w *Workspace) WriteFileAtomic(ctx context.Context, chatID, rawPath string, r io.Reader) (string, int64, error) {
-	if err := w.EnsureChatDirs(chatID); err != nil {
-		return "", 0, err
-	}
 	rel, err := w.resolveFilePath(chatID, rawPath)
 	if err != nil {
+		return "", 0, err
+	}
+	if err := w.makeChatDirs(chatID); err != nil {
 		return "", 0, err
 	}
 
@@ -312,39 +277,36 @@ func checkUploadTarget(parentRoot *os.Root, base string) error {
 	return nil
 }
 
-func isTmpfileUnsupported(err error) bool {
-	return errors.Is(err, syscall.EOPNOTSUPP) ||
-		errors.Is(err, syscall.EISDIR) ||
-		errors.Is(err, syscall.EINVAL) ||
-		errors.Is(err, syscall.ENOSYS)
-}
-
 type stagedFile struct {
 	root *os.Root
-	dir  *os.File
 	file *os.File
 	name string
 }
 
 func openStagedFile(root *os.Root) (*stagedFile, error) {
-	dir, err := root.OpenFile(".", os.O_RDONLY|syscall.O_DIRECTORY, 0)
+	file, err := root.OpenFile(".", os.O_WRONLY|oTmpfile, filePerm)
+	if err == nil {
+		return &stagedFile{root: root, file: file}, nil
+	}
+	if !errors.Is(err, syscall.EOPNOTSUPP) && !errors.Is(err, syscall.EISDIR) &&
+		!errors.Is(err, syscall.EINVAL) && !errors.Is(err, syscall.ENOSYS) {
+		return nil, mapRootError(err)
+	}
+	return openNamedStagedFile(root)
+}
+
+func openNamedStagedFile(root *os.Root) (*stagedFile, error) {
+	name := ".tmp-upload-" + rand.Text()
+	file, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, filePerm)
 	if err != nil {
 		return nil, mapRootError(err)
 	}
-	fd, err := syscall.Openat(int(dir.Fd()), ".", os.O_WRONLY|oTmpfile|syscall.O_CLOEXEC, uint32(filePerm))
-	if err == nil {
-		return &stagedFile{root: root, dir: dir, file: os.NewFile(uintptr(fd), "tmpfile")}, nil
-	}
-	if !isTmpfileUnsupported(err) {
-		_ = dir.Close()
-		return nil, mapRootError(err)
-	}
-	return openNamedStagedFile(root, dir)
+	return &stagedFile{root: root, file: file, name: name}, nil
 }
 
 func (tmp *stagedFile) copyAndSync(src io.Reader) (int64, error) {
 	if src == nil {
-		src = strings.NewReader("")
+		return 0, errors.New("missing file reader")
 	}
 	written, err := io.Copy(tmp.file, src)
 	if err != nil {
@@ -353,7 +315,41 @@ func (tmp *stagedFile) copyAndSync(src io.Reader) (int64, error) {
 	if err := tmp.file.Sync(); err != nil {
 		return 0, fmt.Errorf("sync temp file: %w", err)
 	}
+	if tmp.name != "" {
+		info, err := tmp.file.Stat()
+		if err != nil {
+			return 0, err
+		}
+		if info.Size() != written {
+			return 0, errors.New("staged file size changed during upload")
+		}
+	}
 	return written, nil
+}
+
+// Link the open file itself, never a potentially replaced staging entry.
+func (tmp *stagedFile) link(name string) error {
+	dir, err := tmp.root.Open(".")
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	src, err := syscall.BytePtrFromString(fmt.Sprintf("/proc/self/fd/%d", tmp.file.Fd()))
+	if err != nil {
+		return err
+	}
+	dst, err := syscall.BytePtrFromString(name)
+	if err != nil {
+		return err
+	}
+	// The source is absolute, so linkat ignores the first directory descriptor.
+	_, _, errno := syscall.Syscall6(syscall.SYS_LINKAT, 0, uintptr(unsafe.Pointer(src)),
+		dir.Fd(), uintptr(unsafe.Pointer(dst)), atSymlinkFollow, 0)
+	runtime.KeepAlive(tmp.file)
+	if errno != 0 {
+		return errno
+	}
+	return nil
 }
 
 func (tmp *stagedFile) verify() error {
@@ -378,7 +374,6 @@ func (tmp *stagedFile) finish(result *error) {
 	if err := tmp.file.Close(); err != nil && *result == nil {
 		*result = fmt.Errorf("close temp file: %w", err)
 	}
-	_ = tmp.dir.Close()
 }
 
 func (tmp *stagedFile) upload(ctx context.Context, base string, src io.Reader) (written int64, err error) {
@@ -387,24 +382,25 @@ func (tmp *stagedFile) upload(ctx context.Context, base string, src io.Reader) (
 	if err != nil {
 		return 0, err
 	}
-	if tmp.name == "" {
-		if err := ctx.Err(); err != nil {
-			return 0, err
-		}
-		err = linkFDIntoDir(tmp.file, tmp.dir, base)
-		if err == nil {
-			return written, nil
-		}
-		if !errors.Is(err, syscall.EEXIST) {
-			return 0, mapRootError(err)
-		}
-		tmp.name, err = linkFDUnique(tmp.file, tmp.dir)
-		if err != nil {
-			return 0, err
-		}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if err := tmp.link(base); err == nil {
+		return written, nil
+	} else if !errors.Is(err, os.ErrExist) {
+		return 0, mapRootError(err)
 	}
 	if err := checkUploadTarget(tmp.root, base); err != nil {
 		return 0, err
+	}
+	// Linux has no link-and-replace operation. Give the anonymous upload
+	// a fresh name only at commit time, then rename inside the pinned parent.
+	if tmp.name == "" {
+		name := ".tmp-upload-" + rand.Text()
+		if err := tmp.link(name); err != nil {
+			return 0, mapRootError(err)
+		}
+		tmp.name = name
 	}
 	if err := tmp.verify(); err != nil {
 		return 0, err
@@ -426,9 +422,6 @@ func (tmp *stagedFile) upload(ctx context.Context, base string, src io.Reader) (
 // the exact validated inode through /proc/self/fd/<fd> so device-open side
 // effects and FIFO blocks cannot occur even under concurrent pathname swaps.
 func (w *Workspace) OpenFileForRead(chatID, rawPath string) (*FileHandle, error) {
-	if err := w.EnsureChatDirs(chatID); err != nil {
-		return nil, err
-	}
 	rel, err := w.resolveFilePath(chatID, rawPath)
 	if err != nil {
 		return nil, err
@@ -448,25 +441,21 @@ func (w *Workspace) OpenFileForRead(chatID, rawPath string) (*FileHandle, error)
 		}
 
 		if fi.Mode()&os.ModeSymlink != 0 {
-			target, rlErr := readlinkPinned(pf)
+			target, err := readlinkPinned(pf, fi.Size())
 			_ = pf.Close()
-			if rlErr != nil {
-				return nil, mapRootError(rlErr)
-			}
 			if hops == maxSymlinkHops {
 				return nil, fmt.Errorf("%w: too many levels of symbolic links", ErrInvalidPath)
+			}
+			if err != nil {
+				return nil, mapRootError(err)
 			}
 			if target == "" || strings.HasPrefix(target, "/") {
 				return nil, fmt.Errorf("%w: absolute symlink not allowed", ErrInvalidPath)
 			}
 			// Preserve unresolved parent components so os.Root resolves any
 			// symlinked parent directories before applying ".." in target.
-			trimmed := strings.TrimRight(cur, "/")
-			if lastSlash := strings.LastIndexByte(trimmed, '/'); lastSlash >= 0 {
-				cur = trimmed[:lastSlash+1] + target
-			} else {
-				cur = target
-			}
+			parent, _ := path.Split(strings.TrimRight(cur, "/"))
+			cur = parent + target
 			continue
 		}
 
@@ -488,6 +477,22 @@ func (w *Workspace) OpenFileForRead(chatID, rawPath string) (*FileHandle, error)
 	}
 
 	return nil, fmt.Errorf("%w: too many levels of symbolic links", ErrInvalidPath)
+}
+
+// The symlink inode is pinned, so its size determines the entire target.
+func readlinkPinned(f *os.File, size int64) (string, error) {
+	buf := make([]byte, size+1)
+	var empty byte
+	n, _, errno := syscall.Syscall6(syscall.SYS_READLINKAT, f.Fd(), uintptr(unsafe.Pointer(&empty)),
+		uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)), 0, 0)
+	runtime.KeepAlive(f)
+	if errno != 0 {
+		return "", errno
+	}
+	if n == uintptr(len(buf)) {
+		return "", syscall.ENAMETOOLONG
+	}
+	return string(buf[:n]), nil
 }
 
 // CreateSpoolFile atomically creates a fresh regular file at
@@ -518,9 +523,6 @@ func (w *Workspace) CreateSpoolFile(chatID, callID string) (*os.File, string, er
 	f, err := tmpRoot.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, filePerm)
 	if err != nil {
 		if errors.Is(err, os.ErrExist) {
-			if fi, statErr := tmpRoot.Lstat(name); statErr == nil && !fi.Mode().IsRegular() && fi.Mode()&os.ModeSymlink == 0 {
-				return nil, "", fmt.Errorf("%w: spool path already exists as %s", ErrNotRegularFile, fi.Mode().Type())
-			}
 			return nil, "", fmt.Errorf("%w: spool path already exists", ErrInvalidPath)
 		}
 		return nil, "", mapRootError(err)
@@ -553,7 +555,7 @@ func (tmp *stagedFile) seed(name string, src io.Reader) (created bool, err error
 	if _, err := tmp.copyAndSync(src); err != nil {
 		return false, err
 	}
-	if err := linkFDIntoDir(tmp.file, tmp.dir, name); err != nil {
+	if err := tmp.link(name); err != nil {
 		if errors.Is(err, syscall.EEXIST) {
 			return false, nil
 		}
@@ -583,132 +585,16 @@ func (w *Workspace) DiskFreeMB() (int64, error) {
 }
 
 func blocksToFreeMB(bavail uint64, unitSize int64) int64 {
-	if unitSize <= 0 || bavail == 0 {
+	if unitSize <= 0 {
 		return 0
 	}
 	const mib = uint64(1 << 20)
 	hi, lo := bits.Mul64(bavail, uint64(unitSize))
-	if hi >= mib {
+	if hi >= mib/2 { // The quotient would not fit a signed 64-bit count.
 		return math.MaxInt64
 	}
 	freeMB, _ := bits.Div64(hi, lo, mib)
-	if freeMB > math.MaxInt64 {
-		return math.MaxInt64
-	}
 	return int64(freeMB)
-}
-
-func openNamedStagedFile(root *os.Root, dir *os.File) (*stagedFile, error) {
-	var rnd [12]byte
-	for range maxTempCreateAttempts {
-		if _, err := rand.Read(rnd[:]); err != nil {
-			_ = dir.Close()
-			return nil, fmt.Errorf("generate temp filename: %w", err)
-		}
-		name := ".tmp-upload-" + hex.EncodeToString(rnd[:])
-		file, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, filePerm)
-		if err == nil {
-			return &stagedFile{root: root, dir: dir, file: file, name: name}, nil
-		}
-		if !errors.Is(err, os.ErrExist) {
-			_ = dir.Close()
-			return nil, mapRootError(err)
-		}
-	}
-	_ = dir.Close()
-	return nil, errors.New("failed to allocate unique temp file")
-}
-
-func linkFDIntoDir(srcFile *os.File, parentDir *os.File, name string) error {
-	procPath := fmt.Sprintf("/proc/self/fd/%d", srcFile.Fd())
-	srcPtr, err := syscall.BytePtrFromString(procPath)
-	if err != nil {
-		return err
-	}
-	dstPtr, err := syscall.BytePtrFromString(name)
-	if err != nil {
-		return err
-	}
-	cwdFD := atFDCWD
-	_, _, errno := syscall.Syscall6(
-		syscall.SYS_LINKAT,
-		uintptr(cwdFD),
-		uintptr(unsafe.Pointer(srcPtr)),
-		parentDir.Fd(),
-		uintptr(unsafe.Pointer(dstPtr)),
-		uintptr(atSymlinkFollow),
-		0,
-	)
-	runtime.KeepAlive(srcFile)
-	runtime.KeepAlive(parentDir)
-	runtime.KeepAlive(srcPtr)
-	runtime.KeepAlive(dstPtr)
-	if errno != 0 {
-		return errno
-	}
-	return nil
-}
-
-func linkFDUnique(srcFile *os.File, parentDir *os.File) (string, error) {
-	var rnd [12]byte
-	for range maxTempCreateAttempts {
-		if _, err := rand.Read(rnd[:]); err != nil {
-			return "", fmt.Errorf("generate temp filename: %w", err)
-		}
-		name := ".tmp-upload-" + hex.EncodeToString(rnd[:])
-		err := linkFDIntoDir(srcFile, parentDir, name)
-		if err == nil {
-			return name, nil
-		}
-		if errors.Is(err, syscall.EEXIST) {
-			continue
-		}
-		return "", mapRootError(err)
-	}
-	return "", errors.New("failed to allocate unique staging link")
-}
-
-func readlinkPinned(f *os.File) (string, error) {
-	emptyPtr, err := syscall.BytePtrFromString("")
-	if err != nil {
-		return "", err
-	}
-	buf := make([]byte, 4096)
-	for {
-		r1, _, errno := syscall.Syscall6(
-			syscall.SYS_READLINKAT,
-			f.Fd(),
-			uintptr(unsafe.Pointer(emptyPtr)),
-			uintptr(unsafe.Pointer(&buf[0])),
-			uintptr(len(buf)),
-			0,
-			0,
-		)
-		runtime.KeepAlive(f)
-		runtime.KeepAlive(emptyPtr)
-		if errno != 0 {
-			return "", errno
-		}
-		n := int(r1)
-		if n < len(buf) {
-			return string(buf[:n]), nil
-		}
-		if len(buf) >= 65536 {
-			return "", syscall.ENAMETOOLONG
-		}
-		buf = make([]byte, len(buf)*2)
-	}
-}
-
-func isPathEscapeError(err error) bool {
-	for err != nil {
-		inner := errors.Unwrap(err)
-		if inner == nil {
-			return err.Error() == "path escapes from parent"
-		}
-		err = inner
-	}
-	return false
 }
 
 func mapRootError(err error) error {
@@ -725,9 +611,14 @@ func mapRootError(err error) error {
 		errors.Is(err, syscall.EINVAL),
 		errors.Is(err, syscall.ENAMETOOLONG):
 		return fmt.Errorf("%w: %v", ErrInvalidPath, err)
-	case isPathEscapeError(err):
-		return fmt.Errorf("%w: %v", ErrInvalidPath, err)
 	default:
+		// os.Root reports path escapes as path errors without a kernel errno.
+		// Preserve actual I/O failures rather than matching an error string.
+		_, pathErr := errors.AsType[*os.PathError](err)
+		_, errno := errors.AsType[syscall.Errno](err)
+		if pathErr && !errno && !errors.Is(err, os.ErrClosed) {
+			return fmt.Errorf("%w: %v", ErrInvalidPath, err)
+		}
 		return err
 	}
 }
