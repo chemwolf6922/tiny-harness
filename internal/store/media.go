@@ -10,9 +10,9 @@ import (
 	"io"
 	"os"
 	"regexp"
-	"syscall"
 
 	"github.com/cespare/xxhash/v2"
+	"golang.org/x/sys/unix"
 )
 
 const mediaStage = ".freeze.tmp"
@@ -33,7 +33,7 @@ type FrozenImage struct {
 }
 
 func (s *Store) openMedia(data *os.File) error {
-	dir, err := openAt(data, "media", os.O_RDONLY|syscall.O_DIRECTORY)
+	dir, err := openAt(data, "media", os.O_RDONLY|unix.O_DIRECTORY)
 	if err != nil {
 		return err
 	}
@@ -44,7 +44,7 @@ func (s *Store) openMedia(data *os.File) error {
 	}
 	// The writer lock is held. A crash before rename can leave only this
 	// unpublished file; completed images never need to be rewritten.
-	if err := syscall.Unlinkat(int(dir.Fd()), mediaStage); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := unix.Unlinkat(int(dir.Fd()), mediaStage, 0); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove incomplete image: %w", err)
 	}
 	return probeAndSync(dir)
@@ -123,10 +123,10 @@ func publishMedia(dir *os.File, ref string, data []byte) error {
 	err = errors.Join(err, file.Close())
 	fd := int(dir.Fd())
 	if err == nil {
-		err = syscall.Renameat(fd, mediaStage, fd, ref)
+		err = unix.Renameat(fd, mediaStage, fd, ref)
 	}
 	if err != nil {
-		return errors.Join(err, syscall.Unlinkat(fd, mediaStage))
+		return errors.Join(err, unix.Unlinkat(fd, mediaStage, 0))
 	}
 	return dir.Sync()
 }

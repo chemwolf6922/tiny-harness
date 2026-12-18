@@ -9,18 +9,18 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
-	"syscall"
 	"time"
 
 	"github.com/chemwolf6922/tiny-harness/internal/config"
 	"github.com/chemwolf6922/tiny-harness/internal/protocol"
 	"github.com/chemwolf6922/tiny-harness/internal/sandboxclient"
 	"github.com/chemwolf6922/tiny-harness/internal/store"
+	"golang.org/x/sys/unix"
 )
 
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(context.Background(), unix.SIGINT, unix.SIGTERM)
 	defer stop()
 
 	if err := run(ctx, logger); err != nil {
@@ -40,17 +40,17 @@ func run(ctx context.Context, logger *slog.Logger) error {
 }
 
 func checkConfig(path string, owner int) error {
-	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	file, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return errors.New("cannot open config file")
 	}
 	defer file.Close()
 
-	info, err := file.Stat()
-	if err != nil {
+	var info unix.Stat_t
+	if err := unix.Fstat(int(file.Fd()), &info); err != nil {
 		return errors.New("cannot inspect config file")
 	}
-	if info.Mode() != 0o600 || int(info.Sys().(*syscall.Stat_t).Uid) != owner {
+	if info.Mode != unix.S_IFREG|0o600 || int(info.Uid) != owner {
 		return fmt.Errorf("config must be a regular file owned by uid %d with mode 0600", owner)
 	}
 	_, err = config.Load(file)
