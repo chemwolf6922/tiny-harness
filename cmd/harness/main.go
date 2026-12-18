@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/chemwolf6922/tiny-harness/internal/config"
@@ -46,11 +47,11 @@ func checkConfig(path string, owner int) error {
 	}
 	defer file.Close()
 
-	var info unix.Stat_t
-	if err := unix.Fstat(int(file.Fd()), &info); err != nil {
+	info, err := file.Stat()
+	if err != nil {
 		return errors.New("cannot inspect config file")
 	}
-	if info.Mode != unix.S_IFREG|0o600 || int(info.Uid) != owner {
+	if info.Mode() != 0o600 || int(info.Sys().(*syscall.Stat_t).Uid) != owner {
 		return fmt.Errorf("config must be a regular file owned by uid %d with mode 0600", owner)
 	}
 	_, err = config.Load(file)
