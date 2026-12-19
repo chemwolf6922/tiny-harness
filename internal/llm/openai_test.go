@@ -34,6 +34,45 @@ func settings() config.LLM {
 	}
 }
 
+func TestStatusUsesAdmissionEstimateAndSavedUsage(t *testing.T) {
+	c, err := NewOpenAI(settings(), "", nil, func(string) ([]byte, error) {
+		t.Fatal("status read frozen media")
+		return nil, nil
+	}, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	messages := []store.Message{
+		{Role: "assistant", Model: "previous-model", Usage: []byte(`{"input_tokens":100,"output_tokens":10,"input_tokens_details":{"cached_tokens":20}}`)},
+		{Role: "assistant", Model: "deployment", Text: "private-text",
+			Usage:       []byte(`{"input_tokens":900,"output_tokens":100,"input_tokens_details":{"cached_tokens":450}}`),
+			OpaqueItems: []jsontext.Value{[]byte(`{"private":"reasoning"}`)}},
+		{Role: "user", Text: "abcdefg", MediaRefs: []string{"private-media"}},
+	}
+	text, err := c.Status(messages)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"Provider: OpenAI", "Model: deployment", "Estimated prompt tokens: 2538",
+		"Context window: 4000", "Max output tokens: 1000", "Cached / input tokens: 470 / 1000",
+		"Prompt cache hit rate: 47.00%", "Compaction: not implemented"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("status missing %q: %s", want, text)
+		}
+	}
+	if strings.Contains(text, "private") || strings.Contains(text, "previous-model") {
+		t.Fatal("status exposed saved content")
+	}
+	text, err = c.Status(nil)
+	if err != nil || !strings.Contains(text, "not available (no input tokens recorded)") {
+		t.Fatalf("empty status: %s, %v", text, err)
+	}
+	messages[0].Usage = []byte(`{"input_tokens":"100","output_tokens":10}`)
+	if _, err := c.Status(messages); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("accepted invalid saved usage: %v", err)
+	}
+}
+
 func question(t *testing.T, c *OpenAI, chatID string) *Request {
 	t.Helper()
 	req, err := c.Prepare(chatID, []store.Message{{TurnID: "private-turn", Role: "user", Text: "hello"}})

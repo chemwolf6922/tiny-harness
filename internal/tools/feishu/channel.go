@@ -26,6 +26,7 @@ type Receiver struct {
 	api       *Client
 	upload    Upload
 	logger    *slog.Logger
+	health    func(context.Context) (*protocol.HealthResponse, error)
 	groups    sync.Map // chat ID -> *group
 	active    sync.Map // chat ID -> context.CancelFunc for the current intake
 }
@@ -36,21 +37,25 @@ type group struct {
 	expires time.Time
 }
 
-func NewReceiver(sessions *store.Store, botOpenID string, api *Client, upload Upload, logger *slog.Logger) (*Receiver, error) {
-	if sessions == nil || botOpenID == "" || api == nil || upload == nil || logger == nil {
-		return nil, errors.New("feishu: missing store, bot identity, client, upload or logger")
+func NewReceiver(sessions *store.Store, botOpenID string, api *Client, upload Upload, health func(context.Context) (*protocol.HealthResponse, error), logger *slog.Logger) (*Receiver, error) {
+	if sessions == nil || botOpenID == "" || api == nil || upload == nil || health == nil || logger == nil {
+		return nil, errors.New("feishu: missing store, bot identity, client, upload, health or logger")
 	}
-	return &Receiver{sessions: sessions, botOpenID: botOpenID, api: api, upload: upload, logger: logger}, nil
+	return &Receiver{sessions: sessions, botOpenID: botOpenID, api: api, upload: upload, health: health, logger: logger}, nil
 }
 
 // Dispatcher is for the SDK's trusted WebSocket connection. start schedules
 // a chat worker after durable intake; it must not run the turn inline.
 // fail stops the listener on persistence failure, not on malformed events.
 func (r *Receiver) Dispatcher(start func(store.Intake), fail func(error)) *dispatcher.EventDispatcher {
+	return r.dispatcher(start, nil, fail)
+}
+
+func (r *Receiver) dispatcher(start func(store.Intake), status func(string), fail func(error)) *dispatcher.EventDispatcher {
 	d := dispatcher.NewEventDispatcher("", "")
 	d.InitConfig(larkevent.WithLogger(sdkLogger{r.logger}))
 	return d.OnP2MessageReceiveV1(func(ctx context.Context, event *larkim.P2MessageReceiveV1) error {
-		work, err := r.receive(ctx, event)
+		work, err := r.receive(ctx, event, status)
 		if errors.Is(err, errPersistIntake) {
 			fail(err)
 		}
@@ -63,7 +68,7 @@ func (r *Receiver) Dispatcher(start func(store.Intake), fail func(error)) *dispa
 
 var errPersistIntake = errors.New("feishu: cannot persist intake")
 
-func (r *Receiver) receive(ctx context.Context, e *larkim.P2MessageReceiveV1) (*store.Intake, error) {
+func (r *Receiver) receive(ctx context.Context, e *larkim.P2MessageReceiveV1, status func(string)) (*store.Intake, error) {
 	received := time.Now()
 	if e.EventV2Base == nil || e.Schema != "2.0" || e.EventV2Base.Header == nil ||
 		e.Event == nil || e.Event.Sender == nil || e.Event.Message == nil {
@@ -127,6 +132,19 @@ func (r *Receiver) receive(ctx context.Context, e *larkim.P2MessageReceiveV1) (*
 					stop()
 				}
 				r.logger.InfoContext(ctx, "feishu: stop command", "chat_id", msg.ChatID, "stopped", stop != nil)
+			}
+			return nil, nil
+		}
+		if body.text == "/status" {
+			if status == nil {
+				return nil, errors.New("feishu: status handler unavailable")
+			}
+			fresh, err := r.sessions.MarkCommand(msg.ChatID, msg.MessageID)
+			if err != nil {
+				return nil, fmt.Errorf("%w: %w", errPersistIntake, err)
+			}
+			if fresh {
+				status(msg.ChatID)
 			}
 			return nil, nil
 		}
