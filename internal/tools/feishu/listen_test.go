@@ -126,6 +126,61 @@ func TestStopAdmissionAndExactText(t *testing.T) {
 	}
 }
 
+func TestStopTargetSurvivesWorkerHandoff(t *testing.T) {
+	r := receiver(t, t.TempDir(), noLookup)
+	first := enqueueText(t, r, "chat", "first", `{"text":"one"}`)
+	enqueueText(t, r, "chat", "second", `{"text":"two"}`)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	started, finishFirst := make(chan string, 2), make(chan struct{})
+	nextContext := make(chan context.Context, 1)
+	done := make(chan error, 1)
+	go func() {
+		done <- r.Work(ctx, *first, runTurn(func(ctx context.Context, turn agent.Turn) (string, error) {
+			started <- turn.ID
+			if turn.ID == "first" {
+				<-finishFirst
+				return "", nil
+			}
+			nextContext <- ctx
+			<-ctx.Done()
+			return "", ctx.Err()
+		}))
+	}()
+	<-started
+	stop := r.stopTarget("chat")
+	if stop == nil {
+		t.Fatal("no active stop target")
+	}
+	if fresh, err := r.sessions.MarkCommand("chat", "stop"); err != nil || !fresh {
+		t.Fatalf("command persistence: %v, %v", fresh, err)
+	}
+	close(finishFirst)
+	if id := <-started; id != "second" {
+		t.Fatalf("worker did not advance: %s", id)
+	}
+	next := <-nextContext
+	stop()
+	if next.Err() != nil {
+		t.Fatalf("captured stop canceled the next intake: %v", next.Err())
+	}
+	idle := r.stopTarget("other")
+	other, cancelOther := context.WithCancel(t.Context())
+	defer cancelOther()
+	r.active.Store("other", context.CancelFunc(cancelOther))
+	if idle != nil || other.Err() != nil {
+		t.Fatal("idle command acquired a newly started target")
+	}
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	ready, err := r.sessions.ReadyIntakes()
+	if err != nil || len(ready) != 1 || ready[0].MessageID != "second" {
+		t.Fatalf("handoff lost queued intake: %+v, %v", ready, err)
+	}
+}
+
 func TestStopPersistenceFailureStopsListener(t *testing.T) {
 	r := receiver(t, t.TempDir(), noLookup)
 	ctx, cancel := context.WithCancel(t.Context())
