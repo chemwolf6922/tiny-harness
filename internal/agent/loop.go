@@ -18,8 +18,6 @@ import (
 
 const instructions = "See /workspace/AGENTS.md for workspace instructions."
 
-var ErrPersistence = errors.New("agent: cannot persist turn")
-
 type Agent struct {
 	sessions *store.Store
 	client   llm.Client
@@ -79,7 +77,7 @@ func (a *Agent) Run(ctx context.Context, turn Turn) (string, error) {
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
-		return "", fmt.Errorf("%w: replay: %w", ErrPersistence, err)
+		return "", fmt.Errorf("%w: replay: %w", store.ErrPersistence, err)
 	}
 	if resuming {
 		last := history[len(history)-1]
@@ -103,7 +101,7 @@ func (a *Agent) Run(ctx context.Context, turn Turn) (string, error) {
 	}
 	if !resuming {
 		if _, err := a.sessions.Append(turn.ChatID, history[len(history)-1]); err != nil {
-			return "", fmt.Errorf("%w: %w", ErrPersistence, err)
+			return "", fmt.Errorf("%w: %w", store.ErrPersistence, err)
 		}
 	}
 
@@ -116,7 +114,7 @@ func (a *Agent) Run(ctx context.Context, turn Turn) (string, error) {
 			return "", err
 		}
 		if _, saveErr := a.sessions.Append(turn.ChatID, *step); saveErr != nil {
-			return "", fmt.Errorf("%w: %w", ErrPersistence, saveErr)
+			return "", fmt.Errorf("%w: %w", store.ErrPersistence, saveErr)
 		}
 		if err != nil || len(step.ToolCalls) == 0 {
 			return step.Text, err
@@ -125,7 +123,7 @@ func (a *Agent) Run(ctx context.Context, turn Turn) (string, error) {
 		// Commit the whole reply even on cancellation so no call is left open.
 		reply, runErr := a.tools.Run(ctx, turn.ChatID, *step)
 		if _, err := a.sessions.Append(turn.ChatID, reply); err != nil {
-			return "", fmt.Errorf("%w: tools may have run but saving their results failed: %w", ErrPersistence, err)
+			return "", fmt.Errorf("%w: tools may have run but saving their results failed: %w", store.ErrPersistence, err)
 		}
 		if runErr != nil {
 			return "", runErr

@@ -22,6 +22,7 @@ import (
 	"testing/iotest"
 	"unicode/utf8"
 
+	"github.com/chemwolf6922/tiny-harness/internal/agent"
 	"github.com/chemwolf6922/tiny-harness/internal/config"
 	"github.com/chemwolf6922/tiny-harness/internal/protocol"
 	"github.com/chemwolf6922/tiny-harness/internal/sandbox"
@@ -30,6 +31,41 @@ import (
 )
 
 type roundTrip func(*http.Request) (*http.Response, error)
+
+func TestSnapshotFailureLeavesIntakePending(t *testing.T) {
+	dir := t.TempDir()
+	r := receiver(t, dir, noLookup)
+	_, r.upload = inbox(t)
+	var source bytes.Buffer
+	if err := jpeg.Encode(&source, image.NewGray(image.Rect(0, 0, 2, 2)), nil); err != nil {
+		t.Fatal(err)
+	}
+	r.api = testClient(t, "feishu", func(string) *http.Response {
+		return response(200, bytes.NewReader(source.Bytes()))
+	})
+	stage := filepath.Join(dir, "media", ".freeze.tmp")
+	if err := os.Mkdir(stage, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	first, err := r.sessions.Enqueue(store.Intake{
+		ChatID: "oc_chat", MessageID: "om_image", ChatType: "p2p", SenderOpenID: "user",
+		MessageType: "image", RawContent: `{"image_key":"img_1"}`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = r.Work(t.Context(), *first, runTurn(func(context.Context, agent.Turn) (string, error) {
+		t.Error("ran the agent without a durable snapshot")
+		return "", nil
+	}))
+	if !errors.Is(err, store.ErrPersistence) {
+		t.Fatalf("lost local snapshot error: %v", err)
+	}
+	ready, err := r.sessions.ReadyIntakes()
+	if err != nil || len(ready) != 1 || ready[0].MessageID != first.MessageID {
+		t.Fatalf("completed intake after failed snapshot: %+v, %v", ready, err)
+	}
+}
 
 func (f roundTrip) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 

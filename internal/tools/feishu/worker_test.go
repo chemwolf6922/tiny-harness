@@ -159,7 +159,7 @@ func TestWorkerLeavesFailedSaveUnfinished(t *testing.T) {
 	calls := 0
 	err := r.Work(t.Context(), *first, runTurn(func(context.Context, agent.Turn) (string, error) {
 		calls++
-		return "", errors.Join(agent.ErrPersistence, saveErr)
+		return "", errors.Join(store.ErrPersistence, saveErr)
 	}))
 	if !errors.Is(err, saveErr) || calls != 1 {
 		t.Fatalf("did not stop at the save failure: %d calls, %v", calls, err)
@@ -179,7 +179,7 @@ func TestWorkerReplayFailureIsPersistenceError(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, replayErr := r.workerTurn(t.Context(), *first)
-	if !errors.Is(replayErr, agent.ErrPersistence) || !errors.Is(replayErr, os.ErrNotExist) {
+	if !errors.Is(replayErr, store.ErrPersistence) || !errors.Is(replayErr, os.ErrNotExist) {
 		t.Fatalf("lost journal replay failure: %v", replayErr)
 	}
 	if err := os.Rename(path+".saved", path); err != nil {
@@ -187,7 +187,7 @@ func TestWorkerReplayFailureIsPersistenceError(t *testing.T) {
 	}
 	if err := r.Work(t.Context(), *first, runTurn(func(context.Context, agent.Turn) (string, error) {
 		return "", replayErr
-	})); !errors.Is(err, agent.ErrPersistence) {
+	})); !errors.Is(err, store.ErrPersistence) {
 		t.Fatalf("completed intake after transient replay failure: %v", err)
 	}
 	ready, err := r.sessions.ReadyIntakes()

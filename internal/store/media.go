@@ -82,7 +82,7 @@ func (s *Store) FreezeImageFrom(ctx context.Context, load func() ([]byte, error)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.lock == nil {
-		return FrozenImage{}, os.ErrClosed
+		return FrozenImage{}, fmt.Errorf("%w: %w", ErrPersistence, os.ErrClosed)
 	}
 	data, cfg, err := snapshotJPEG(src)
 	if err != nil {
@@ -95,7 +95,7 @@ func (s *Store) FreezeImageFrom(ctx context.Context, load func() ([]byte, error)
 		return FrozenImage{}, err
 	}
 	if err := publishMedia(s.media, ref, data); err != nil {
-		return FrozenImage{}, fmt.Errorf("freeze image: %w", err)
+		return FrozenImage{}, fmt.Errorf("%w: freeze image: %w", ErrPersistence, err)
 	}
 	return FrozenImage{Ref: ref, Width: cfg.Width, Height: cfg.Height, Bytes: len(data)}, nil
 }
@@ -137,17 +137,17 @@ func (s *Store) ReadMedia(ref string) ([]byte, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.lock == nil {
-		return nil, os.ErrClosed
+		return nil, fmt.Errorf("%w: %w", ErrPersistence, os.ErrClosed)
 	}
 	if !mediaName.MatchString(ref) {
 		return nil, errors.New("invalid media reference")
 	}
 	data, err := readMedia(s.media, ref)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", ErrPersistence, err)
 	}
 	if mediaRef(data) != ref {
-		return nil, errors.New("invalid frozen image")
+		return nil, fmt.Errorf("%w: invalid frozen image", ErrPersistence)
 	}
 	return data, nil
 }

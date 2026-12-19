@@ -67,10 +67,10 @@ func TestFrozenImageReplayAfterRestart(t *testing.T) {
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.ReadMedia(meta.Ref); !errors.Is(err, os.ErrClosed) {
+	if _, err := s.ReadMedia(meta.Ref); !errors.Is(err, os.ErrClosed) || !errors.Is(err, ErrPersistence) {
 		t.Fatalf("read after close: %v", err)
 	}
-	if _, err := s.FreezeImage(t.Context(), want); !errors.Is(err, os.ErrClosed) {
+	if _, err := s.FreezeImage(t.Context(), want); !errors.Is(err, os.ErrClosed) || !errors.Is(err, ErrPersistence) {
 		t.Fatalf("freeze after close: %v", err)
 	}
 
@@ -245,8 +245,29 @@ func TestImageAdmissionIsCancelable(t *testing.T) {
 	defer func() { <-imageSlots; <-imageSlots }()
 	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 	defer cancel()
-	if meta, err := s.FreezeImage(ctx, src); !errors.Is(err, context.DeadlineExceeded) || meta.Ref != "" {
+	if meta, err := s.FreezeImage(ctx, src); !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrPersistence) || meta.Ref != "" {
 		t.Fatalf("third operation did not wait for admission: %+v, %v", meta, err)
+	}
+}
+
+func TestImageInputErrorsAreNotPersistenceFailures(t *testing.T) {
+	s := openStore(t, t.TempDir())
+	downloadErr := errors.New("download failed")
+	for _, test := range []struct {
+		name string
+		data []byte
+		err  error
+		want error
+	}{
+		{"download", nil, downloadErr, downloadErr},
+		{"invalid image", []byte("not an image"), nil, ErrInvalidImage},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := s.FreezeImageFrom(t.Context(), func() ([]byte, error) { return test.data, test.err })
+			if !errors.Is(err, test.want) || errors.Is(err, ErrPersistence) {
+				t.Fatalf("misclassified input failure: %v", err)
+			}
+		})
 	}
 }
 
@@ -259,7 +280,7 @@ func TestMediaRejectsUnsafeReferencesAndFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, ref := range []string{"../media/" + meta.Ref, "secret-fixture.png", "/data/media/" + meta.Ref} {
-		if data, err := s.ReadMedia(ref); err == nil || data != nil || strings.Contains(err.Error(), ref) {
+		if data, err := s.ReadMedia(ref); err == nil || errors.Is(err, ErrPersistence) || data != nil || strings.Contains(err.Error(), ref) {
 			t.Fatalf("expected sanitized reference error, got %v", err)
 		}
 	}
@@ -268,7 +289,7 @@ func TestMediaRejectsUnsafeReferencesAndFiles(t *testing.T) {
 	if err := os.Rename(path, target); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.ReadMedia(meta.Ref); !errors.Is(err, os.ErrNotExist) {
+	if _, err := s.ReadMedia(meta.Ref); !errors.Is(err, os.ErrNotExist) || !errors.Is(err, ErrPersistence) {
 		t.Fatalf("missing snapshot: %v", err)
 	}
 	for name, create := range map[string]func() error{
@@ -286,11 +307,11 @@ func TestMediaRejectsUnsafeReferencesAndFiles(t *testing.T) {
 			if err := create(); err != nil {
 				t.Fatal(err)
 			}
-			if data, err := s.ReadMedia(meta.Ref); err == nil || data != nil {
-				t.Fatal("returned unsafe bytes")
+			if data, err := s.ReadMedia(meta.Ref); !errors.Is(err, ErrPersistence) || data != nil {
+				t.Fatalf("lost unsafe snapshot error: %v", err)
 			}
-			if _, err := s.FreezeImage(t.Context(), src); err == nil {
-				t.Fatal("reused or replaced an unsafe snapshot")
+			if _, err := s.FreezeImage(t.Context(), src); !errors.Is(err, ErrPersistence) {
+				t.Fatalf("lost unsafe snapshot publication error: %v", err)
 			}
 			if err := os.Remove(path); err != nil {
 				t.Fatal(err)

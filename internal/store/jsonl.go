@@ -25,6 +25,9 @@ import (
 
 var ErrLocked = errors.New("harness data directory is already in use")
 
+// ErrPersistence leaves durable intake unfinished until storage is recovered.
+var ErrPersistence = errors.New("store: persistence failure")
+
 type Message struct {
 	TurnID      string           `json:"turn_id"`
 	Role        string           `json:"role"`
