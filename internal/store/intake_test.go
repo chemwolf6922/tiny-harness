@@ -25,6 +25,52 @@ func incoming(chatID, messageID string) Intake {
 	}
 }
 
+func TestCommandDeduplicationPreservesFIFO(t *testing.T) {
+	dir := t.TempDir()
+	s := openStore(t, dir)
+	first, second := incoming("chat", "first"), incoming("chat", "second")
+	if _, err := s.Enqueue(first); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Enqueue(second); err != nil {
+		t.Fatal(err)
+	}
+	if fresh, err := s.MarkCommand("chat", "stop"); err != nil || !fresh {
+		t.Fatalf("command: %v, %v", fresh, err)
+	}
+	if fresh, err := s.MarkCommand("chat", "first"); err != nil || fresh {
+		t.Fatalf("command reused queued message ID: %v, %v", fresh, err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = openStore(t, dir)
+	if fresh, err := s.MarkCommand("chat", "stop"); err != nil || fresh {
+		t.Fatalf("redelivered command after restart: %v, %v", fresh, err)
+	}
+	if ready, err := s.ReadyIntakes(); err != nil || !reflect.DeepEqual(ready, []Intake{first}) {
+		t.Fatalf("command changed active intake: %+v, %v", ready, err)
+	}
+	if next, err := s.Finish("chat", "first"); err != nil || !reflect.DeepEqual(next, &second) {
+		t.Fatalf("command changed queued intake: %+v, %v", next, err)
+	}
+	if next, err := s.Finish("chat", "second"); err != nil || next != nil {
+		t.Fatalf("command became queued work: %+v, %v", next, err)
+	}
+	if err := s.Replay("chat", func(Record) error {
+		t.Error("intake or command leaked into model history")
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if fresh, err := s.MarkCommand("chat", "later"); err == nil || fresh {
+		t.Fatalf("accepted command without persistence: %v, %v", fresh, err)
+	}
+}
+
 func TestIntakeRecoveryAndRedelivery(t *testing.T) {
 	dir := t.TempDir()
 	s := openStore(t, dir)

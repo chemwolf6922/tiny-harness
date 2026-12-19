@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/chemwolf6922/tiny-harness/internal/agent"
+	"github.com/chemwolf6922/tiny-harness/internal/store"
 	"github.com/gorilla/websocket"
 	"github.com/larksuite/oapi-sdk-go/v3/event/dispatcher"
 	larkws "github.com/larksuite/oapi-sdk-go/v3/ws"
@@ -27,6 +28,214 @@ func textEvent(id string) []byte {
 	return []byte(fmt.Sprintf(`{"schema":"2.0","header":{"event_type":"im.message.receive_v1"},
 		"event":{"sender":{"sender_type":"user","sender_id":{"open_id":"user"}},
 		"message":{"chat_type":"p2p","chat_id":"chat","message_id":%q,"message_type":"text","content":"{\"text\":\"hello\"}"}}}`, id))
+}
+
+func TestStopBypassesFIFOAndDeduplicates(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := receiver(t, t.TempDir(), noLookup)
+		first := enqueueText(t, r, "chat", "first", `{"text":"one"}`)
+		enqueueText(t, r, "chat", "second", `{"text":"two"}`)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		started := make(chan string, 2)
+		done := make(chan error, 1)
+		go func() {
+			done <- r.Work(ctx, *first, runTurn(func(ctx context.Context, turn agent.Turn) (string, error) {
+				started <- turn.ID
+				<-ctx.Done()
+				return "", ctx.Err()
+			}))
+		}()
+		if id := <-started; id != "first" {
+			t.Fatal(id)
+		}
+		stop := strings.Replace(string(textEvent("stop")), "hello", " /stop ", 1)
+		other := strings.Replace(stop, `"chat_id":"chat"`, `"chat_id":"other"`, 1)
+		if work, err := receive(r, t.Context(), other); err != nil || work != nil {
+			t.Fatalf("inactive chat command: %+v, %v", work, err)
+		}
+		synctest.Wait()
+		select {
+		case id := <-started:
+			t.Fatalf("another chat stopped the first turn: %s", id)
+		default:
+		}
+		if work, err := receive(r, t.Context(), stop); err != nil || work != nil {
+			t.Fatalf("stop was queued: %+v, %v", work, err)
+		}
+		if id := <-started; id != "second" {
+			t.Fatalf("stop discarded queued intake: %s", id)
+		}
+		if work, err := receive(r, t.Context(), stop); err != nil || work != nil {
+			t.Fatalf("duplicate stop: %+v, %v", work, err)
+		}
+		synctest.Wait()
+		select {
+		case err := <-done:
+			t.Fatalf("redelivery stopped the next turn: %v", err)
+		default:
+		}
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+		ready, err := r.sessions.ReadyIntakes()
+		if err != nil || len(ready) != 1 || ready[0].MessageID != "second" {
+			t.Fatalf("shutdown lost the next intake: %+v, %v", ready, err)
+		}
+		if _, ok := r.active.Load("chat"); ok {
+			t.Fatal("worker retained a stale cancellation")
+		}
+	})
+}
+
+func TestStopAdmissionAndExactText(t *testing.T) {
+	for _, test := range []struct {
+		name, text string
+		group      bool
+		mention    bool
+		wantStop   bool
+		wantWork   bool
+	}{
+		{name: "direct", text: "/stop", wantStop: true},
+		{name: "mentioned group", text: "@_user_1 /stop", group: true, mention: true, wantStop: true},
+		{name: "unmentioned group", text: "/stop", group: true},
+		{name: "arguments", text: "/stop now", wantWork: true},
+		{name: "embedded", text: "please /stop", wantWork: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			r := receiver(t, t.TempDir(), func(context.Context, string) (string, string, error) {
+				return "2", "1", nil
+			})
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			r.active.Store("chat", context.CancelFunc(cancel))
+			event := strings.Replace(string(textEvent("command")), "hello", test.text, 1)
+			if test.group {
+				event = strings.Replace(event, `"p2p"`, `"group"`, 1)
+			}
+			if test.mention {
+				event = strings.Replace(event, `"message_type":"text"`,
+					`"mentions":[{"key":"@_user_1","id":{"open_id":"ou_bot"},"name":"bot"}],"message_type":"text"`, 1)
+			}
+			work, err := receive(r, t.Context(), event)
+			if err != nil || (work != nil) != test.wantWork || (ctx.Err() != nil) != test.wantStop {
+				t.Fatalf("work=%+v, stopped=%v, err=%v", work, ctx.Err(), err)
+			}
+		})
+	}
+}
+
+func TestStopTargetSurvivesWorkerHandoff(t *testing.T) {
+	r := receiver(t, t.TempDir(), noLookup)
+	first := enqueueText(t, r, "chat", "first", `{"text":"one"}`)
+	enqueueText(t, r, "chat", "second", `{"text":"two"}`)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	started, finishFirst := make(chan string, 2), make(chan struct{})
+	nextContext := make(chan context.Context, 1)
+	done := make(chan error, 1)
+	go func() {
+		done <- r.Work(ctx, *first, runTurn(func(ctx context.Context, turn agent.Turn) (string, error) {
+			started <- turn.ID
+			if turn.ID == "first" {
+				<-finishFirst
+				return "", nil
+			}
+			nextContext <- ctx
+			<-ctx.Done()
+			return "", ctx.Err()
+		}))
+	}()
+	<-started
+	stop := r.stopTarget("chat")
+	if stop == nil {
+		t.Fatal("no active stop target")
+	}
+	if fresh, err := r.sessions.MarkCommand("chat", "stop"); err != nil || !fresh {
+		t.Fatalf("command persistence: %v, %v", fresh, err)
+	}
+	close(finishFirst)
+	if id := <-started; id != "second" {
+		t.Fatalf("worker did not advance: %s", id)
+	}
+	next := <-nextContext
+	stop()
+	if next.Err() != nil {
+		t.Fatalf("captured stop canceled the next intake: %v", next.Err())
+	}
+	idle := r.stopTarget("other")
+	other, cancelOther := context.WithCancel(t.Context())
+	defer cancelOther()
+	r.active.Store("other", context.CancelFunc(cancelOther))
+	if idle != nil || other.Err() != nil {
+		t.Fatal("idle command acquired a newly started target")
+	}
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	ready, err := r.sessions.ReadyIntakes()
+	if err != nil || len(ready) != 1 || ready[0].MessageID != "second" {
+		t.Fatalf("handoff lost queued intake: %+v, %v", ready, err)
+	}
+}
+
+func TestStopPersistenceFailureStopsListener(t *testing.T) {
+	r := receiver(t, t.TempDir(), noLookup)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	r.active.Store("chat", context.CancelFunc(cancel))
+	if err := r.sessions.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var failed error
+	d := r.Dispatcher(func(store.Intake) { t.Error("queued stop command") }, func(err error) { failed = err })
+	_, err := d.Do(t.Context(), []byte(strings.Replace(string(textEvent("stop")), "hello", "/stop", 1)))
+	if !errors.Is(err, errPersistIntake) || !errors.Is(failed, errPersistIntake) || ctx.Err() != nil {
+		t.Fatalf("stop was acknowledged or executed without persistence: %v, %v, %v", err, failed, ctx.Err())
+	}
+}
+
+func TestStopCancelsAttachmentPreparation(t *testing.T) {
+	r := receiver(t, t.TempDir(), noLookup)
+	first, err := r.sessions.Enqueue(store.Intake{
+		ChatID: "chat", MessageID: "file", ChatType: "p2p", SenderOpenID: "user",
+		MessageType: "file", RawContent: `{"file_key":"key","file_name":"report.csv"}`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	enqueueText(t, r, "chat", "second", `{"text":"next"}`)
+	preparing := make(chan struct{})
+	r.api.transport = withTenantToken(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path != "/open-apis/im/v1/messages/file/resources/key" {
+			t.Error("unexpected resource request")
+		}
+		close(preparing)
+		<-req.Context().Done()
+		return nil, req.Context().Err()
+	})
+	done := make(chan error, 1)
+	go func() {
+		done <- r.Work(t.Context(), *first, runTurn(func(_ context.Context, turn agent.Turn) (string, error) {
+			if turn.ID != "second" {
+				t.Error("canceled attachment reached the model")
+			}
+			return "", nil
+		}))
+	}()
+	<-preparing
+	stop := strings.Replace(string(textEvent("stop")), "hello", "/stop", 1)
+	if work, err := receive(r, t.Context(), stop); err != nil || work != nil {
+		t.Fatalf("stop during preparation: %+v, %v", work, err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if ready, err := r.sessions.ReadyIntakes(); err != nil || len(ready) != 0 {
+		t.Fatalf("canceled preparation blocked queued intake: %+v, %v", ready, err)
+	}
 }
 
 func TestListenRecoversAndJoinsWorkers(t *testing.T) {

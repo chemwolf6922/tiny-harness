@@ -27,6 +27,7 @@ type Receiver struct {
 	upload    Upload
 	logger    *slog.Logger
 	groups    sync.Map // chat ID -> *group
+	active    sync.Map // chat ID -> context.CancelFunc for the current intake
 }
 
 type group struct {
@@ -110,11 +111,40 @@ func (r *Receiver) receive(ctx context.Context, e *larkim.P2MessageReceiveV1) (*
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if msg.MessageType == "text" {
+		body, err := r.parse(msg.MessageType, msg.RawContent, msg.Mentions)
+		if err != nil {
+			return nil, err
+		}
+		if body.text == "/stop" {
+			stop := r.stopTarget(msg.ChatID)
+			fresh, err := r.sessions.MarkCommand(msg.ChatID, msg.MessageID)
+			if err != nil {
+				return nil, fmt.Errorf("%w: %w", errPersistIntake, err)
+			}
+			if fresh {
+				if stop != nil {
+					stop()
+				}
+				r.logger.InfoContext(ctx, "feishu: stop command", "chat_id", msg.ChatID, "stopped", stop != nil)
+			}
+			return nil, nil
+		}
+	}
 	work, err := r.sessions.Enqueue(msg)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", errPersistIntake, err)
 	}
 	return work, nil
+}
+
+// Capture before syncing the command: a worker handoff during persistence must
+// not redirect this command to a later intake.
+func (r *Receiver) stopTarget(chatID string) context.CancelFunc {
+	if cancel, ok := r.active.Load(chatID); ok {
+		return cancel.(context.CancelFunc)
+	}
+	return nil
 }
 
 func (r *Receiver) isPair(ctx context.Context, chatID string, g *group, received time.Time) bool {
