@@ -17,6 +17,7 @@ import (
 	"testing"
 	"testing/iotest"
 	"testing/synctest"
+	"time"
 
 	"github.com/chemwolf6922/tiny-harness/internal/config"
 	"github.com/chemwolf6922/tiny-harness/internal/tools"
@@ -108,6 +109,7 @@ func TestSendFile(t *testing.T) {
 		{"meeting notes.doc", "\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", "file", "doc"},
 		{"slides.ppt", "\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", "file", "ppt"},
 		{"clip.mp4", "\x00\x00\x00\x0cftypmp42", "file", "stream"},
+		{"clip.xls", "\x00\x00\x00\x0cftypmp42", "file", "stream"},
 		{"audio.opus", "OggS\x00", "file", "stream"},
 		{"table.csv", "a,b\n1,2\n", "file", "stream"},
 		{"not-an-image.png", "PK\x03\x04binary", "file", "stream"},
@@ -365,6 +367,30 @@ func TestSendReadFailure(t *testing.T) {
 	if err == nil || strings.Contains(err.Error(), "private-") || calls != 1 {
 		t.Fatalf("read failure: %v, calls=%d", err, calls)
 	}
+}
+
+func TestDeliveryCallerDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := testClient(t, "feishu", nil)
+		calls := 0
+		c.transport = withTenantToken(func(req *http.Request) (*http.Response, error) {
+			calls++
+			<-req.Context().Done()
+			return nil, req.Context().Err()
+		})
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		err := c.SendFile(ctx, "oc_chat", "file", []byte("data"))
+		cancel()
+		if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "upload failed") || calls != 1 {
+			t.Fatalf("stalled upload: %v, calls=%d", err, calls)
+		}
+		ctx, cancel = context.WithTimeout(t.Context(), time.Second)
+		err = c.SendMessage(ctx, "oc_chat", "hello")
+		cancel()
+		if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "delivery unconfirmed") || calls != 2 {
+			t.Fatalf("stalled send: %v, calls=%d", err, calls)
+		}
+	})
 }
 
 func TestSendValidationAndCancellation(t *testing.T) {

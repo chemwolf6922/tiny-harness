@@ -48,7 +48,7 @@ func (c *Client) SendFile(ctx context.Context, chatID, filename string, data []b
 	}
 
 	name := path.Base(path.Clean(filename))
-	key, err := c.uploadFile(ctx, name, fileType(name, mediaType), src)
+	key, err := c.uploadFile(ctx, name, fileType(name, mediaType, data), src)
 	if err != nil {
 		return fmt.Errorf("file upload failed: %w", err)
 	}
@@ -95,18 +95,18 @@ func (c *Client) uploadFile(ctx context.Context, name, kind string, src io.Reade
 	return *resp.Data.FileKey, nil
 }
 
-func fileType(name, mediaType string) string {
+func fileType(name, mediaType string, data []byte) string {
 	if mediaType == "application/pdf" {
 		return larkim.CreateFileFileTypePdf
 	}
-	// The legacy Office formats share a container. Use their extension to
-	// distinguish them, but never use mp4 or opus with a file message.
-	switch ext := strings.ToLower(path.Ext(name)); ext {
-	case ".doc", ".xls", ".ppt":
-		return ext[1:]
-	default:
-		return larkim.CreateFileFileTypeStream
+	// Only use a legacy Office extension for the shared MS-CFB container.
+	if bytes.HasPrefix(data, []byte("\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")) {
+		switch ext := strings.ToLower(path.Ext(name)); ext {
+		case ".doc", ".xls", ".ppt":
+			return ext[1:]
+		}
 	}
+	return larkim.CreateFileFileTypeStream
 }
 
 // Do not retry or save a send, even when delivery is uncertain.
