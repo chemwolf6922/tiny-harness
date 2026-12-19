@@ -58,7 +58,10 @@ func (r *Receiver) workerTurn(ctx context.Context, msg store.Intake) (agent.Turn
 		return ctx.Err()
 	})
 	if err != nil {
-		return agent.Turn{}, err
+		if ctx.Err() != nil {
+			return agent.Turn{}, ctx.Err()
+		}
+		return agent.Turn{}, fmt.Errorf("%w: replay: %w", agent.ErrPersistence, err)
 	}
 	if turn.ID != "" {
 		return turn, nil

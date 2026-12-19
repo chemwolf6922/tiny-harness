@@ -76,7 +76,10 @@ func (a *Agent) Run(ctx context.Context, turn Turn) (string, error) {
 		return ctx.Err()
 	})
 	if err != nil {
-		return "", err
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		return "", fmt.Errorf("%w: replay: %w", ErrPersistence, err)
 	}
 	if resuming {
 		last := history[len(history)-1]

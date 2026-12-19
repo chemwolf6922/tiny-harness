@@ -230,6 +230,7 @@ func TestProviderFailures(t *testing.T) {
 		{"bad usage", 200, strings.Replace(completed, `"input_tokens":200`, `"input_tokens":"private-count"`, 1), ErrInvalidResponse},
 		{"boolean usage", 200, strings.Replace(completed, `"input_tokens":200`, `"input_tokens":true`, 1), ErrInvalidResponse},
 		{"numeric call ID", 200, `{"status":"completed","usage":{"input_tokens":1,"output_tokens":2},"output":[{"type":"function_call","call_id":12,"name":"shell","arguments":"{}"}]}`, ErrInvalidResponse},
+		{"duplicate call IDs", 200, `{"status":"completed","usage":{"input_tokens":1,"output_tokens":2},"output":[{"type":"function_call","call_id":"same","name":"shell","arguments":"{}"},{"type":"function_call","call_id":"same","name":"shell","arguments":"{}"}]}`, ErrInvalidResponse},
 		{"missing text", 200, strings.Replace(completed, `"text":"hello"`, `"other":"private-text"`, 1), ErrInvalidResponse},
 		{"unknown item", 200, strings.Replace(completed, `"message"`, `"private-type"`, 1), ErrInvalidResponse},
 		{"transport", 0, "", ErrTransport},

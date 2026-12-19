@@ -125,5 +125,9 @@ func (c *OpenAI) decode(ctx context.Context, body *responses.Response, turnID st
 	if partial {
 		return msg, ErrOutputLimit
 	}
+	var round store.ToolRound
+	if err := round.Add(*msg); err != nil {
+		return nil, ErrInvalidResponse
+	}
 	return msg, nil
 }

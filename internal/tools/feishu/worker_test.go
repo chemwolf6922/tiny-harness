@@ -8,6 +8,7 @@ import (
 	"errors"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -166,5 +167,31 @@ func TestWorkerLeavesFailedSaveUnfinished(t *testing.T) {
 	ready, err := r.sessions.ReadyIntakes()
 	if err != nil || len(ready) != 1 || ready[0].MessageID != "first" {
 		t.Fatalf("completed intake despite failed save: %+v, %v", ready, err)
+	}
+}
+
+func TestWorkerReplayFailureIsPersistenceError(t *testing.T) {
+	dir := t.TempDir()
+	r := receiver(t, dir, noLookup)
+	first := enqueueText(t, r, "chat", "first", `{"text":"hello"}`)
+	path := filepath.Join(dir, "sessions", "chat.jsonl")
+	if err := os.Rename(path, path+".saved"); err != nil {
+		t.Fatal(err)
+	}
+	_, replayErr := r.workerTurn(t.Context(), *first)
+	if !errors.Is(replayErr, agent.ErrPersistence) || !errors.Is(replayErr, os.ErrNotExist) {
+		t.Fatalf("lost journal replay failure: %v", replayErr)
+	}
+	if err := os.Rename(path+".saved", path); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Work(t.Context(), *first, runTurn(func(context.Context, agent.Turn) (string, error) {
+		return "", replayErr
+	})); !errors.Is(err, agent.ErrPersistence) {
+		t.Fatalf("completed intake after transient replay failure: %v", err)
+	}
+	ready, err := r.sessions.ReadyIntakes()
+	if err != nil || len(ready) != 1 || ready[0].MessageID != "first" {
+		t.Fatalf("lost unfinished intake: %+v, %v", ready, err)
 	}
 }

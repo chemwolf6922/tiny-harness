@@ -605,3 +605,17 @@ func TestToolResultWriteFailure(t *testing.T) {
 		t.Fatalf("missing warning about possible tool effects: %v", err)
 	}
 }
+
+func TestReplayFailureIsPersistenceError(t *testing.T) {
+	a := openAgent(t, t.TempDir(), sandbox{}, new(outbox), func(context.Context, []byte) (string, error) {
+		t.Fatal("requested a model response without reading the journal")
+		return "", nil
+	})
+	if err := a.sessions.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_, err := a.Run(t.Context(), Turn{ChatID: "chat", ID: "t1", Text: "hello"})
+	if !errors.Is(err, ErrPersistence) || !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("lost journal replay failure: %v", err)
+	}
+}
