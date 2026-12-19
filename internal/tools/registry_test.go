@@ -73,7 +73,7 @@ func registry(t *testing.T, dir string, sandbox Sandbox) *Registry {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { media.Close() })
-	r, err := New(sandbox, stubSender{}, media)
+	r, err := New(config.Search{}, sandbox, stubSender{}, media)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -287,7 +287,7 @@ func TestSessionOperations(t *testing.T) {
 
 func TestModelArgumentBoundary(t *testing.T) {
 	cfg := config.LLM{Endpoint: "https://api.openai.com/v1", Model: "test", APIKey: "fixture", ContextWindow: 4096, MaxOutputTokens: 1024}
-	definitions := Definitions()
+	definitions := Definitions(config.Search{TavilyAPIKey: "fixture"})
 	if _, err := llm.NewOpenAI(cfg, "", definitions, nil, slog.New(slog.DiscardHandler)); err != nil {
 		t.Fatal(err)
 	}

@@ -7,22 +7,26 @@ import (
 	"context"
 	"encoding/json/v2"
 	"errors"
+	"net/http"
 	"sync"
 
+	"github.com/chemwolf6922/tiny-harness/internal/config"
 	"github.com/chemwolf6922/tiny-harness/internal/store"
 )
 
 type Registry struct {
-	sandbox Sandbox
-	sender  Sender
-	media   *store.Store
+	sandbox   Sandbox
+	sender    Sender
+	media     *store.Store
+	search    config.Search
+	transport http.RoundTripper
 }
 
-func New(sandbox Sandbox, sender Sender, media *store.Store) (*Registry, error) {
+func New(search config.Search, sandbox Sandbox, sender Sender, media *store.Store) (*Registry, error) {
 	if sandbox == nil || sender == nil || media == nil {
 		return nil, errors.New("tools: sandbox, sender and media store are required")
 	}
-	return &Registry{sandbox: sandbox, sender: sender, media: media}, nil
+	return &Registry{sandbox: sandbox, sender: sender, media: media, search: search, transport: http.DefaultTransport}, nil
 }
 
 type result struct {

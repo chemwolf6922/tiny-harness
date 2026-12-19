@@ -10,6 +10,7 @@ import (
 	"io"
 	"strings"
 
+	"github.com/chemwolf6922/tiny-harness/internal/config"
 	"github.com/chemwolf6922/tiny-harness/internal/llm"
 	"github.com/chemwolf6922/tiny-harness/internal/protocol"
 	"github.com/chemwolf6922/tiny-harness/internal/sandboxclient"
@@ -40,8 +41,8 @@ const (
 )
 
 // Definitions returns a fresh, deterministic set of model-visible functions.
-func Definitions() []llm.Tool {
-	return []llm.Tool{
+func Definitions(search config.Search) []llm.Tool {
+	definitions := []llm.Tool{
 		{
 			Name: sendFile, Description: "Send a workspace file to the current chat. PNG, JPEG, WebP and GIF images appear inline.",
 			Parameters: []byte(`{
@@ -104,6 +105,10 @@ func Definitions() []llm.Tool {
 			}`),
 		},
 	}
+	if search.TavilyAPIKey != "" {
+		definitions = append(definitions, searchDefinition())
+	}
+	return definitions
 }
 
 func decode(args string, dst any) bool {
@@ -118,6 +123,15 @@ func invalidArguments() result {
 // policy belong to the harness, never to the model's argument object.
 func (r *Registry) prepare(ctx context.Context, chatID string, call store.ToolCall) (group string, run func() result) {
 	switch call.Name {
+	case webSearch:
+		if r.search.TavilyAPIKey == "" {
+			return "", func() result { return failure("web search is disabled") }
+		}
+		var args searchArguments
+		if !decode(call.Arguments, &args) || strings.TrimSpace(args.Query) == "" {
+			return "", invalidArguments
+		}
+		return "", func() result { return r.webSearch(ctx, args) }
 	case sendFile:
 		var args struct {
 			Path    string  `json:"path"`

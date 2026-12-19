@@ -100,7 +100,7 @@ func openAgent(t *testing.T, dir string, sb sandbox, sender tools.Sender, p prov
 	old := http.DefaultTransport
 	http.DefaultTransport = p
 	defer func() { http.DefaultTransport = old }()
-	a, err := New(cfg, s, sb, sender, slog.New(slog.NewJSONHandler(&logs, nil)))
+	a, err := New(config.Config{LLM: cfg}, s, sb, sender, slog.New(slog.NewJSONHandler(&logs, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -247,6 +247,80 @@ func TestChatDeliveryAcrossRestart(t *testing.T) {
 	want := []string{"private-chat:Checking", "private-chat:chart.jpg:private-bytes", "private-chat:**Chart**", "private-chat:All set"}
 	if !slices.Equal(sender.sent, want) {
 		t.Fatalf("delivery order or count changed: %v", sender.sent)
+	}
+}
+
+type agentHTTP func(*http.Request) (*http.Response, error)
+
+func (f agentHTTP) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestWebSearchToolLoop(t *testing.T) {
+	sessions, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sessions.Close()
+	modelCalls, searchCalls := 0, 0
+	transport := agentHTTP(func(req *http.Request) (*http.Response, error) {
+		defer req.Body.Close()
+		wire, err := io.ReadAll(req.Body)
+		if err != nil {
+			return nil, err
+		}
+		var body string
+		switch req.URL.Host {
+		case "api.tavily.com":
+			searchCalls++
+			if req.Header.Get("Authorization") != "Bearer private-search-key" || string(wire) != `{"query":"Go release"}` {
+				t.Error("search received the wrong credentials or arguments")
+			}
+			body = `{"query":"Go release","results":[{"title":"Go","url":"https://go.dev/dl/","content":"Release notes","score":0.9}]}`
+		case "api.openai.com":
+			modelCalls++
+			if req.Header.Get("Authorization") != "Bearer private-model-key" ||
+				bytes.Contains(wire, []byte("private-search-key")) || bytes.Contains(wire, []byte("private-chat")) {
+				t.Error("model credential isolation failed")
+			}
+			if !bytes.Contains(wire, []byte(`"name":"web_search"`)) {
+				t.Error("configured search was not advertised")
+			}
+			if modelCalls == 1 {
+				body = `{"status":"completed","usage":{"input_tokens":900,"output_tokens":30},"output":[
+					{"type":"function_call","call_id":"lookup","name":"web_search","arguments":"{\"query\":\"Go release\"}"}]}`
+			} else {
+				if !bytes.Contains(wire, []byte("https://go.dev/dl/")) || !bytes.Contains(wire, []byte("Release notes")) {
+					t.Error("search sources did not reach the model")
+				}
+				body = finished
+			}
+		default:
+			t.Fatalf("unexpected external endpoint: %s", req.URL.Host)
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	old := http.DefaultTransport
+	http.DefaultTransport = transport
+	a, err := New(config.Config{
+		LLM: config.LLM{
+			Endpoint: "https://api.openai.com/v1", APIKey: "private-model-key", Model: "model",
+			ContextWindow: 4096, MaxOutputTokens: 1024,
+		},
+		Search: config.Search{TavilyAPIKey: "private-search-key"},
+	}, sessions, sandbox{}, new(outbox), slog.New(slog.DiscardHandler))
+	http.DefaultTransport = old
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := a.Run(t.Context(), Turn{ChatID: "private-chat", ID: "first", Text: "Find the Go release"})
+	if err != nil || got != "done" || modelCalls != 2 || searchCalls != 1 {
+		t.Fatalf("search loop: %q, %v, model=%d search=%d", got, err, modelCalls, searchCalls)
+	}
+	messages := history(t, a, "private-chat")
+	if len(messages) != 4 || len(messages[2].ToolResults) != 1 ||
+		!strings.Contains(messages[2].ToolResults[0].Output, "https://go.dev/dl/") {
+		t.Fatal("search result was not journaled")
 	}
 }
 

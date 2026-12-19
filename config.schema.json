@@ -53,7 +53,7 @@
         "tavily_api_key": {
           "anyOf": [{ "const": "" }, { "$ref": "#/$defs/secret" }],
           "default": "",
-          "description": "Omit or leave empty to disable web search."
+          "description": "Enables the agent's Tavily web_search tool. Omit or leave empty to disable it. The key stays in the harness; searches are sent once with no automatic retries."
         }
       }
     },
