@@ -30,6 +30,168 @@ func openStore(t *testing.T, dir string) *Store {
 	return s
 }
 
+func TestCheckpointsPreserveJournalAndIntakeAcrossRestart(t *testing.T) {
+	dir := t.TempDir()
+	s := openStore(t, dir)
+	for _, msg := range []Message{
+		{TurnID: "old", Role: "user", Text: "original"},
+		{TurnID: "old", Role: "assistant", Model: "model", Text: "finished"},
+	} {
+		if _, err := s.Append("chat", msg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cp := Checkpoint{ThroughSeq: 2, Summary: "first summary", Model: "model",
+		Usage: []byte(`{"input_tokens":100,"output_tokens":10}`)}
+	if err := s.Compact("chat", cp); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Compact("chat", cp); err == nil {
+		t.Fatal("accepted duplicate checkpoint")
+	}
+	work := Intake{ChatID: "chat", MessageID: "next", ChatType: "p2p", SenderOpenID: "sender",
+		MessageType: "text", RawContent: `{"text":"continue"}`}
+	if _, err := s.Enqueue(work); err != nil {
+		t.Fatal(err)
+	}
+	for _, msg := range []Message{
+		{TurnID: "next", Role: "user", Text: "continue"},
+		{TurnID: "next", Role: "assistant", Model: "model",
+			Usage:     []byte(`{"input_tokens":1000,"output_tokens":100}`),
+			ToolCalls: []ToolCall{{CallID: "a", Name: "shell"}, {CallID: "b", Name: "shell"}}},
+		{TurnID: "next", Role: "tool", ToolResults: []ToolResult{{CallID: "a", Output: "one"}}},
+	} {
+		if _, err := s.Append("chat", msg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = openStore(t, dir)
+	active, err := s.History(t.Context(), "chat")
+	if err != nil || len(active.Active) != 5 || active.Active[0].Text != "Conversation checkpoint:\nfirst summary" ||
+		active.Active[4].ToolResults[0].CallID != "b" || active.Active[2].Unanchored ||
+		string(active.Active[2].Usage) != `{"input_tokens":1000,"output_tokens":100}` {
+		t.Fatalf("checkpoint or interrupted round lost: %+v, %v", active, err)
+	}
+	ready, err := s.ReadyIntakes()
+	if err != nil || len(ready) != 1 || ready[0].MessageID != "next" {
+		t.Fatalf("intake lost: %+v, %v", ready, err)
+	}
+	finalSeq, err := s.Append("chat", Message{TurnID: "next", Role: "assistant", Model: "model", Text: "done"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp.ThroughSeq, cp.Summary = finalSeq, "second summary"
+	if err := s.Compact("chat", cp); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = openStore(t, dir)
+	active, err = s.History(t.Context(), "chat")
+	if err != nil || len(active.Active) != 1 || active.Active[0].Text != "Conversation checkpoint:\nsecond summary" ||
+		len(active.Usage) != 3 {
+		t.Fatalf("latest checkpoint: %+v, %v", active, err)
+	}
+	var original []string
+	if err := s.Replay("chat", func(rec Record) error {
+		original = append(original, rec.Text)
+		return nil
+	}); err != nil || len(original) != 7 || original[0] != "original" {
+		t.Fatalf("audit replay changed: %v, %v", original, err)
+	}
+	other, err := s.History(t.Context(), "other")
+	if err != nil || len(other.Active) != 0 {
+		t.Fatalf("cross-chat checkpoint: %+v, %v", other, err)
+	}
+}
+
+func TestCheckpointRecoveryRejectsInvalidBoundaryAndTrimsTornTail(t *testing.T) {
+	for _, torn := range []bool{false, true} {
+		dir := t.TempDir()
+		s := openStore(t, dir)
+		for _, msg := range []Message{
+			{Role: "user", TurnID: "turn", Text: "original"},
+			{Role: "assistant", TurnID: "turn", Model: "model", Text: "done"},
+		} {
+			if _, err := s.Append("chat", msg); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dir, "sessions", "chat.jsonl")
+		file, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		line := `{"type":"compaction","seq":3,"ts":1,"through_seq":1,"summary_text":"invalid","model":"model","usage":{}}`
+		if !torn {
+			line += "\n"
+		}
+		if _, err := file.WriteString(line); err != nil {
+			t.Fatal(err)
+		}
+		if err := file.Close(); err != nil {
+			t.Fatal(err)
+		}
+		recovered, err := Open(dir)
+		if !torn {
+			if err == nil {
+				recovered.Close()
+				t.Fatal("accepted checkpoint that covered a user message")
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := recovered.History(t.Context(), "chat")
+		if err != nil || len(got.Active) != 2 || got.Active[0].Text != "original" {
+			t.Fatalf("torn checkpoint changed history: %+v, %v", got, err)
+		}
+		if err := recovered.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestRejectInvalidCheckpointBoundaries(t *testing.T) {
+	s := openStore(t, t.TempDir())
+	cp := Checkpoint{ThroughSeq: 1, Summary: "summary", Model: "model", Usage: []byte(`{}`)}
+	if err := s.Compact("chat", cp); err == nil {
+		t.Fatal("accepted checkpoint without completed history")
+	}
+	for _, msg := range []Message{
+		{Role: "user", TurnID: "t1", Text: "input"},
+		{Role: "assistant", TurnID: "t1", Model: "model", Text: "done"},
+		{Role: "user", TurnID: "t2", Text: "next"},
+		{Role: "assistant", TurnID: "t2", Model: "model", ToolCalls: []ToolCall{{CallID: "call", Name: "shell"}}},
+	} {
+		if _, err := s.Append("chat", msg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cp.ThroughSeq = 2
+	if err := s.Compact("chat", cp); err == nil {
+		t.Fatal("checkpoint split an open tool round")
+	}
+	if _, err := s.Append("chat", Message{Role: "tool", TurnID: "t2", ToolResults: []ToolResult{{CallID: "call", Output: "ok"}}}); err != nil {
+		t.Fatal(err)
+	}
+	cp.ThroughSeq = 3
+	if err := s.Compact("chat", cp); err == nil {
+		t.Fatal("checkpoint covered unfinished turn")
+	}
+	cp.ThroughSeq = 2
+	if err := s.Compact("chat", cp); err != nil {
+		t.Fatal(err)
+	}
+}
 func TestOpenRequiresWritableDirectories(t *testing.T) {
 	dir := t.TempDir()
 	if _, err := Open(filepath.Join(dir, "missing")); err == nil {

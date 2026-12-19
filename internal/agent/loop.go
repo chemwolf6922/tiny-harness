@@ -22,7 +22,7 @@ type Agent struct {
 	sessions *store.Store
 	client   llm.Client
 	tools    *tools.Registry
-	status   func([]store.Message) (string, error)
+	status   func([]store.Message, []store.Message) (string, error)
 
 	active sync.Map // chat ID -> context.CancelFunc
 }
@@ -46,7 +46,7 @@ func New(cfg config.Config, sessions *store.Store, sandbox tools.Sandbox, sender
 	if err != nil {
 		return nil, err
 	}
-	return &Agent{sessions: sessions, client: client, tools: registry, status: client.Status}, nil
+	return &Agent{sessions: sessions, client: client, tools: registry, status: client.StatusHistory}, nil
 }
 
 // Status reads only saved messages; it never calls the model or replays tools.
@@ -54,18 +54,17 @@ func (a *Agent) Status(ctx context.Context, chatID string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	var history []store.Message
-	err := a.sessions.Replay(chatID, func(rec store.Record) error {
-		history = append(history, rec.Message)
-		return ctx.Err()
-	})
+	history, err := a.sessions.History(ctx, chatID)
 	if err != nil {
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
 		return "", fmt.Errorf("%w: status replay: %w", store.ErrPersistence, err)
 	}
-	text, err := a.status(history)
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	text, err := a.status(history.Usage, messages(history.Active))
 	if err != nil {
 		return "", err
 	}
@@ -89,20 +88,20 @@ func (a *Agent) Run(ctx context.Context, turn Turn) (string, error) {
 	}
 	defer a.active.Delete(turn.ChatID)
 
-	var history []store.Message
-	resuming := false
-	err := a.sessions.Replay(turn.ChatID, func(rec store.Record) error {
-		history = append(history, rec.Message)
-		if rec.TurnID == turn.ID && rec.Role == "user" {
-			resuming = true
-		}
-		return ctx.Err()
-	})
+	saved, err := a.sessions.History(ctx, turn.ChatID)
 	if err != nil {
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
 		return "", fmt.Errorf("%w: replay: %w", store.ErrPersistence, err)
+	}
+	records := saved.Active
+	history := messages(records)
+	resuming := false
+	for _, rec := range records {
+		if rec.TurnID == turn.ID && rec.Role == "user" {
+			resuming = true
+		}
 	}
 	if resuming {
 		last := history[len(history)-1]
@@ -115,9 +114,7 @@ func (a *Agent) Run(ctx context.Context, turn Turn) (string, error) {
 	} else {
 		history = append(history, store.Message{Role: "user", TurnID: turn.ID, Text: turn.Text, MediaRefs: turn.MediaRefs})
 	}
-	// TODO(M5): Handle local and provider context overflow with compaction so
-	// an oversized user message or tool result cannot block later turns on replay.
-	req, err := a.client.Prepare(turn.ChatID, history)
+	req, err := a.prepare(ctx, turn.ChatID, &history, &records)
 	if err != nil {
 		return "", err
 	}
@@ -125,9 +122,13 @@ func (a *Agent) Run(ctx context.Context, turn Turn) (string, error) {
 		return "", err
 	}
 	if !resuming {
-		if _, err := a.sessions.Append(turn.ChatID, history[len(history)-1]); err != nil {
+		msg := history[len(history)-1]
+		seq, err := a.sessions.Append(turn.ChatID, msg)
+		if err != nil {
 			return "", fmt.Errorf("%w: %w", store.ErrPersistence, err)
 		}
+		records = append(records, store.Record{Message: msg})
+		records[len(records)-1].Seq = seq
 	}
 
 	for {
@@ -138,23 +139,29 @@ func (a *Agent) Run(ctx context.Context, turn Turn) (string, error) {
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
-		if _, saveErr := a.sessions.Append(turn.ChatID, *step); saveErr != nil {
+		seq, saveErr := a.sessions.Append(turn.ChatID, *step)
+		if saveErr != nil {
 			return "", fmt.Errorf("%w: %w", store.ErrPersistence, saveErr)
 		}
+		records = append(records, store.Record{Message: *step})
+		records[len(records)-1].Seq = seq
 		if err != nil || len(step.ToolCalls) == 0 {
 			return step.Text, err
 		}
 
 		// Commit the whole reply even on cancellation so no call is left open.
 		reply, runErr := a.tools.Run(ctx, turn.ChatID, *step)
-		if _, err := a.sessions.Append(turn.ChatID, reply); err != nil {
+		seq, err = a.sessions.Append(turn.ChatID, reply)
+		if err != nil {
 			return "", fmt.Errorf("%w: tools may have run but saving their results failed: %w", store.ErrPersistence, err)
 		}
 		if runErr != nil {
 			return "", runErr
 		}
 		history = append(history, *step, reply)
-		req, err = a.client.Prepare(turn.ChatID, history)
+		records = append(records, store.Record{Message: reply})
+		records[len(records)-1].Seq = seq
+		req, err = a.prepare(ctx, turn.ChatID, &history, &records)
 		if err != nil {
 			return "", err
 		}

@@ -14,7 +14,11 @@ import (
 // Status uses the same estimate as request admission without reading media or
 // requiring a completed tool round.
 func (c *OpenAI) Status(messages []store.Message) (string, error) {
-	estimate, err := c.estimate(messages)
+	return c.StatusHistory(messages, messages)
+}
+
+func (c *OpenAI) StatusHistory(messages, active []store.Message) (string, error) {
+	estimate, err := c.estimate(active)
 	if err != nil {
 		return "", err
 	}
@@ -40,6 +44,6 @@ func (c *OpenAI) Status(messages []store.Message) (string, error) {
 	if input != 0 {
 		rate = fmt.Sprintf("%.2f%%", 100*float64(cached)/float64(input))
 	}
-	return fmt.Sprintf("Provider: %s\nModel: %s\nEstimated prompt tokens: %d\nContext window: %d\nMax output tokens: %d\nCached / input tokens: %d / %d\nPrompt cache hit rate: %s\nCompaction: not implemented",
+	return fmt.Sprintf("Provider: %s\nModel: %s\nEstimated prompt tokens: %d\nContext window: %d\nMax output tokens: %d\nCached / input tokens: %d / %d\nPrompt cache hit rate: %s\nCompaction: automatic at completed-turn boundaries",
 		provider, c.cfg.Model, estimate, c.cfg.ContextWindow, c.cfg.MaxOutputTokens, cached, input, rate), nil
 }
