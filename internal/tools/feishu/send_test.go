@@ -150,7 +150,11 @@ func TestSendFile(t *testing.T) {
 				}
 				return response(200, strings.NewReader(`{"code":0,"data":{"message_id":"om_sent"}}`)), nil
 			})
-			err := c.SendFile(t.Context(), "oc_chat", "/workspace/shared/"+test.name, []byte(test.data))
+			filename := "/workspace/shared/" + test.name
+			if test.name == "results.XLS" {
+				filename += "/."
+			}
+			err := c.SendFile(t.Context(), "oc_chat", filename, []byte(test.data))
 			if err != nil || calls != 2 {
 				t.Fatalf("attachment: %v, calls=%d", err, calls)
 			}
@@ -188,8 +192,41 @@ func TestUploadStopsWithoutSending(t *testing.T) {
 				return response(test.status, strings.NewReader(test.body)), nil
 			})
 			err := c.SendFile(t.Context(), "oc_chat", "file", data)
-			if err == nil || !strings.Contains(err.Error(), test.want) || strings.Contains(err.Error(), "private-") || calls != 1 {
+			if err == nil || !strings.Contains(err.Error(), "upload failed") || !strings.Contains(err.Error(), test.want) ||
+				strings.Contains(err.Error(), "private-") || calls != 1 {
 				t.Fatalf("upload failure: %v, calls=%d", err, calls)
+			}
+		})
+	}
+}
+
+func TestFileDeliveryAfterUpload(t *testing.T) {
+	for _, test := range []struct {
+		name, body, want string
+		status           int
+	}{
+		{"lost response", "", "delivery unconfirmed", 0},
+		{"server error", "private-body", "delivery unconfirmed", 503},
+		{"missing ID", `{"code":0,"data":{}}`, "delivery unconfirmed", 200},
+		{"HTTP rejection", `{"code":230055,"msg":"private-body"}`, "message rejected", 400},
+		{"API rejection", `{"code":230055,"msg":"private-body"}`, "message rejected", 200},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			c := testClient(t, "feishu", nil)
+			calls := 0
+			c.transport = withTenantToken(func(req *http.Request) (*http.Response, error) {
+				calls++
+				if req.URL.Path == "/open-apis/im/v1/files" {
+					return response(200, strings.NewReader(`{"code":0,"data":{"file_key":"private-key"}}`)), nil
+				}
+				if test.status == 0 {
+					return nil, errors.New("private-transport")
+				}
+				return response(test.status, strings.NewReader(test.body)), nil
+			})
+			err := c.SendFile(t.Context(), "oc_chat", "file", []byte("data"))
+			if err == nil || !strings.Contains(err.Error(), test.want) || strings.Contains(err.Error(), "private-") || calls != 2 {
+				t.Fatalf("delivery after upload: %v, calls=%d", err, calls)
 			}
 		})
 	}

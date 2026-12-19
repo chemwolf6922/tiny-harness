@@ -136,7 +136,7 @@ func (r *Registry) prepare(ctx context.Context, chatID string, call store.ToolCa
 			}
 			if args.Caption != nil {
 				if err := r.sender.SendMessage(ctx, chatID, *args.Caption); err != nil {
-					return failure("file sent; caption failed: " + err.Error())
+					return failure("file sent; caption: " + err.Error())
 				}
 			}
 			return result{output: `{"sent":true}`}

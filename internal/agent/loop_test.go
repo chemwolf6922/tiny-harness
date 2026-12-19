@@ -59,15 +59,21 @@ func (s sandbox) Download(_ context.Context, chat, path string, dst io.Writer) (
 	return io.Copy(dst, bytes.NewReader(s.photo))
 }
 
-type outbox []string
+type outbox struct {
+	sent         []string
+	afterMessage func() error
+}
 
 func (o *outbox) SendMessage(_ context.Context, chatID, text string) error {
-	*o = append(*o, chatID+":"+text)
+	o.sent = append(o.sent, chatID+":"+text)
+	if o.afterMessage != nil {
+		return o.afterMessage()
+	}
 	return nil
 }
 
 func (o *outbox) SendFile(_ context.Context, chatID, name string, data []byte) error {
-	*o = append(*o, chatID+":"+name+":"+string(data))
+	o.sent = append(o.sent, chatID+":"+name+":"+string(data))
 	return nil
 }
 
@@ -204,7 +210,7 @@ func TestToolLoopAcrossRestart(t *testing.T) {
 
 func TestChatDeliveryAcrossRestart(t *testing.T) {
 	dir := t.TempDir()
-	var sent outbox
+	var sender outbox
 	requests := 0
 	provider := func(_ context.Context, data []byte) (string, error) {
 		requests++
@@ -225,7 +231,7 @@ func TestChatDeliveryAcrossRestart(t *testing.T) {
 		return finished, nil
 	}
 	for _, id := range []string{"first", "after-restart"} {
-		a := openAgent(t, dir, sandbox{photo: []byte("private-bytes")}, &sent, provider)
+		a := openAgent(t, dir, sandbox{photo: []byte("private-bytes")}, &sender, provider)
 		if _, err := a.Run(t.Context(), Turn{ChatID: "private-chat", ID: id, Text: "report"}); err != nil {
 			t.Fatal(err)
 		}
@@ -239,8 +245,35 @@ func TestChatDeliveryAcrossRestart(t *testing.T) {
 		}
 	}
 	want := []string{"private-chat:Checking", "private-chat:chart.jpg:private-bytes", "private-chat:**Chart**", "private-chat:All set"}
-	if !slices.Equal(sent, want) {
-		t.Fatalf("delivery order or count changed: %v", sent)
+	if !slices.Equal(sender.sent, want) {
+		t.Fatalf("delivery order or count changed: %v", sender.sent)
+	}
+}
+
+func TestDeliveryBeforeResultPersistence(t *testing.T) {
+	dir := t.TempDir()
+	var sender outbox
+	a := openAgent(t, dir, sandbox{}, &sender, func(context.Context, []byte) (string, error) {
+		return `{"status":"completed","usage":{"input_tokens":900,"output_tokens":20},"output":[
+			{"type":"function_call","call_id":"reply","name":"send_message","arguments":"{\"text\":\"Hello\"}"}]}`, nil
+	})
+	sender.afterMessage = a.sessions.Close
+	if _, err := a.Run(t.Context(), Turn{ChatID: "chat", ID: "first", Text: "hi"}); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("expected result write to fail: %v", err)
+	}
+
+	sender.afterMessage = nil
+	a = openAgent(t, dir, sandbox{}, &sender, func(_ context.Context, wire []byte) (string, error) {
+		if !bytes.Contains(wire, []byte(`"call_id":"reply"`)) || !bytes.Contains(wire, []byte("tool execution interrupted")) {
+			t.Error("missing interrupted delivery in replay")
+		}
+		return finished, nil
+	})
+	if _, err := a.Run(t.Context(), Turn{ChatID: "chat", ID: "next", Text: "continue"}); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(sender.sent, []string{"chat:Hello"}) {
+		t.Fatalf("expected exactly one delivery: %v", sender.sent)
 	}
 }
 

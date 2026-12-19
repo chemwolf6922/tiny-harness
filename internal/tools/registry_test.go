@@ -404,7 +404,7 @@ func TestFileAndCaptionFailures(t *testing.T) {
 			if text != "second" {
 				t.Errorf("sent caption for a failed file: %s", text)
 			}
-			return errors.New("caption rejected")
+			return errors.New("message delivery unconfirmed")
 		},
 	}
 	reply, err := r.Run(t.Context(), "chat", step(
@@ -413,7 +413,7 @@ func TestFileAndCaptionFailures(t *testing.T) {
 	))
 	if err != nil || files != 2 || captions != 1 || len(reply.ToolResults) != 2 ||
 		!strings.Contains(reply.ToolResults[0].Output, "file rejected") ||
-		!strings.Contains(reply.ToolResults[1].Output, "file sent; caption failed: caption rejected") {
+		!strings.Contains(reply.ToolResults[1].Output, "file sent; caption: message delivery unconfirmed") {
 		t.Fatalf("ambiguous file delivery: %+v, %v, files=%d captions=%d", reply, err, files, captions)
 	}
 }
