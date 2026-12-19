@@ -8,6 +8,7 @@ import (
 	"errors"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -147,5 +148,50 @@ func TestWorkerUsesFrozenTurnAndReportsFinishFailure(t *testing.T) {
 	ready, err := r.sessions.ReadyIntakes()
 	if err != nil || len(ready) != 1 {
 		t.Fatalf("finish failure discarded intake: %+v, %v", ready, err)
+	}
+}
+
+func TestWorkerLeavesFailedSaveUnfinished(t *testing.T) {
+	r := receiver(t, t.TempDir(), noLookup)
+	first := enqueueText(t, r, "chat", "first", `{"text":"hello"}`)
+	enqueueText(t, r, "chat", "second", `{"text":"later"}`)
+	saveErr := errors.New("journal open failed")
+	calls := 0
+	err := r.Work(t.Context(), *first, runTurn(func(context.Context, agent.Turn) (string, error) {
+		calls++
+		return "", errors.Join(store.ErrPersistence, saveErr)
+	}))
+	if !errors.Is(err, saveErr) || calls != 1 {
+		t.Fatalf("did not stop at the save failure: %d calls, %v", calls, err)
+	}
+	ready, err := r.sessions.ReadyIntakes()
+	if err != nil || len(ready) != 1 || ready[0].MessageID != "first" {
+		t.Fatalf("completed intake despite failed save: %+v, %v", ready, err)
+	}
+}
+
+func TestWorkerReplayFailureIsPersistenceError(t *testing.T) {
+	dir := t.TempDir()
+	r := receiver(t, dir, noLookup)
+	first := enqueueText(t, r, "chat", "first", `{"text":"hello"}`)
+	path := filepath.Join(dir, "sessions", "chat.jsonl")
+	if err := os.Rename(path, path+".saved"); err != nil {
+		t.Fatal(err)
+	}
+	_, replayErr := r.workerTurn(t.Context(), *first)
+	if !errors.Is(replayErr, store.ErrPersistence) || !errors.Is(replayErr, os.ErrNotExist) {
+		t.Fatalf("lost journal replay failure: %v", replayErr)
+	}
+	if err := os.Rename(path+".saved", path); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Work(t.Context(), *first, runTurn(func(context.Context, agent.Turn) (string, error) {
+		return "", replayErr
+	})); !errors.Is(err, store.ErrPersistence) {
+		t.Fatalf("completed intake after transient replay failure: %v", err)
+	}
+	ready, err := r.sessions.ReadyIntakes()
+	if err != nil || len(ready) != 1 || ready[0].MessageID != "first" {
+		t.Fatalf("lost unfinished intake: %+v, %v", ready, err)
 	}
 }

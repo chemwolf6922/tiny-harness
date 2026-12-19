@@ -15,6 +15,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -587,7 +588,7 @@ func TestTurnPersistenceBarriers(t *testing.T) {
 			t.Fatal("accepted unusable input")
 		}
 	}
-	if _, err := a.Run(t.Context(), Turn{ChatID: "chat", ID: "t1", Text: "run"}); !errors.Is(err, os.ErrClosed) {
+	if _, err := a.Run(t.Context(), Turn{ChatID: "chat", ID: "t1", Text: "run"}); !errors.Is(err, os.ErrClosed) || !errors.Is(err, store.ErrPersistence) {
 		t.Fatalf("should not run a command without a durable assistant step: %v", err)
 	}
 }
@@ -601,7 +602,60 @@ func TestToolResultWriteFailure(t *testing.T) {
 		return command, nil
 	})
 	_, err := a.Run(t.Context(), Turn{ChatID: "chat", ID: "t1", Text: "run"})
-	if !errors.Is(err, os.ErrClosed) || !strings.Contains(err.Error(), "tools may have run") {
+	if !errors.Is(err, os.ErrClosed) || !errors.Is(err, store.ErrPersistence) || !strings.Contains(err.Error(), "tools may have run") {
 		t.Fatalf("missing warning about possible tool effects: %v", err)
+	}
+}
+
+func TestReplayFailureIsPersistenceError(t *testing.T) {
+	a := openAgent(t, t.TempDir(), sandbox{}, new(outbox), func(context.Context, []byte) (string, error) {
+		t.Fatal("requested a model response without reading the journal")
+		return "", nil
+	})
+	if err := a.sessions.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_, err := a.Run(t.Context(), Turn{ChatID: "chat", ID: "t1", Text: "hello"})
+	if !errors.Is(err, store.ErrPersistence) || !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("lost journal replay failure: %v", err)
+	}
+}
+
+func TestFrozenImageReadFailureIsPersistenceError(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		afterTools bool
+		requests   int
+	}{{"before model", false, 0}, {"after tools", true, 1}} {
+		t.Run(test.name, func(t *testing.T) {
+			dir := t.TempDir()
+			var source bytes.Buffer
+			if err := jpeg.Encode(&source, image.NewGray(image.Rect(0, 0, 2, 2)), nil); err != nil {
+				t.Fatal(err)
+			}
+			var path string
+			sb := sandbox{exec: func(context.Context, protocol.ExecRequest) (*protocol.ExecResponse, error) {
+				return &protocol.ExecResponse{ExitCode: new(int)}, os.Remove(path)
+			}}
+			requests := 0
+			a := openAgent(t, dir, sb, new(outbox), func(context.Context, []byte) (string, error) {
+				requests++
+				return command, nil
+			})
+			frozen, err := a.sessions.FreezeImage(t.Context(), source.Bytes())
+			if err != nil {
+				t.Fatal(err)
+			}
+			path = filepath.Join(dir, "media", frozen.Ref)
+			if !test.afterTools {
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, err = a.Run(t.Context(), Turn{ChatID: "chat", ID: "t1", Text: "hello", MediaRefs: []string{frozen.Ref}})
+			if !errors.Is(err, store.ErrPersistence) || requests != test.requests {
+				t.Fatalf("media read failure: %d requests, %v", requests, err)
+			}
+		})
 	}
 }

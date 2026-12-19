@@ -5,10 +5,14 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY cmd/harness/*.go ./cmd/harness/
 COPY internal/config/*.go ./internal/config/
+COPY internal/agent/*.go ./internal/agent/
+COPY internal/llm/*.go ./internal/llm/
 COPY internal/protocol/*.go ./internal/protocol/
 COPY internal/sandboxclient/*.go ./internal/sandboxclient/
 COPY internal/store/*.go ./internal/store/
 COPY internal/strictjson/*.go ./internal/strictjson/
+COPY internal/tools/*.go ./internal/tools/
+COPY internal/tools/feishu/*.go ./internal/tools/feishu/
 RUN --network=none CGO_ENABLED=0 go build -trimpath -o /out/harness ./cmd/harness
 
 FROM debian:bookworm-slim

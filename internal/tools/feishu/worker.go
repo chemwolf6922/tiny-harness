@@ -35,6 +35,9 @@ func (r *Receiver) Work(ctx context.Context, first store.Intake, runner Runner) 
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		if errors.Is(err, store.ErrPersistence) {
+			return err
+		}
 		if err != nil {
 			r.logger.ErrorContext(ctx, "feishu: turn failed", "chat_id", msg.ChatID, "message_id", msg.MessageID, "error", err)
 		}
@@ -55,7 +58,10 @@ func (r *Receiver) workerTurn(ctx context.Context, msg store.Intake) (agent.Turn
 		return ctx.Err()
 	})
 	if err != nil {
-		return agent.Turn{}, err
+		if ctx.Err() != nil {
+			return agent.Turn{}, ctx.Err()
+		}
+		return agent.Turn{}, fmt.Errorf("%w: replay: %w", store.ErrPersistence, err)
 	}
 	if turn.ID != "" {
 		return turn, nil

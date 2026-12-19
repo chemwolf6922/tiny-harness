@@ -6,6 +6,7 @@ package feishu
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strconv"
 	"sync"
@@ -43,17 +44,23 @@ func NewReceiver(sessions *store.Store, botOpenID string, api *Client, upload Up
 
 // Dispatcher is for the SDK's trusted WebSocket connection. start schedules
 // a chat worker after durable intake; it must not run the turn inline.
-func (r *Receiver) Dispatcher(start func(store.Intake)) *dispatcher.EventDispatcher {
+// fail stops the listener on persistence failure, not on malformed events.
+func (r *Receiver) Dispatcher(start func(store.Intake), fail func(error)) *dispatcher.EventDispatcher {
 	d := dispatcher.NewEventDispatcher("", "")
 	d.InitConfig(larkevent.WithLogger(sdkLogger{r.logger}))
 	return d.OnP2MessageReceiveV1(func(ctx context.Context, event *larkim.P2MessageReceiveV1) error {
 		work, err := r.receive(ctx, event)
+		if errors.Is(err, errPersistIntake) {
+			fail(err)
+		}
 		if work != nil {
 			start(*work)
 		}
 		return err
 	})
 }
+
+var errPersistIntake = errors.New("feishu: cannot persist intake")
 
 func (r *Receiver) receive(ctx context.Context, e *larkim.P2MessageReceiveV1) (*store.Intake, error) {
 	received := time.Now()
@@ -74,6 +81,10 @@ func (r *Receiver) receive(ctx context.Context, e *larkim.P2MessageReceiveV1) (*
 		ChatType: larkcore.StringValue(m.ChatType), SenderOpenID: larkcore.StringValue(sender.SenderId.OpenId),
 		MessageType: larkcore.StringValue(m.MessageType), RawContent: larkcore.StringValue(m.Content),
 		ParentID: larkcore.StringValue(m.ParentId), RootID: larkcore.StringValue(m.RootId),
+	}
+	if msg.MessageID == "" || msg.MessageType == "" || msg.RawContent == "" ||
+		(msg.ChatType != "p2p" && msg.ChatType != "group") {
+		return nil, errors.New("feishu: invalid message")
 	}
 	mentioned := false
 	for _, mention := range m.Mentions {
@@ -99,7 +110,11 @@ func (r *Receiver) receive(ctx context.Context, e *larkim.P2MessageReceiveV1) (*
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return r.sessions.Enqueue(msg)
+	work, err := r.sessions.Enqueue(msg)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errPersistIntake, err)
+	}
+	return work, nil
 }
 
 func (r *Receiver) isPair(ctx context.Context, chatID string, g *group, received time.Time) bool {

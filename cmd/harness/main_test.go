@@ -25,7 +25,7 @@ func TestCheckConfig(t *testing.T) {
 	if err := os.WriteFile(path, []byte("{}"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := checkConfig(path, os.Getuid()); err == nil {
+	if _, err := loadConfig(path, os.Getuid()); err == nil {
 		t.Fatal("accepted empty config despite missing credentials")
 	}
 	const valid = `{
@@ -35,7 +35,7 @@ func TestCheckConfig(t *testing.T) {
 	if err := os.WriteFile(path, []byte(valid), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := checkConfig(path, os.Getuid()); err != nil {
+	if cfg, err := loadConfig(path, os.Getuid()); err != nil || cfg.Feishu.AppID != "fixture" {
 		t.Fatal(err)
 	}
 	link := filepath.Join(dir, "link")
@@ -47,17 +47,17 @@ func TestCheckConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, invalid := range []string{filepath.Join(dir, "missing"), dir, link, fifo} {
-		if err := checkConfig(invalid, os.Getuid()); err == nil {
+		if _, err := loadConfig(invalid, os.Getuid()); err == nil {
 			t.Errorf("accepted invalid config %q", invalid)
 		}
 	}
-	if err := checkConfig(path, os.Getuid()+1); err == nil {
+	if _, err := loadConfig(path, os.Getuid()+1); err == nil {
 		t.Error("accepted config with wrong owner")
 	}
 	if err := os.Chmod(path, 0o640); err != nil {
 		t.Fatal(err)
 	}
-	if err := checkConfig(path, os.Getuid()); err == nil {
+	if _, err := loadConfig(path, os.Getuid()); err == nil {
 		t.Error("accepted group-readable config")
 	}
 }
@@ -81,6 +81,9 @@ func TestSandboxStartup(t *testing.T) {
 					t.Fatal("expected bounded health check")
 				}
 				return test.status, test.err
+			}, func(context.Context, *store.Store) error {
+				t.Fatal("started Feishu with an unhealthy sandbox")
+				return nil
 			})
 			if err == nil || strings.Contains(err.Error(), "untrusted") || logs.Len() != 0 {
 				t.Fatalf("unexpected startup error or logs: %v, %q", err, &logs)
@@ -105,6 +108,12 @@ func TestReadyUntilCanceled(t *testing.T) {
 		go func() {
 			done <- serve(ctx, logger, dir, func(context.Context) (*protocol.HealthResponse, error) {
 				return &protocol.HealthResponse{OK: true, Version: "untrusted", DiskFreeMB: 42}, nil
+			}, func(ctx context.Context, sessions *store.Store) error {
+				if _, err := sessions.ReadyIntakes(); err != nil {
+					t.Error(err)
+				}
+				<-ctx.Done()
+				return ctx.Err()
 			})
 		}()
 		synctest.Wait()
@@ -114,7 +123,7 @@ func TestReadyUntilCanceled(t *testing.T) {
 		err := serve(ctx, logger, dir, func(context.Context) (*protocol.HealthResponse, error) {
 			t.Fatal("second writer contacted the sandbox")
 			return nil, nil
-		})
+		}, nil)
 		if !errors.Is(err, store.ErrLocked) {
 			t.Fatalf("second writer: %v", err)
 		}
@@ -143,8 +152,28 @@ func TestCancelDuringHealthCheck(t *testing.T) {
 	err := serve(ctx, logger, t.TempDir(), func(probe context.Context) (*protocol.HealthResponse, error) {
 		cancel()
 		return nil, probe.Err()
+	}, func(context.Context, *store.Store) error {
+		t.Fatal("started Feishu during canceled startup")
+		return nil
 	})
 	if err != nil || logs.Len() != 0 {
 		t.Fatalf("canceled startup: %v, %q", err, &logs)
 	}
+}
+
+func TestListenerFailureClosesStorage(t *testing.T) {
+	dir := t.TempDir()
+	want := errors.New("feishu: connection ended")
+	err := serve(t.Context(), slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)), dir,
+		func(context.Context) (*protocol.HealthResponse, error) {
+			return &protocol.HealthResponse{OK: true}, nil
+		}, func(context.Context, *store.Store) error { return want })
+	if !errors.Is(err, want) {
+		t.Fatalf("lost listener error: %v", err)
+	}
+	s, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"slices"
 
@@ -105,6 +106,9 @@ func (c *OpenAI) input(messages []store.Message) (responses.ResponseInputParam, 
 				return nil, errors.New("llm: missing media store")
 			}
 			data, err := c.readMedia(ref)
+			if errors.Is(err, store.ErrPersistence) {
+				return nil, fmt.Errorf("%w: cannot read frozen image", store.ErrPersistence)
+			}
 			if err != nil || len(data) == 0 {
 				return nil, errors.New("llm: cannot read frozen image")
 			}
