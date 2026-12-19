@@ -26,10 +26,7 @@ func (r *Receiver) Work(ctx context.Context, first store.Intake, runner Runner) 
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		turn, err := r.workerTurn(ctx, *msg)
-		if err == nil {
-			_, err = runner.Run(ctx, turn)
-		}
+		err := r.runIntake(ctx, *msg, runner)
 		// Shutdown leaves unfinished intake durable for the next process.
 		// A turn-local failure (including /stop) must not block later intake.
 		if ctx.Err() != nil {
@@ -47,6 +44,19 @@ func (r *Receiver) Work(ctx context.Context, first store.Intake, runner Runner) 
 		}
 	}
 	return nil
+}
+
+func (r *Receiver) runIntake(parent context.Context, msg store.Intake, runner Runner) error {
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	r.active.Store(msg.ChatID, cancel)
+	defer r.active.Delete(msg.ChatID)
+	turn, err := r.workerTurn(ctx, msg)
+	if err != nil {
+		return err
+	}
+	_, err = runner.Run(ctx, turn)
+	return err
 }
 
 func (r *Receiver) workerTurn(ctx context.Context, msg store.Intake) (agent.Turn, error) {

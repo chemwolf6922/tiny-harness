@@ -50,7 +50,7 @@ func (r intakeRecord) valid(chatID string) bool {
 	case "queued":
 		return (r.ChatType == "p2p" || r.ChatType == "group") && r.SenderOpenID != "" &&
 			r.MessageType != "" && r.RawContent != ""
-	case "done":
+	case "done", "command":
 		return r.ChatType == "" && r.SenderOpenID == "" && r.MessageType == "" &&
 			r.RawContent == "" && len(r.Mentions) == 0 && r.ParentID == "" && r.RootID == ""
 	}
@@ -75,7 +75,7 @@ func expired(done, now int64) bool {
 var errDuplicate = errors.New("duplicate intake")
 
 func (q *inbox) check(rec intakeRecord) error {
-	if rec.Status == "queued" {
+	if rec.Status == "queued" || rec.Status == "command" {
 		if done, ok := q.seen[rec.MessageID]; ok && !expired(done, rec.TS) {
 			return errDuplicate
 		}
@@ -92,10 +92,14 @@ func (q *inbox) commit(rec intakeRecord) {
 		maps.DeleteFunc(q.seen, func(_ string, done int64) bool { return expired(done, rec.TS) })
 		q.lastSweep = rec.TS
 	}
+	if q.seen == nil {
+		q.seen = make(map[string]int64)
+	}
+	if rec.Status == "command" {
+		q.seen[rec.MessageID] = rec.TS
+		return
+	}
 	if rec.Status == "queued" {
-		if q.seen == nil {
-			q.seen = make(map[string]int64)
-		}
 		q.seen[rec.MessageID] = 0
 		q.queue = append(q.queue, rec.Intake.clone())
 		return
@@ -116,6 +120,13 @@ func (s *Store) Enqueue(msg Intake) (*Intake, error) {
 // or nil if it should exit. Enqueue and Finish cannot lose a worker wakeup.
 func (s *Store) Finish(chatID, messageID string) (*Intake, error) {
 	return s.recordIntake("done", Intake{ChatID: chatID, MessageID: messageID})
+}
+
+// MarkCommand syncs command deduplication without changing the chat FIFO.
+// Commands are one-shot control signals, not work to replay after restart.
+func (s *Store) MarkCommand(chatID, messageID string) (bool, error) {
+	msg, err := s.recordIntake("command", Intake{ChatID: chatID, MessageID: messageID})
+	return msg != nil, err
 }
 
 func (s *Store) recordIntake(status string, msg Intake) (*Intake, error) {
@@ -145,6 +156,9 @@ func (s *Store) recordIntake(status string, msg Intake) (*Intake, error) {
 		return nil, err
 	}
 	q.commit(rec)
+	if status == "command" {
+		return &msg, nil
+	}
 	if len(q.queue) == 0 || (status == "queued" && len(q.queue) > 1) {
 		return nil, nil
 	}

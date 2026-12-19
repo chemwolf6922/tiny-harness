@@ -27,6 +27,7 @@ type Receiver struct {
 	upload    Upload
 	logger    *slog.Logger
 	groups    sync.Map // chat ID -> *group
+	active    sync.Map // chat ID -> context.CancelFunc for the current intake
 }
 
 type group struct {
@@ -109,6 +110,27 @@ func (r *Receiver) receive(ctx context.Context, e *larkim.P2MessageReceiveV1) (*
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if msg.MessageType == "text" {
+		body, err := r.parse(msg.MessageType, msg.RawContent, msg.Mentions)
+		if err != nil {
+			return nil, err
+		}
+		if body.text == "/stop" {
+			fresh, err := r.sessions.MarkCommand(msg.ChatID, msg.MessageID)
+			if err != nil {
+				return nil, fmt.Errorf("%w: %w", errPersistIntake, err)
+			}
+			if fresh {
+				stopped := false
+				if cancel, ok := r.active.Load(msg.ChatID); ok {
+					cancel.(context.CancelFunc)()
+					stopped = true
+				}
+				r.logger.InfoContext(ctx, "feishu: stop command", "chat_id", msg.ChatID, "stopped", stopped)
+			}
+			return nil, nil
+		}
 	}
 	work, err := r.sessions.Enqueue(msg)
 	if err != nil {
