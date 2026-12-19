@@ -52,6 +52,12 @@ func (r *Receiver) runIntake(parent context.Context, msg store.Intake, runner Ru
 	r.active.Store(msg.ChatID, cancel)
 	defer r.active.Delete(msg.ChatID)
 	defer r.thinking(ctx, msg)()
+	if msg.MessageType == "text" {
+		body, err := r.parse(msg.MessageType, msg.RawContent, msg.Mentions)
+		if err == nil && body.text == "/compact" {
+			return r.sendCompaction(ctx, msg.ChatID, runner)
+		}
+	}
 	turn, err := r.workerTurn(ctx, msg)
 	if err != nil {
 		return err
