@@ -27,6 +27,196 @@ func (f runTurn) Run(ctx context.Context, turn agent.Turn) (string, error) {
 	return f(ctx, turn)
 }
 
+type compactingRunner struct {
+	Runner
+	compact func(context.Context, string) (string, error)
+}
+
+func (r compactingRunner) Compact(ctx context.Context, chatID string) (string, error) {
+	return r.compact(ctx, chatID)
+}
+
+func TestCompactCommandMatchingAndGroupAdmission(t *testing.T) {
+	for _, test := range []struct {
+		text                  string
+		group, mention        bool
+		wantWork, wantCompact bool
+	}{
+		{text: "/compact", wantWork: true, wantCompact: true},
+		{text: "@_user_1 /compact", group: true, mention: true, wantWork: true, wantCompact: true},
+		{text: "/compact", group: true},
+		{text: "/compact now", wantWork: true},
+		{text: "please /compact", wantWork: true},
+	} {
+		t.Run(test.text, func(t *testing.T) {
+			r := receiver(t, t.TempDir(), func(context.Context, string) (string, string, error) { return "2", "1", nil })
+			event := strings.Replace(string(textEvent("command")), "hello", test.text, 1)
+			if test.group {
+				event = strings.Replace(event, `"p2p"`, `"group"`, 1)
+			}
+			if test.mention {
+				event = strings.Replace(event, `"message_type":"text"`,
+					`"mentions":[{"key":"@_user_1","id":{"open_id":"ou_bot"},"name":"bot"}],"message_type":"text"`, 1)
+			}
+			work, err := receive(r, t.Context(), event)
+			if err != nil || (work != nil) != test.wantWork {
+				t.Fatalf("admission: %+v, %v", work, err)
+			}
+			if work == nil {
+				return
+			}
+			ran, compacted := false, false
+			// Cancel after matching to avoid sending a command response.
+			runner := compactingRunner{
+				Runner: runTurn(func(context.Context, agent.Turn) (string, error) {
+					ran = true
+					return "", nil
+				}),
+				compact: func(_ context.Context, chatID string) (string, error) {
+					compacted = true
+					r.stopTarget(chatID)()
+					return "", context.Canceled
+				},
+			}
+			if err := r.Work(t.Context(), *work, runner); err != nil || compacted != test.wantCompact || ran == test.wantCompact {
+				t.Fatalf("matching: ran=%t compacted=%t, %v", ran, compacted, err)
+			}
+		})
+	}
+}
+
+func TestCompactCommandFIFORecoveryAndDeduplication(t *testing.T) {
+	dir := t.TempDir()
+	r := receiver(t, dir, noLookup)
+	enqueueText(t, r, "chat", "first", `{"text":"one"}`)
+	event := strings.Replace(string(textEvent("compact")), "hello", " /compact ", 1)
+	for range 2 {
+		if work, err := receive(r, t.Context(), event); err != nil || work != nil {
+			t.Fatalf("compact bypassed busy FIFO: %+v, %v", work, err)
+		}
+	}
+	enqueueText(t, r, "chat", "last", `{"text":"two"}`)
+	if err := r.sessions.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r = receiver(t, dir, noLookup)
+	var events []string
+	original := r.api.transport
+	r.api.transport = withTenantToken(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path != "/open-apis/im/v1/messages" {
+			return original.RoundTrip(req)
+		}
+		var body struct {
+			ReceiveID string `json:"receive_id"`
+			Content   string `json:"content"`
+		}
+		if err := json.UnmarshalRead(req.Body, &body); err != nil || body.ReceiveID != "chat" ||
+			!strings.Contains(body.Content, "Context compacted.") {
+			t.Fatalf("wrong command response: %+v, %v", body, err)
+		}
+		deadline, ok := req.Context().Deadline()
+		if !ok || time.Until(deadline) > 10*time.Second {
+			t.Fatal("unbounded command response")
+		}
+		events = append(events, "send")
+		return response(200, strings.NewReader(`{"code":0,"data":{"message_id":"sent"}}`)), nil
+	})
+	ready, err := r.sessions.ReadyIntakes()
+	if err != nil || len(ready) != 1 {
+		t.Fatalf("lost FIFO on restart: %+v, %v", ready, err)
+	}
+	runner := compactingRunner{
+		Runner: runTurn(func(_ context.Context, turn agent.Turn) (string, error) {
+			if turn.ID == "compact" || strings.Contains(turn.Text, "/compact") {
+				t.Fatal("command entered model history")
+			}
+			events = append(events, turn.ID)
+			return "", nil
+		}),
+		compact: func(ctx context.Context, chatID string) (string, error) {
+			if chatID != "chat" || ctx.Err() != nil {
+				t.Fatal("wrong compaction context")
+			}
+			events = append(events, "compact")
+			return "Context compacted.", nil
+		},
+	}
+	if err := r.Work(t.Context(), ready[0], runner); err != nil ||
+		!reflect.DeepEqual(events, []string{"first", "compact", "send", "last"}) {
+		t.Fatalf("compact FIFO: %v, %v", events, err)
+	}
+	if work, err := receive(r, t.Context(), event); err != nil || work != nil {
+		t.Fatalf("completed command not deduplicated: %+v, %v", work, err)
+	}
+}
+
+func TestCompactCommandFailures(t *testing.T) {
+	for _, mode := range []string{"provider", "send", "persistence", "stop"} {
+		t.Run(mode, func(t *testing.T) {
+			r := receiver(t, t.TempDir(), noLookup)
+			first := enqueueText(t, r, "chat", "compact", `{"text":"/compact"}`)
+			enqueueText(t, r, "chat", "last", `{"text":"later"}`)
+			sends, later := 0, 0
+			original := r.api.transport
+			r.api.transport = withTenantToken(func(req *http.Request) (*http.Response, error) {
+				if req.URL.Path != "/open-apis/im/v1/messages" {
+					return original.RoundTrip(req)
+				}
+				sends++
+				var body struct {
+					Content string `json:"content"`
+				}
+				if err := json.UnmarshalRead(req.Body, &body); err != nil || strings.Contains(body.Content, "upstream detail") {
+					t.Fatalf("unsafe response: %+v, %v", body, err)
+				}
+				if mode == "provider" && !strings.Contains(body.Content, "Context compaction failed.") {
+					t.Fatal("missing user-visible failure")
+				}
+				if mode == "send" {
+					return response(503, strings.NewReader(`{"code":503,"msg":"upstream detail"}`)), nil
+				}
+				return response(200, strings.NewReader(`{"code":0,"data":{"message_id":"sent"}}`)), nil
+			})
+			runner := compactingRunner{
+				Runner: runTurn(func(context.Context, agent.Turn) (string, error) {
+					later++
+					return "", nil
+				}),
+				compact: func(ctx context.Context, chatID string) (string, error) {
+					switch mode {
+					case "provider":
+						return "", errors.New("provider failed")
+					case "persistence":
+						return "", errors.Join(store.ErrPersistence, errors.New("write failed"))
+					case "stop":
+						r.stopTarget(chatID)()
+						return "", ctx.Err()
+					}
+					return "Context compacted.", nil
+				},
+			}
+			err := r.Work(t.Context(), *first, runner)
+			ready, readyErr := r.sessions.ReadyIntakes()
+			if readyErr != nil {
+				t.Fatal(readyErr)
+			}
+			if mode == "persistence" {
+				if !errors.Is(err, store.ErrPersistence) || sends != 0 || later != 0 || len(ready) != 1 {
+					t.Fatalf("lost persistence barrier: %v, sends=%d later=%d ready=%v", err, sends, later, ready)
+				}
+			} else {
+				wantSends := 1
+				if mode == "stop" {
+					wantSends = 0
+				}
+				if err != nil || sends != wantSends || later != 1 || len(ready) != 0 {
+					t.Fatalf("failure blocked FIFO or retried: %v, sends=%d later=%d ready=%v", err, sends, later, ready)
+				}
+			}
+		})
+	}
+}
+
 func enqueueText(t *testing.T, r *Receiver, chat, id, content string) *store.Intake {
 	t.Helper()
 	work, err := r.sessions.Enqueue(store.Intake{

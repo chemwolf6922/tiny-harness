@@ -174,6 +174,97 @@ const (
 		{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}]}`
 )
 
+func TestManualCompactionAcrossRestart(t *testing.T) {
+	dir := t.TempDir()
+	calls := 0
+	send := func(_ context.Context, wire []byte) (string, error) {
+		calls++
+		if !bytes.Contains(wire, []byte(`"tool_choice":"none"`)) || !bytes.Contains(wire, []byte("old answer")) {
+			t.Fatal("manual compaction did not summarize the completed prefix with tools disabled")
+		}
+		return strings.Replace(finished, `"done"`, `"remember report.csv"`, 1), nil
+	}
+	a := openAgent(t, dir, sandbox{}, new(outbox), send)
+	if text, err := a.Compact(t.Context(), "chat"); err != nil || text != "No completed turns to compact." || calls != 0 {
+		t.Fatalf("empty compaction: %q, %v, calls=%d", text, err, calls)
+	}
+	for _, msg := range []store.Message{
+		{Role: "user", TurnID: "old", Text: "old input"},
+		{Role: "assistant", TurnID: "old", Model: "model", Text: "old answer", Usage: []byte(`{"input_tokens":100,"output_tokens":10}`)},
+	} {
+		if _, err := a.sessions.Append("chat", msg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	saved, err := a.sessions.History(t.Context(), "chat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if needed, err := a.client.NeedsCompaction(messages(saved.Active)); err != nil || needed {
+		t.Fatalf("test history exceeds automatic threshold: %t, %v", needed, err)
+	}
+	if text, err := a.Compact(t.Context(), "chat"); err != nil || text != "Context compacted." || calls != 1 {
+		t.Fatalf("manual compaction: %q, %v, calls=%d", text, err, calls)
+	}
+	if err := a.sessions.Close(); err != nil {
+		t.Fatal(err)
+	}
+	a = openAgent(t, dir, sandbox{}, new(outbox), send)
+	if text, err := a.Compact(t.Context(), "chat"); err != nil || text != "No completed turns to compact." || calls != 1 {
+		t.Fatalf("checkpoint-only compaction: %q, %v, calls=%d", text, err, calls)
+	}
+	saved, err = a.sessions.History(t.Context(), "chat")
+	if err != nil || len(saved.Active) != 1 || saved.Active[0].Text != "Conversation checkpoint:\nremember report.csv" ||
+		len(saved.Usage) != 2 || len(history(t, a, "chat")) != 2 {
+		t.Fatalf("restart lost history or usage: %+v, %v", saved, err)
+	}
+}
+
+func TestManualCompactionFailureAndBusyChat(t *testing.T) {
+	for _, mode := range []string{"busy", "canceled", "refusal", "persistence"} {
+		t.Run(mode, func(t *testing.T) {
+			var a *Agent
+			calls := 0
+			a = openAgent(t, t.TempDir(), sandbox{}, new(outbox), func(ctx context.Context, _ []byte) (string, error) {
+				calls++
+				if mode == "canceled" {
+					if !a.Stop("chat") {
+						t.Fatal("manual compaction was not active")
+					}
+					return "", ctx.Err()
+				}
+				if mode == "persistence" {
+					return finished, a.sessions.Close()
+				}
+				return strings.Replace(finished, `{"type":"output_text","text":"done"}`, `{"type":"refusal","refusal":"Cannot summarize"}`, 1), nil
+			})
+			for _, msg := range []store.Message{
+				{Role: "user", TurnID: "old", Text: "old input"},
+				{Role: "assistant", TurnID: "old", Model: "model", Text: "old answer", Usage: []byte(`{"input_tokens":100,"output_tokens":10}`)},
+			} {
+				if _, err := a.sessions.Append("chat", msg); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode == "busy" {
+				a.active.Store("chat", context.CancelFunc(func() {}))
+			}
+			_, err := a.Compact(t.Context(), "chat")
+			if err == nil || (mode == "busy" && calls != 0) ||
+				(mode == "canceled" && !errors.Is(err, context.Canceled)) ||
+				(mode == "persistence" && !errors.Is(err, store.ErrPersistence)) {
+				t.Fatalf("manual compaction failure: %v, calls=%d", err, calls)
+			}
+			if mode != "persistence" {
+				saved, err := a.sessions.History(t.Context(), "chat")
+				if err != nil || len(saved.Active) != 2 {
+					t.Fatalf("failed compaction changed active history: %+v, %v", saved, err)
+				}
+			}
+		})
+	}
+}
+
 func TestAutomaticCompactionAcrossRestart(t *testing.T) {
 	dir := t.TempDir()
 	var requests [][]byte
