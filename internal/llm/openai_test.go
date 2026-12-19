@@ -91,11 +91,42 @@ func TestCompactionUsesConfiguredInputBudget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, size := range []int{10500, 10501} {
-		needed, err := c.NeedsCompaction([]store.Message{{Role: "user", Text: strings.Repeat("x", size-int(c.staticBytes))}})
-		if err != nil || needed != (size == 10501) {
-			t.Fatalf("budget boundary at %d: %t, %v", size, needed, err)
+	budget := c.cfg.ContextWindow - c.cfg.MaxOutputTokens - summaryHeadroom
+	for _, tokens := range []int{budget, budget + 1} {
+		needed, err := c.NeedsCompaction([]store.Message{{Role: "user", Text: strings.Repeat("x", tokens*7/2-int(c.staticBytes))}})
+		if err != nil || needed != (tokens == budget+1) {
+			t.Fatalf("budget boundary at %d: %t, %v", tokens, needed, err)
 		}
+	}
+}
+
+func TestLowOutputCapTriggersRecoverableCompaction(t *testing.T) {
+	cfg := settings()
+	cfg.MaxOutputTokens = minOutputTokens
+	c, err := NewOpenAI(cfg, "", nil, nil, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	history := []store.Message{
+		{Role: "user", TurnID: "old", Text: "old"},
+		{Role: "assistant", TurnID: "old", Model: c.cfg.Model, Text: "done",
+			Usage: []byte(fmt.Sprintf(`{"input_tokens":%d,"output_tokens":%d}`,
+				cfg.ContextWindow-summaryHeadroom-minOutputTokens, minOutputTokens)),
+			OpaqueItems: []jsontext.Value{[]byte(`{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}`)},
+		},
+		{Role: "user", TurnID: "new", Text: "next"},
+	}
+	if _, err := c.Prepare("chat", history); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("fixture should exceed normal admission: %v", err)
+	}
+	if needed, err := c.NeedsCompaction(history); err != nil || !needed {
+		t.Fatalf("recoverable input skipped compaction: %t, %v", needed, err)
+	}
+	c.http.Transport = roundTrip(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(completed))}, nil
+	})
+	if _, err := c.Summarize(t.Context(), "chat", history[:2]); err != nil {
+		t.Fatalf("completed prefix should still fit summarization: %v", err)
 	}
 }
 func TestNormalAdmissionReservesAFeasibleSummaryRequest(t *testing.T) {

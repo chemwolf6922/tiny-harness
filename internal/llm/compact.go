@@ -18,11 +18,10 @@ const summaryInstruction = "Summarize this conversation for continuing the work.
 // plus the API's minimum output, so a completed reply can be summarized.
 const summaryHeadroom = (len(summaryInstruction)*2+6)/7 + minOutputTokens
 
-// NeedsCompaction reserves the configured output allowance. No independent
-// threshold is needed: it is the input budget selected by the operator.
+// NeedsCompaction uses the same output and summary reservation as admission.
 func (c *OpenAI) NeedsCompaction(messages []store.Message) (bool, error) {
 	estimate, err := c.estimate(messages)
-	return estimate > c.cfg.ContextWindow-c.cfg.MaxOutputTokens, err
+	return estimate > c.cfg.ContextWindow-c.cfg.MaxOutputTokens-summaryHeadroom, err
 }
 
 // Summarize keeps the existing prefix, model, instructions and tool schemas.
