@@ -53,6 +53,19 @@ func (s stubSandbox) Download(ctx context.Context, chat, path string, dst io.Wri
 	return s.download(ctx, chat, path, dst)
 }
 
+type stubSender struct {
+	file    func(string) error
+	message func(string) error
+}
+
+func (s stubSender) SendMessage(_ context.Context, _, text string) error {
+	return s.message(text)
+}
+
+func (s stubSender) SendFile(_ context.Context, _, path string, _ []byte) error {
+	return s.file(path)
+}
+
 func registry(t *testing.T, dir string, sandbox Sandbox) *Registry {
 	t.Helper()
 	media, err := store.Open(dir)
@@ -60,7 +73,7 @@ func registry(t *testing.T, dir string, sandbox Sandbox) *Registry {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { media.Close() })
-	r, err := New(sandbox, media)
+	r, err := New(sandbox, stubSender{}, media)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -297,6 +310,12 @@ func TestModelArgumentBoundary(t *testing.T) {
 	}
 	r := registry(t, t.TempDir(), stubSandbox{})
 	calls := []store.ToolCall{
+		{Name: "send_message", Arguments: `{"text":"hello","chat_id":"other"}`},
+		{Name: "send_message", Arguments: `{"is_progress":true}`},
+		{Name: "send_message", Arguments: `{"text":"hello","is_progress":null}`},
+		{Name: "send_file", Arguments: `{"path":"report","chat_id":"other"}`},
+		{Name: "send_file", Arguments: `{"caption":"no path"}`},
+		{Name: "send_file", Arguments: `{"path":"report","caption":42}`},
 		{Name: "shell", Arguments: `{"cmd":"run","chat_id":"other"}`},
 		{Name: "shell", Arguments: `{"cmd":"run","call_id":"other"}`},
 		{Name: "shell", Arguments: `{"cmd":"run","max_spool_bytes":123}`},
@@ -352,8 +371,9 @@ func TestFailedTools(t *testing.T) {
 		store.ToolCall{CallID: "a", Name: "shell", Arguments: `{"cmd":"run"}`},
 		store.ToolCall{CallID: "b", Name: "view_image", Arguments: `{"path":"broken"}`},
 		store.ToolCall{CallID: "c", Name: "view_image", Arguments: `{"path":"private"}`},
+		store.ToolCall{CallID: "d", Name: "send_file", Arguments: `{"path":"private","caption":"not sent"}`},
 	))
-	if err != nil || len(reply.ToolResults) != 3 || len(reply.MediaRefs) != 0 || !strings.Contains(reply.ToolResults[0].Output, "403") {
+	if err != nil || len(reply.ToolResults) != 4 || len(reply.MediaRefs) != 0 || !strings.Contains(reply.ToolResults[0].Output, "403") {
 		t.Fatalf("expected per-call errors and a sanitized HTTP status: %v", err)
 	}
 	for _, result := range reply.ToolResults {
@@ -361,6 +381,40 @@ func TestFailedTools(t *testing.T) {
 	}
 	if files, err := os.ReadDir(filepath.Join(dir, "media")); err != nil || len(files) != 0 {
 		t.Fatalf("failed download published media: %v", err)
+	}
+}
+
+func TestFileAndCaptionFailures(t *testing.T) {
+	r := registry(t, t.TempDir(), stubSandbox{
+		download: func(_ context.Context, _, _ string, dst io.Writer) (int64, error) {
+			return io.Copy(dst, strings.NewReader("data"))
+		},
+	})
+	var files, captions int
+	r.sender = stubSender{
+		file: func(path string) error {
+			files++
+			if path == "rejected" {
+				return errors.New("file rejected")
+			}
+			return nil
+		},
+		message: func(text string) error {
+			captions++
+			if text != "second" {
+				t.Errorf("sent caption for a failed file: %s", text)
+			}
+			return errors.New("caption rejected")
+		},
+	}
+	reply, err := r.Run(t.Context(), "chat", step(
+		store.ToolCall{CallID: "a", Name: "send_file", Arguments: `{"path":"rejected","caption":"first"}`},
+		store.ToolCall{CallID: "b", Name: "send_file", Arguments: `{"path":"accepted","caption":"second"}`},
+	))
+	if err != nil || files != 2 || captions != 1 || len(reply.ToolResults) != 2 ||
+		!strings.Contains(reply.ToolResults[0].Output, "file rejected") ||
+		!strings.Contains(reply.ToolResults[1].Output, "file sent; caption failed: caption rejected") {
+		t.Fatalf("ambiguous file delivery: %+v, %v, files=%d captions=%d", reply, err, files, captions)
 	}
 }
 

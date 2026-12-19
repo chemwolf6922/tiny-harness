@@ -3,17 +3,34 @@
 package feishu
 
 import (
+	"bytes"
 	"context"
 	"encoding/json/v2"
 	"errors"
+	"net/http"
+	"path"
+	"strings"
 
 	"github.com/chemwolf6922/tiny-harness/internal/protocol"
+	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 )
 
-// SendMessage makes one Markdown send attempt. Nothing is retried or saved,
-// including when an error leaves remote delivery uncertain.
+// SendMessage makes one Markdown send attempt.
 func (c *Client) SendMessage(ctx context.Context, chatID, text string) error {
+	if err := protocol.ValidateChatID(chatID); err != nil {
+		return err
+	}
+	return c.send(ctx, chatID, larkim.MsgTypeInteractive, map[string]any{
+		"schema": "2.0",
+		"body": map[string]any{
+			"elements": []map[string]string{{"tag": "markdown", "content": text}},
+		},
+	})
+}
+
+// SendFile uploads the completed sandbox download, then sends only its Lark key.
+func (c *Client) SendFile(ctx context.Context, chatID, filename string, data []byte) error {
 	if err := protocol.ValidateChatID(chatID); err != nil {
 		return err
 	}
@@ -21,26 +38,76 @@ func (c *Client) SendMessage(ctx context.Context, chatID, text string) error {
 	if err != nil {
 		return err
 	}
-	card, err := json.Marshal(map[string]any{
-		"schema": "2.0",
-		"body": map[string]any{
-			"elements": []map[string]string{{"tag": "markdown", "content": text}},
-		},
-	})
-	if err != nil {
-		return errors.New("feishu: cannot encode card")
+	src := bytes.NewReader(data)
+	mediaType := http.DetectContentType(data)
+	switch mediaType {
+	case "image/png", "image/jpeg", "image/webp", "image/gif":
+		resp, err := c.sdk.Im.Image.Create(ctx, larkim.NewCreateImageReqBuilder().
+			Body(larkim.NewCreateImageReqBodyBuilder().
+				ImageType(larkim.CreateImageImageTypeMessage).Image(src).Build()).Build(), token.use)
+		if err != nil {
+			return c.rejected(token, sdkError(ctx, err))
+		}
+		if !resp.Success() {
+			return c.rejected(token, &HTTPError{StatusCode: resp.StatusCode, Code: resp.Code})
+		}
+		if resp.Data == nil || larkcore.StringValue(resp.Data.ImageKey) == "" {
+			return errors.New("feishu: missing image key")
+		}
+		return c.send(ctx, chatID, larkim.MsgTypeImage, larkim.MessageImage{ImageKey: *resp.Data.ImageKey})
 	}
-	resp, err := c.sdk.Im.Message.Create(ctx,
-		larkim.NewCreateMessageReqBuilder().ReceiveIdType("chat_id").
-			Body(larkim.NewCreateMessageReqBodyBuilder().
-				ReceiveId(chatID).MsgType("interactive").Content(string(card)).Build()).Build(), token.use)
+
+	name := path.Base(filename)
+	resp, err := c.sdk.Im.File.Create(ctx, larkim.NewCreateFileReqBuilder().
+		Body(larkim.NewCreateFileReqBodyBuilder().
+			FileType(fileType(name, mediaType)).FileName(name).File(src).Build()).Build(), token.use)
 	if err != nil {
 		return c.rejected(token, sdkError(ctx, err))
 	}
 	if !resp.Success() {
 		return c.rejected(token, &HTTPError{StatusCode: resp.StatusCode, Code: resp.Code})
 	}
-	if resp.Data == nil || resp.Data.MessageId == nil || *resp.Data.MessageId == "" {
+	if resp.Data == nil || larkcore.StringValue(resp.Data.FileKey) == "" {
+		return errors.New("feishu: missing file key")
+	}
+	return c.send(ctx, chatID, larkim.MsgTypeFile, larkim.MessageFile{FileKey: *resp.Data.FileKey})
+}
+
+func fileType(name, mediaType string) string {
+	if mediaType == "application/pdf" {
+		return larkim.CreateFileFileTypePdf
+	}
+	// The legacy Office formats share a container. Use their extension to
+	// distinguish them, but never use mp4 or opus with a file message.
+	switch ext := strings.ToLower(path.Ext(name)); ext {
+	case ".doc", ".xls", ".ppt":
+		return ext[1:]
+	default:
+		return larkim.CreateFileFileTypeStream
+	}
+}
+
+// Do not retry or save a send, even when delivery is uncertain.
+func (c *Client) send(ctx context.Context, chatID, kind string, content any) error {
+	token, err := c.accessToken(ctx)
+	if err != nil {
+		return err
+	}
+	body, err := json.Marshal(content)
+	if err != nil {
+		return errors.New("feishu: cannot encode message")
+	}
+	resp, err := c.sdk.Im.Message.Create(ctx,
+		larkim.NewCreateMessageReqBuilder().ReceiveIdType("chat_id").
+			Body(larkim.NewCreateMessageReqBodyBuilder().
+				ReceiveId(chatID).MsgType(kind).Content(string(body)).Build()).Build(), token.use)
+	if err != nil {
+		return c.rejected(token, sdkError(ctx, err))
+	}
+	if !resp.Success() {
+		return c.rejected(token, &HTTPError{StatusCode: resp.StatusCode, Code: resp.Code})
+	}
+	if resp.Data == nil || larkcore.StringValue(resp.Data.MessageId) == "" {
 		return errors.New("feishu: invalid send response")
 	}
 	return nil

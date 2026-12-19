@@ -1,6 +1,6 @@
 //go:build linux
 
-// Package feishu admits Feishu and Lark messages and prepares queued turns.
+// Package feishu admits Feishu and Lark messages, prepares turns and sends replies.
 package feishu
 
 import (

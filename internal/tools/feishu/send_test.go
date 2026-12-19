@@ -19,10 +19,13 @@ import (
 	"testing/synctest"
 
 	"github.com/chemwolf6922/tiny-harness/internal/config"
+	"github.com/chemwolf6922/tiny-harness/internal/tools"
 	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
 )
 
-func cardText(t *testing.T, data []byte) string {
+var _ tools.Sender = (*Client)(nil)
+
+func messageContent(t *testing.T, data []byte, kind string) string {
 	t.Helper()
 	var request struct {
 		ReceiveID string `json:"receive_id"`
@@ -32,6 +35,14 @@ func cardText(t *testing.T, data []byte) string {
 	if err := json.Unmarshal(data, &request, json.RejectUnknownMembers(true)); err != nil {
 		t.Fatal(err)
 	}
+	if request.ReceiveID != "oc_chat" || request.Type != kind {
+		t.Fatalf("unexpected message: %s", data)
+	}
+	return request.Content
+}
+
+func cardText(t *testing.T, data []byte) string {
+	t.Helper()
 	var card struct {
 		Schema string `json:"schema"`
 		Body   struct {
@@ -41,11 +52,10 @@ func cardText(t *testing.T, data []byte) string {
 			} `json:"elements"`
 		} `json:"body"`
 	}
-	if err := json.Unmarshal([]byte(request.Content), &card, json.RejectUnknownMembers(true)); err != nil {
+	if err := json.Unmarshal([]byte(messageContent(t, data, "interactive")), &card, json.RejectUnknownMembers(true)); err != nil {
 		t.Fatal(err)
 	}
-	if request.ReceiveID != "oc_chat" || request.Type != "interactive" || card.Schema != "2.0" ||
-		len(card.Body.Elements) != 1 || card.Body.Elements[0].Tag != "markdown" {
+	if card.Schema != "2.0" || len(card.Body.Elements) != 1 || card.Body.Elements[0].Tag != "markdown" {
 		t.Fatalf("unexpected message: %s", data)
 	}
 	return card.Body.Elements[0].Content
@@ -82,6 +92,106 @@ func TestSendMessage(t *testing.T) {
 				t.Fatalf("send: %v, calls=%d", err, calls)
 			}
 		}
+	}
+}
+
+func TestSendFile(t *testing.T) {
+	for _, test := range []struct {
+		name, data, kind, uploadType string
+	}{
+		{"plot.pdf", "\x89PNG\r\n\x1a\nbinary", "image", "message"},
+		{"photo", "\xff\xd8\xffbinary", "image", "message"},
+		{"chart.webp", "RIFF....WEBPVP8 binary", "image", "message"},
+		{"animation.gif", "GIF89abinary", "image", "message"},
+		{"paper.jpg", "%PDF-1.5", "file", "pdf"},
+		{"results.XLS", "\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", "file", "xls"},
+		{"meeting notes.doc", "\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", "file", "doc"},
+		{"slides.ppt", "\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", "file", "ppt"},
+		{"clip.mp4", "\x00\x00\x00\x0cftypmp42", "file", "stream"},
+		{"audio.opus", "OggS\x00", "file", "stream"},
+		{"table.csv", "a,b\n1,2\n", "file", "stream"},
+		{"not-an-image.png", "PK\x03\x04binary", "file", "stream"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			c := testClient(t, "lark", nil)
+			calls := 0
+			content := `{"` + test.kind + `_key":"uploaded"}`
+			c.transport = withTenantToken(func(req *http.Request) (*http.Response, error) {
+				calls++
+				if req.Method != "POST" || req.URL.Host != "open.larksuite.com" || req.Header.Get("Authorization") != "Bearer private-token" {
+					t.Fatal("unexpected Lark upload or send")
+				}
+				if calls == 1 {
+					if req.URL.RequestURI() != "/open-apis/im/v1/"+test.kind+"s" {
+						t.Fatalf("wrong upload endpoint: %s", req.URL.Path)
+					}
+					if err := req.ParseMultipartForm(int64(len(test.data))); err != nil {
+						t.Fatal(err)
+					}
+					defer req.MultipartForm.RemoveAll()
+					if req.FormValue(test.kind+"_type") != test.uploadType ||
+						test.kind == "file" && req.FormValue("file_name") != test.name {
+						t.Fatalf("wrong upload fields: %+v", req.MultipartForm.Value)
+					}
+					f, _, err := req.FormFile(test.kind)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer f.Close()
+					if data, err := io.ReadAll(f); err != nil || string(data) != test.data {
+						t.Fatalf("changed upload: %v", err)
+					}
+					return response(200, strings.NewReader(`{"code":0,"data":`+content+`}`)), nil
+				}
+				data, err := io.ReadAll(req.Body)
+				if err != nil || req.URL.RequestURI() != "/open-apis/im/v1/messages?receive_id_type=chat_id" ||
+					messageContent(t, data, test.kind) != content {
+					t.Fatalf("wrong attachment message: %v", err)
+				}
+				return response(200, strings.NewReader(`{"code":0,"data":{"message_id":"om_sent"}}`)), nil
+			})
+			err := c.SendFile(t.Context(), "oc_chat", "/workspace/shared/"+test.name, []byte(test.data))
+			if err != nil || calls != 2 {
+				t.Fatalf("attachment: %v, calls=%d", err, calls)
+			}
+		})
+	}
+}
+
+func TestUploadStopsWithoutSending(t *testing.T) {
+	for _, test := range []struct {
+		name, endpoint, body, want string
+		status                     int
+	}{
+		{"file rejected", "files", `{"code":234006,"msg":"private-body"}`, "234006", 400},
+		{"image rejected", "images", `{"code":234006,"msg":"private-body"}`, "234006", 200},
+		{"missing file key", "files", `{"code":0,"data":{}}`, "missing file key", 200},
+		{"empty image key", "images", `{"code":0,"data":{"image_key":""}}`, "missing image key", 200},
+		{"invalid response", "files", `private-body`, "SDK request failed", 200},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			data := []byte("data")
+			if test.endpoint == "images" {
+				data = []byte("GIF89a")
+			}
+			if test.name == "image rejected" {
+				// Exceed Lark's documented 10 MiB limit; only Lark decides whether to reject it.
+				data = append(data, make([]byte, 10<<20)...)
+			}
+			c := testClient(t, "feishu", nil)
+			calls := 0
+			c.transport = withTenantToken(func(req *http.Request) (*http.Response, error) {
+				calls++
+				if req.URL.Path != "/open-apis/im/v1/"+test.endpoint {
+					t.Fatal("sent or rerouted an unsuccessful upload")
+				}
+				return response(test.status, strings.NewReader(test.body)), nil
+			})
+			err := c.SendFile(t.Context(), "oc_chat", "file", data)
+			if err == nil || !strings.Contains(err.Error(), test.want) || strings.Contains(err.Error(), "private-") || calls != 1 {
+				t.Fatalf("upload failure: %v, calls=%d", err, calls)
+			}
+		})
 	}
 }
 
@@ -228,6 +338,9 @@ func TestSendValidationAndCancellation(t *testing.T) {
 	})
 	if err := c.SendMessage(t.Context(), "../private-chat", "Hello"); err == nil {
 		t.Fatal("expected invalid local chat identity")
+	}
+	if err := c.SendFile(t.Context(), "../private-chat", "file", []byte("data")); err == nil {
+		t.Fatal("invalid chat allowed upload")
 	}
 	for _, body := range []string{`{"code":230099,"msg":"private-token-error"}`, `{"code":0}`} {
 		c.transport = roundTrip(func(req *http.Request) (*http.Response, error) {

@@ -24,16 +24,44 @@ type Sandbox interface {
 	Download(context.Context, string, string, io.Writer) (int64, error)
 }
 
+// Sender makes one attempt and returns only errors safe to show the model.
+type Sender interface {
+	SendMessage(ctx context.Context, chatID, text string) error
+	SendFile(ctx context.Context, chatID, filename string, data []byte) error
+}
+
 const (
-	shell      = "shell"
-	shellInput = "shell_input"
-	shellKill  = "shell_kill"
-	viewImage  = "view_image"
+	sendFile    = "send_file"
+	sendMessage = "send_message"
+	shell       = "shell"
+	shellInput  = "shell_input"
+	shellKill   = "shell_kill"
+	viewImage   = "view_image"
 )
 
 // Definitions returns a fresh, deterministic set of model-visible functions.
 func Definitions() []llm.Tool {
 	return []llm.Tool{
+		{
+			Name: sendFile, Description: "Send a workspace file to the current chat. PNG, JPEG, WebP and GIF images appear inline.",
+			Parameters: []byte(`{
+				"type":"object","additionalProperties":false,"required":["path"],
+				"properties":{
+					"path":{"type":"string","description":"File path relative to the chat workspace or absolute under /workspace."},
+					"caption":{"type":"string","description":"Markdown to send as a separate message after the file."}
+				}
+			}`),
+		},
+		{
+			Name: sendMessage, Description: "Send Markdown to the current chat. Use this for replies; ordinary assistant text is not sent to the user.",
+			Parameters: []byte(`{
+				"type":"object","additionalProperties":false,"required":["text"],
+				"properties":{
+					"text":{"type":"string","description":"Markdown message to send."},
+					"is_progress":{"type":"boolean","description":"Set to true for an interim update. Defaults to false for a final reply."}
+				}
+			}`),
+		},
 		{
 			Name: shell, Description: "Run Bash in the sandbox. Paths default to the current chat workspace. A running command returns a session_id for shell_input or shell_kill.",
 			Parameters: []byte(`{
@@ -88,8 +116,48 @@ func invalidArguments() result {
 
 // Decode only public arguments. Chat and call identity and output spooling
 // policy belong to the harness, never to the model's argument object.
-func (r *Registry) prepare(ctx context.Context, chatID string, call store.ToolCall) (sessionID string, run func() result) {
+func (r *Registry) prepare(ctx context.Context, chatID string, call store.ToolCall) (group string, run func() result) {
 	switch call.Name {
+	case sendFile:
+		var args struct {
+			Path    string  `json:"path"`
+			Caption *string `json:"caption"`
+		}
+		if !decode(call.Arguments, &args) || args.Path == "" {
+			return "", invalidArguments
+		}
+		return "chat", func() result {
+			data, err := r.download(ctx, chatID, args.Path)
+			if err != nil {
+				return toolFailure(err, "cannot download workspace file")
+			}
+			if err := r.sender.SendFile(ctx, chatID, args.Path, data); err != nil {
+				return failure(err.Error())
+			}
+			if args.Caption != nil {
+				if err := r.sender.SendMessage(ctx, chatID, *args.Caption); err != nil {
+					return failure("file sent; caption failed: " + err.Error())
+				}
+			}
+			return result{output: `{"sent":true}`}
+		}
+	case sendMessage:
+		var args struct {
+			Text       *string `json:"text"`
+			IsProgress bool    `json:"is_progress"`
+		}
+		if !decode(call.Arguments, &args) || args.Text == nil {
+			return "", invalidArguments
+		}
+		return "chat", func() result {
+			if err := r.sender.SendMessage(ctx, chatID, *args.Text); err != nil {
+				return failure(err.Error())
+			}
+			return encode(struct {
+				Sent       bool `json:"sent"`
+				IsProgress bool `json:"is_progress"`
+			}{true, args.IsProgress}, "")
+		}
 	case shell:
 		var args struct {
 			Cmd        string `json:"cmd"`
@@ -121,7 +189,7 @@ func (r *Registry) prepare(ctx context.Context, chatID string, call store.ToolCa
 		if !decode(call.Arguments, &args) || protocol.ValidateSessionID(args.SessionID) != nil || args.YieldMs < 0 {
 			return "", invalidArguments
 		}
-		return args.SessionID, func() result {
+		return "shell:" + args.SessionID, func() result {
 			return shellResult(r.sandbox.ExecInput(ctx, protocol.ExecInputRequest{
 				ChatID: chatID, SessionID: args.SessionID, Input: args.Input, CloseStdin: args.CloseStdin, YieldMs: args.YieldMs,
 			}))
@@ -133,7 +201,7 @@ func (r *Registry) prepare(ctx context.Context, chatID string, call store.ToolCa
 		if !decode(call.Arguments, &args) || protocol.ValidateSessionID(args.SessionID) != nil {
 			return "", invalidArguments
 		}
-		return args.SessionID, func() result {
+		return "shell:" + args.SessionID, func() result {
 			return shellResult(r.sandbox.ExecKill(ctx, protocol.ExecKillRequest{ChatID: chatID, SessionID: args.SessionID}))
 		}
 	case viewImage:
@@ -174,11 +242,17 @@ func toolFailure(err error, message string) result {
 	return failure(message)
 }
 
+func (r *Registry) download(ctx context.Context, chatID, path string) ([]byte, error) {
+	var src bytes.Buffer
+	if _, err := r.sandbox.Download(ctx, chatID, path, &src); err != nil {
+		return nil, err
+	}
+	return src.Bytes(), nil
+}
+
 func (r *Registry) image(ctx context.Context, chatID, path string) result {
 	image, err := r.media.FreezeImageFrom(ctx, func() ([]byte, error) {
-		var src bytes.Buffer
-		_, err := r.sandbox.Download(ctx, chatID, path, &src)
-		return src.Bytes(), err
+		return r.download(ctx, chatID, path)
 	})
 	if err != nil {
 		return toolFailure(err, "cannot read or freeze image; check the file, format and dimensions")
