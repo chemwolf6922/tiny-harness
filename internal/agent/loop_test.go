@@ -587,7 +587,7 @@ func TestTurnPersistenceBarriers(t *testing.T) {
 			t.Fatal("accepted unusable input")
 		}
 	}
-	if _, err := a.Run(t.Context(), Turn{ChatID: "chat", ID: "t1", Text: "run"}); !errors.Is(err, os.ErrClosed) {
+	if _, err := a.Run(t.Context(), Turn{ChatID: "chat", ID: "t1", Text: "run"}); !errors.Is(err, os.ErrClosed) || !errors.Is(err, ErrPersistence) {
 		t.Fatalf("should not run a command without a durable assistant step: %v", err)
 	}
 }
@@ -601,7 +601,7 @@ func TestToolResultWriteFailure(t *testing.T) {
 		return command, nil
 	})
 	_, err := a.Run(t.Context(), Turn{ChatID: "chat", ID: "t1", Text: "run"})
-	if !errors.Is(err, os.ErrClosed) || !strings.Contains(err.Error(), "tools may have run") {
+	if !errors.Is(err, os.ErrClosed) || !errors.Is(err, ErrPersistence) || !strings.Contains(err.Error(), "tools may have run") {
 		t.Fatalf("missing warning about possible tool effects: %v", err)
 	}
 }

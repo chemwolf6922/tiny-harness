@@ -160,6 +160,8 @@ func TestStartupRequestTimeouts(t *testing.T) {
 					deadline, ok := req.Context().Deadline()
 					if !ok || time.Until(deadline) > 10*time.Second {
 						t.Error("startup request has no ten-second deadline")
+						cancel()
+						return nil, errors.New("missing startup request deadline")
 					}
 					if stage == "identity bot body" && strings.Contains(req.URL.Path, "tenant_access_token") {
 						return response(200, strings.NewReader(`{"code":0,"tenant_access_token":"private-token","expire":7200}`)), nil
@@ -207,7 +209,8 @@ func TestStartupRequestTimeouts(t *testing.T) {
 
 func TestListenSDKWebSocketAcknowledgesBeforeTurnFinishes(t *testing.T) {
 	r := receiver(t, t.TempDir(), noLookup)
-	ctx, cancel := context.WithCancel(t.Context())
+	// Allow one SDK bootstrap budget for this local protocol exchange.
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	started := make(chan struct{})
 	ack := make(chan error, 1)
@@ -282,9 +285,22 @@ func TestListenSDKWebSocketAcknowledgesBeforeTurnFinishes(t *testing.T) {
 		cancel()
 		<-done
 	}()
-	<-started
-	if err := <-ack; err != nil {
-		t.Fatal(err)
+	select {
+	case err := <-ack:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-done:
+		t.Fatalf("listener exited before ACK: %v", listenErr)
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for ACK")
+	}
+	select {
+	case <-started:
+	case <-done:
+		t.Fatalf("listener exited before starting a worker: %v", listenErr)
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for a worker")
 	}
 	cancel()
 	<-done

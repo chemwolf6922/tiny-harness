@@ -149,3 +149,22 @@ func TestWorkerUsesFrozenTurnAndReportsFinishFailure(t *testing.T) {
 		t.Fatalf("finish failure discarded intake: %+v, %v", ready, err)
 	}
 }
+
+func TestWorkerLeavesFailedSaveUnfinished(t *testing.T) {
+	r := receiver(t, t.TempDir(), noLookup)
+	first := enqueueText(t, r, "chat", "first", `{"text":"hello"}`)
+	enqueueText(t, r, "chat", "second", `{"text":"later"}`)
+	saveErr := errors.New("journal open failed")
+	calls := 0
+	err := r.Work(t.Context(), *first, runTurn(func(context.Context, agent.Turn) (string, error) {
+		calls++
+		return "", errors.Join(agent.ErrPersistence, saveErr)
+	}))
+	if !errors.Is(err, saveErr) || calls != 1 {
+		t.Fatalf("did not stop at the save failure: %d calls, %v", calls, err)
+	}
+	ready, err := r.sessions.ReadyIntakes()
+	if err != nil || len(ready) != 1 || ready[0].MessageID != "first" {
+		t.Fatalf("completed intake despite failed save: %+v, %v", ready, err)
+	}
+}

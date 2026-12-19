@@ -35,6 +35,9 @@ func (r *Receiver) Work(ctx context.Context, first store.Intake, runner Runner) 
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		if errors.Is(err, agent.ErrPersistence) {
+			return err
+		}
 		if err != nil {
 			r.logger.ErrorContext(ctx, "feishu: turn failed", "chat_id", msg.ChatID, "message_id", msg.MessageID, "error", err)
 		}

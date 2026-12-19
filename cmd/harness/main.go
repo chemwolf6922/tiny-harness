@@ -98,7 +98,7 @@ func serve(ctx context.Context, logger *slog.Logger, dir string, health func(con
 	if !status.OK {
 		return errors.New("sandbox is not ready")
 	}
-	logger.Info("harness ready", "disk_free_mb", status.DiskFreeMB)
+	logger.Info("sandbox ready", "disk_free_mb", status.DiskFreeMB)
 	err = listen(ctx, sessions)
 	if ctx.Err() != nil {
 		return nil
