@@ -343,11 +343,100 @@ func TestDeliveryBeforeResultPersistence(t *testing.T) {
 		}
 		return finished, nil
 	})
-	if _, err := a.Run(t.Context(), Turn{ChatID: "chat", ID: "next", Text: "continue"}); err != nil {
+	if _, err := a.Run(t.Context(), Turn{ChatID: "chat", ID: "first", Text: "hi"}); err != nil {
 		t.Fatal(err)
 	}
 	if !slices.Equal(sender.sent, []string{"chat:Hello"}) {
 		t.Fatalf("expected exactly one delivery: %v", sender.sent)
+	}
+	messages := history(t, a, "chat")
+	if len(messages) != 4 || messages[0].Role != "user" || messages[2].Role != "tool" || messages[3].Text != "done" {
+		t.Fatalf("duplicated resumed user or lost recovered results: %+v", messages)
+	}
+}
+
+func TestResumeSavedTurn(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		completed bool
+		requests  int
+	}{
+		{name: "saved user", requests: 1},
+		{name: "saved final response", completed: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir := t.TempDir()
+			requests := 0
+			provider := func(_ context.Context, wire []byte) (string, error) {
+				requests++
+				if !bytes.Contains(wire, []byte("saved input")) || bytes.Contains(wire, []byte("replacement input")) {
+					t.Error("changed saved input on resume")
+				}
+				return finished, nil
+			}
+			a := openAgent(t, dir, sandbox{}, new(outbox), provider)
+			if _, err := a.sessions.Append("chat", store.Message{Role: "user", TurnID: "first", Text: "saved input"}); err != nil {
+				t.Fatal(err)
+			}
+			if test.completed {
+				if _, err := a.sessions.Append("chat", store.Message{Role: "assistant", Model: "model", TurnID: "first", Text: "done"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := a.sessions.Close(); err != nil {
+				t.Fatal(err)
+			}
+			a = openAgent(t, dir, sandbox{}, new(outbox), provider)
+			got, err := a.Run(t.Context(), Turn{ChatID: "chat", ID: "first", Text: "replacement input"})
+			if err != nil || got != "done" || requests != test.requests || len(history(t, a, "chat")) != 2 {
+				t.Fatalf("resume: %q, %v, requests=%d", got, err, requests)
+			}
+		})
+	}
+}
+
+func TestResumeAfterSavedDeliveryResult(t *testing.T) {
+	dir := t.TempDir()
+	var sender outbox
+	requests := 0
+	provider := func(_ context.Context, wire []byte) (string, error) {
+		requests++
+		switch requests {
+		case 1:
+			return `{"status":"completed","usage":{"input_tokens":900,"output_tokens":20},"output":[
+				{"type":"function_call","call_id":"reply","name":"send_message","arguments":"{\"text\":\"Hello\"}"}]}`, nil
+		case 2:
+			return "", errors.New("connection lost")
+		}
+		var request struct {
+			Input []struct {
+				Type   string `json:"type"`
+				Output string `json:"output"`
+			} `json:"input"`
+		}
+		if err := json.Unmarshal(wire, &request); err != nil {
+			t.Fatal(err)
+		}
+		if len(request.Input) != 3 || request.Input[2].Type != "function_call_output" ||
+			!strings.Contains(request.Input[2].Output, `"sent":true`) {
+			t.Error("lost the saved delivery result")
+		}
+		return finished, nil
+	}
+	a := openAgent(t, dir, sandbox{}, &sender, provider)
+	turn := Turn{ChatID: "chat", ID: "first", Text: "hi"}
+	if _, err := a.Run(t.Context(), turn); err == nil {
+		t.Fatal("expected interrupted model request")
+	}
+	if err := a.sessions.Close(); err != nil {
+		t.Fatal(err)
+	}
+	a = openAgent(t, dir, sandbox{}, &sender, provider)
+	if got, err := a.Run(t.Context(), turn); err != nil || got != "done" {
+		t.Fatalf("resume: %q, %v", got, err)
+	}
+	if requests != 3 || !slices.Equal(sender.sent, []string{"chat:Hello"}) || len(history(t, a, "chat")) != 4 {
+		t.Fatalf("retried a delivery or duplicated user input: requests=%d sent=%v", requests, sender.sent)
 	}
 }
 

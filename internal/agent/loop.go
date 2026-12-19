@@ -49,7 +49,7 @@ func New(cfg config.Config, sessions *store.Store, sandbox tools.Sandbox, sender
 }
 
 // Run is called by the one worker selected by Store.Enqueue or ReadyIntakes.
-// The journal owns turn order; the agent only tracks active cancellation.
+// A recovered turn resumes from saved messages, never by rerunning saved calls.
 func (a *Agent) Run(ctx context.Context, turn Turn) (string, error) {
 	if turn.ID == "" || (turn.Text == "" && len(turn.MediaRefs) == 0) {
 		return "", errors.New("agent: missing turn ID or user content")
@@ -65,15 +65,28 @@ func (a *Agent) Run(ctx context.Context, turn Turn) (string, error) {
 	defer a.active.Delete(turn.ChatID)
 
 	var history []store.Message
+	resuming := false
 	err := a.sessions.Replay(turn.ChatID, func(rec store.Record) error {
 		history = append(history, rec.Message)
+		if rec.TurnID == turn.ID && rec.Role == "user" {
+			resuming = true
+		}
 		return ctx.Err()
 	})
 	if err != nil {
 		return "", err
 	}
-	user := store.Message{Role: "user", TurnID: turn.ID, Text: turn.Text, MediaRefs: turn.MediaRefs}
-	history = append(history, user)
+	if resuming {
+		last := history[len(history)-1]
+		if last.TurnID != turn.ID {
+			return "", errors.New("agent: cannot resume a turn behind later history")
+		}
+		if last.Role == "assistant" && len(last.ToolCalls) == 0 {
+			return last.Text, nil
+		}
+	} else {
+		history = append(history, store.Message{Role: "user", TurnID: turn.ID, Text: turn.Text, MediaRefs: turn.MediaRefs})
+	}
 	// TODO(M5): Handle local and provider context overflow with compaction so
 	// an oversized user message or tool result cannot block later turns on replay.
 	req, err := a.client.Prepare(turn.ChatID, history)
@@ -83,8 +96,10 @@ func (a *Agent) Run(ctx context.Context, turn Turn) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	if _, err := a.sessions.Append(turn.ChatID, user); err != nil {
-		return "", err
+	if !resuming {
+		if _, err := a.sessions.Append(turn.ChatID, history[len(history)-1]); err != nil {
+			return "", err
+		}
 	}
 
 	for {
