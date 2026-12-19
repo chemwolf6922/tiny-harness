@@ -40,6 +40,8 @@ func (err *HTTPError) Error() string {
 type Client interface {
 	Prepare(chatID string, messages []store.Message) (*Request, error)
 	Respond(context.Context, *Request) (*store.Message, error)
+	NeedsCompaction([]store.Message) (bool, error)
+	Summarize(context.Context, string, []store.Message) (*store.Message, error)
 }
 
 type Request struct {

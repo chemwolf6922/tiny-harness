@@ -34,6 +34,69 @@ func settings() config.LLM {
 	}
 }
 
+func TestSummarizePreservesRequestPrefixAndDisablesTools(t *testing.T) {
+	c, err := NewOpenAI(settings(), "fixed instructions", []Tool{{
+		Name: "shell", Description: "run", Parameters: []byte(`{"type":"object","properties":{}}`),
+	}}, nil, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	history := []store.Message{{TurnID: "turn", Role: "user", Text: "work"}}
+	normal, err := c.Prepare("chat", history)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, previous := exchange(t, c, normal, completed)
+	var summaryWire []byte
+	c.http.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		summaryWire, err = io.ReadAll(r.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(completed))}, nil
+	})
+	if _, err := c.Summarize(t.Context(), "chat", history); err != nil {
+		t.Fatal(err)
+	}
+	var old, summary map[string]jsontext.Value
+	if json.Unmarshal(previous, &old) != nil || json.Unmarshal(summaryWire, &summary) != nil {
+		t.Fatal("invalid request")
+	}
+	for _, key := range []string{"model", "instructions", "tools", "prompt_cache_key", "reasoning", "store", "include"} {
+		if !bytes.Equal(old[key], summary[key]) {
+			t.Fatalf("summary changed %s", key)
+		}
+	}
+	if !bytes.HasPrefix(summary["input"], bytes.TrimSuffix(old["input"], []byte("]"))) ||
+		string(summary["tool_choice"]) != `"none"` {
+		t.Fatalf("summary prefix/tool choice: %s", summaryWire)
+	}
+	for _, body := range []string{
+		`{"status":"completed","usage":{"input_tokens":200,"output_tokens":2},"output":[{"type":"function_call","call_id":"a","name":"shell","arguments":"{}"}]}`,
+		`{"status":"completed","usage":{"input_tokens":200,"output_tokens":2},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":" " }]}]}`,
+		`{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":200,"output_tokens":2},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"partial"}]}]}`,
+	} {
+		c.http.Transport = roundTrip(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+		})
+		if _, err := c.Summarize(t.Context(), "chat", history); err == nil {
+			t.Fatal("accepted unusable summary")
+		}
+	}
+}
+
+func TestCompactionUsesConfiguredInputBudget(t *testing.T) {
+	c, err := NewOpenAI(settings(), "", nil, nil, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, size := range []int{10500, 10501} {
+		needed, err := c.NeedsCompaction([]store.Message{{Role: "user", Text: strings.Repeat("x", size-int(c.staticBytes))}})
+		if err != nil || needed != (size == 10501) {
+			t.Fatalf("budget boundary at %d: %t, %v", size, needed, err)
+		}
+	}
+}
 func TestStatusUsesAdmissionEstimateAndSavedUsage(t *testing.T) {
 	c, err := NewOpenAI(settings(), "", nil, func(string) ([]byte, error) {
 		t.Fatal("status read frozen media")
@@ -55,7 +118,7 @@ func TestStatusUsesAdmissionEstimateAndSavedUsage(t *testing.T) {
 	}
 	for _, want := range []string{"Provider: OpenAI", "Model: deployment", "Estimated prompt tokens: 2538",
 		"Context window: 4000", "Max output tokens: 1000", "Cached / input tokens: 470 / 1000",
-		"Prompt cache hit rate: 47.00%", "Compaction: not implemented"} {
+		"Prompt cache hit rate: 47.00%", "Compaction: automatic at completed-turn boundaries"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("status missing %q: %s", want, text)
 		}

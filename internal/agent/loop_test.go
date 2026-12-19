@@ -174,6 +174,196 @@ const (
 		{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}]}`
 )
 
+func TestAutomaticCompactionAcrossRestart(t *testing.T) {
+	dir := t.TempDir()
+	var requests [][]byte
+	send := func(_ context.Context, wire []byte) (string, error) {
+		requests = append(requests, bytes.Clone(wire))
+		if bytes.Contains(wire, []byte(`"tool_choice":"none"`)) {
+			return strings.Replace(finished, `"done"`, `"remember outbox/report.csv"`, 1), nil
+		}
+		if bytes.Contains(wire, []byte("old answer")) || !bytes.Contains(wire, []byte("remember outbox/report.csv")) {
+			t.Fatal("normal call did not use checkpoint")
+		}
+		return finished, nil
+	}
+	a := openAgent(t, dir, sandbox{}, new(outbox), send)
+	for _, msg := range []store.Message{
+		{Role: "user", TurnID: "old", Text: "old input"},
+		{Role: "assistant", TurnID: "old", Model: "model", Text: "old answer",
+			Usage:       []byte(`{"input_tokens":2800,"output_tokens":100,"input_tokens_details":{"cached_tokens":1400}}`),
+			OpaqueItems: []jsontext.Value{[]byte(`{"type":"message","role":"assistant","content":[{"type":"output_text","text":"old answer"}]}`)}},
+	} {
+		if _, err := a.sessions.Append("chat", msg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, id := range []string{"next", "third"} {
+		got, err := a.Run(t.Context(), Turn{ChatID: "chat", ID: id, Text: strings.Repeat("x", 800)})
+		if err != nil || got != "done" || len(requests) != (i+1)*2 {
+			t.Fatalf("compaction turn %d: %q, %v, %d calls", i, got, err, len(requests))
+		}
+		if err := a.sessions.Close(); err != nil {
+			t.Fatal(err)
+		}
+		a = openAgent(t, dir, sandbox{}, new(outbox), send)
+	}
+	if !bytes.Contains(requests[0], []byte("old answer")) || bytes.Contains(requests[0], []byte(strings.Repeat("x", 800))) ||
+		!bytes.Contains(requests[2], []byte("remember outbox/report.csv")) {
+		t.Fatal("summary did not use completed prefix")
+	}
+	if got := history(t, a, "chat"); len(got) != 6 || got[0].Text != "old input" {
+		t.Fatalf("original history lost: %+v", got)
+	}
+	saved, err := a.sessions.History(t.Context(), "chat")
+	if err != nil || len(saved.Active) != 3 {
+		t.Fatalf("active history: %+v, %v", saved, err)
+	}
+	status, err := a.Status(t.Context(), "chat")
+	if err != nil || !strings.Contains(status, "Cached / input tokens: 1400 / 14400") ||
+		!strings.Contains(status, "Compaction: automatic") {
+		t.Fatalf("cumulative compaction status: %s, %v", status, err)
+	}
+}
+
+func TestCompactionDuringResumedToolRound(t *testing.T) {
+	dir := t.TempDir()
+	a := openAgent(t, dir, sandbox{exec: func(context.Context, protocol.ExecRequest) (*protocol.ExecResponse, error) {
+		t.Fatal("replayed a saved tool")
+		return nil, nil
+	}}, new(outbox), func(_ context.Context, wire []byte) (string, error) {
+		if bytes.Contains(wire, []byte(`"tool_choice":"none"`)) {
+			if bytes.Contains(wire, []byte(`"call_id":"a"`)) {
+				t.Fatal("summary split unfinished turn")
+			}
+			return finished, nil
+		}
+		if !bytes.Contains(wire, []byte(`"call_id":"a"`)) || !bytes.Contains(wire, []byte(`"call_id":"b"`)) ||
+			!bytes.Contains(wire, []byte("Conversation checkpoint")) {
+			t.Fatal("checkpoint dropped parallel call results")
+		}
+		return finished, nil
+	})
+	for _, msg := range []store.Message{
+		{Role: "user", TurnID: "old", Text: "old"},
+		{Role: "assistant", TurnID: "old", Model: "model", Text: "done",
+			Usage:       []byte(`{"input_tokens":2800,"output_tokens":100}`),
+			OpaqueItems: []jsontext.Value{[]byte(`{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}`)}},
+		{Role: "user", TurnID: "current", Text: strings.Repeat("x", 800)},
+		{Role: "assistant", TurnID: "current", Model: "model",
+			Usage: []byte(`{"input_tokens":2900,"output_tokens":100}`),
+			OpaqueItems: []jsontext.Value{
+				[]byte(`{"type":"function_call","call_id":"a","name":"shell","arguments":"{}"}`),
+				[]byte(`{"type":"function_call","call_id":"b","name":"shell","arguments":"{}"}`),
+			},
+			ToolCalls: []store.ToolCall{{CallID: "a", Name: "shell", Arguments: `{}`}, {CallID: "b", Name: "shell", Arguments: `{}`}}},
+		{Role: "tool", TurnID: "current", ToolResults: []store.ToolResult{{CallID: "a", Output: strings.Repeat("y", 800)}}},
+		{Role: "tool", TurnID: "current", ToolResults: []store.ToolResult{{CallID: "b", Output: "two"}}},
+	} {
+		if _, err := a.sessions.Append("chat", msg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := a.Run(t.Context(), Turn{ChatID: "chat", ID: "current", Text: "ignored"}); err != nil || got != "done" {
+		t.Fatalf("resumed compaction: %q, %v", got, err)
+	}
+	if err := a.sessions.Close(); err != nil {
+		t.Fatal(err)
+	}
+	a = openAgent(t, dir, sandbox{}, new(outbox), func(context.Context, []byte) (string, error) {
+		t.Fatal("status called model")
+		return "", nil
+	})
+	saved, err := a.sessions.History(t.Context(), "chat")
+	if err != nil || !saved.Active[2].Unanchored || saved.Active[len(saved.Active)-1].Unanchored ||
+		string(saved.Active[2].Usage) != `{"input_tokens":2900,"output_tokens":100}` {
+		t.Fatalf("restart lost usage anchor boundary: %+v, %v", saved, err)
+	}
+}
+
+func TestCompactionAfterLiveToolResult(t *testing.T) {
+	calls := 0
+	a := openAgent(t, t.TempDir(), sandbox{exec: func(context.Context, protocol.ExecRequest) (*protocol.ExecResponse, error) {
+		return &protocol.ExecResponse{Stdout: strings.Repeat("y", 1100), ExitCode: new(int)}, nil
+	}}, new(outbox), func(_ context.Context, wire []byte) (string, error) {
+		calls++
+		switch calls {
+		case 1:
+			return command, nil
+		case 2:
+			if !bytes.Contains(wire, []byte(`"tool_choice":"none"`)) || bytes.Contains(wire, []byte(`"call_id":"two"`)) {
+				t.Fatal("summary included current tool round")
+			}
+			return finished, nil
+		default:
+			if !bytes.Contains(wire, []byte("Conversation checkpoint")) ||
+				!bytes.Contains(wire, []byte(`"call_id":"two"`)) || !bytes.Contains(wire, []byte(strings.Repeat("y", 1100))) {
+				t.Fatal("lost current live tool round")
+			}
+			return finished, nil
+		}
+	})
+	for _, msg := range []store.Message{
+		{Role: "user", TurnID: "old", Text: "old"},
+		{Role: "assistant", TurnID: "old", Model: "model", Text: "done",
+			Usage:       []byte(`{"input_tokens":2800,"output_tokens":100}`),
+			OpaqueItems: []jsontext.Value{[]byte(`{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}`)}},
+	} {
+		if _, err := a.sessions.Append("chat", msg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := a.Run(t.Context(), Turn{ChatID: "chat", ID: "current", Text: "continue"}); err != nil || got != "done" || calls != 3 {
+		t.Fatalf("live compaction: %q, %v, %d calls", got, err, calls)
+	}
+}
+
+func TestCompactionFailureDoesNotCommitNewTurn(t *testing.T) {
+	for _, mode := range []string{"incomplete", "too large", "persistence", "canceled"} {
+		t.Run(mode, func(t *testing.T) {
+			var a *Agent
+			a = openAgent(t, t.TempDir(), sandbox{}, new(outbox), func(ctx context.Context, wire []byte) (string, error) {
+				if !bytes.Contains(wire, []byte(`"tool_choice":"none"`)) {
+					t.Fatal("called model after compaction failure")
+				}
+				switch mode {
+				case "incomplete":
+					return strings.Replace(finished, `"completed"`, `"incomplete"`, 1), nil
+				case "too large":
+					return strings.Replace(finished, `"done"`, strings.Repeat("z", 14000), 1), nil
+				case "persistence":
+					return finished, a.sessions.Close()
+				case "canceled":
+					a.Stop("chat")
+					return finished, ctx.Err()
+				}
+				return "", nil
+			})
+			for _, msg := range []store.Message{
+				{Role: "user", TurnID: "old", Text: "old"},
+				{Role: "assistant", TurnID: "old", Model: "model", Text: "done",
+					Usage:       []byte(`{"input_tokens":2800,"output_tokens":100}`),
+					OpaqueItems: []jsontext.Value{[]byte(`{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}`)}},
+			} {
+				if _, err := a.sessions.Append("chat", msg); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, err := a.Run(t.Context(), Turn{ChatID: "chat", ID: "new", Text: strings.Repeat("x", 800)})
+			if err == nil {
+				t.Fatal("accepted compaction failure")
+			}
+			if mode == "persistence" {
+				if !errors.Is(err, store.ErrPersistence) {
+					t.Fatalf("lost persistence failure: %v", err)
+				}
+			} else if len(history(t, a, "chat")) != 2 {
+				t.Fatal("failed compaction changed conversation")
+			}
+		})
+	}
+}
+
 func TestToolLoopAcrossRestart(t *testing.T) {
 	dir := t.TempDir()
 	var photo bytes.Buffer

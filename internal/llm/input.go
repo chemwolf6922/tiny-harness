@@ -20,7 +20,7 @@ func (c *OpenAI) estimate(messages []store.Message) (int, error) {
 	var prefix uint64
 	tail := messages
 	for i, msg := range slices.Backward(messages) {
-		if msg.Role != "assistant" || msg.Model != c.cfg.Model || msg.Usage == nil {
+		if msg.Role != "assistant" || msg.Model != c.cfg.Model || msg.Usage == nil || msg.Unanchored {
 			continue
 		}
 		var usage responses.ResponseUsage
@@ -40,6 +40,18 @@ func (c *OpenAI) estimate(messages []store.Message) (int, error) {
 	}
 	var images uint64
 	for _, msg := range tail {
+		if msg.Unanchored && msg.Role == "assistant" && msg.Model == c.cfg.Model &&
+			msg.Usage != nil && len(msg.OpaqueItems) != 0 {
+			var usage responses.ResponseUsage
+			if json.Unmarshal(msg.Usage, &usage) != nil || !validUsage(usage) {
+				return 0, ErrInvalidRequest
+			}
+			if prefix > math.MaxInt || uint64(usage.OutputTokens) > math.MaxInt-prefix {
+				return 0, ErrInvalidRequest
+			}
+			prefix += uint64(usage.OutputTokens)
+			continue
+		}
 		textBytes += uint64(len(msg.Text))
 		images += uint64(len(msg.MediaRefs))
 		for _, call := range msg.ToolCalls {

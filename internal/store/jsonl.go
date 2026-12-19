@@ -38,6 +38,9 @@ type Message struct {
 	ToolResults []ToolResult     `json:"tool_results,omitempty"`
 	OpaqueItems []jsontext.Value `json:"opaque_items,omitempty"`
 	Usage       jsontext.Value   `json:"usage,omitzero"`
+	// Unanchored marks active replies whose original input was compacted.
+	// Keep their exact output usage, but do not reuse the old input count.
+	Unanchored bool `json:"-"`
 }
 
 type ToolCall struct {
@@ -60,6 +63,7 @@ type recordHeader struct {
 type Record struct {
 	recordHeader
 	Message
+	Checkpoint *Checkpoint `json:"-"`
 }
 
 func (m Message) valid() bool {
@@ -110,9 +114,11 @@ type Store struct {
 type journal struct {
 	mu sync.Mutex
 	position
-	round ToolRound
-	inbox inbox
-	err   error
+	round     ToolRound
+	inbox     inbox
+	err       error
+	completed uint64
+	through   uint64
 }
 
 type position struct {
@@ -248,6 +254,16 @@ func (s *Store) recoverJournal(chatID string) error {
 	defer file.Close()
 	j := new(journal)
 	pos, err := scan(file, chatID, &j.inbox, func(rec Record) error {
+		if rec.Checkpoint != nil {
+			if j.round.Pending() {
+				return errors.New("compaction interrupts a tool round")
+			}
+			j.through = rec.Checkpoint.ThroughSeq
+			return nil
+		}
+		if rec.Role == "assistant" && len(rec.ToolCalls) == 0 {
+			j.completed = rec.Seq
+		}
 		return j.round.Add(rec.Message)
 	})
 	if err != nil {
@@ -273,6 +289,7 @@ func (s *Store) recoverJournal(chatID string) error {
 func scan(r io.Reader, chatID string, inbox *inbox, visit func(Record) error) (position, error) {
 	reader := bufio.NewReader(r)
 	var pos position
+	var completed, through uint64
 	for {
 		line, err := reader.ReadBytes('\n')
 		if err == io.EOF {
@@ -293,6 +310,19 @@ func scan(r io.Reader, chatID string, inbox *inbox, visit func(Record) error) (p
 				return position{}, fmt.Errorf("invalid message record at byte %d", pos.size)
 			}
 			if err := visit(rec); err != nil {
+				return position{}, err
+			}
+			if rec.Role == "assistant" && len(rec.ToolCalls) == 0 {
+				completed = rec.Seq
+			}
+		case "compaction":
+			var rec checkpointRecord
+			if json.Unmarshal(line, &rec, json.RejectUnknownMembers(true)) != nil ||
+				!rec.Checkpoint.valid() || rec.ThroughSeq != completed || rec.ThroughSeq <= through {
+				return position{}, fmt.Errorf("invalid compaction record at byte %d", pos.size)
+			}
+			through = rec.ThroughSeq
+			if err := visit(Record{recordHeader: h, Checkpoint: &rec.Checkpoint}); err != nil {
 				return position{}, err
 			}
 		case "turn_intake":
@@ -366,6 +396,9 @@ func (s *Store) Append(chatID string, msg Message) (uint64, error) {
 		return 0, err
 	}
 	j.round = next
+	if msg.Role == "assistant" && len(msg.ToolCalls) == 0 {
+		j.completed = j.seq
+	}
 	return j.seq, nil
 }
 
@@ -422,6 +455,15 @@ func (s *Store) snapshot(chatID string) (*os.File, position, error) {
 // Replay streams only model messages from a fixed journal prefix. Intake
 // records share the sequence but are never part of the conversation.
 func (s *Store) Replay(chatID string, visit func(Record) error) error {
+	return s.replay(chatID, func(rec Record) error {
+		if rec.Checkpoint != nil {
+			return nil
+		}
+		return visit(rec)
+	})
+}
+
+func (s *Store) replay(chatID string, visit func(Record) error) error {
 	file, end, err := s.snapshot(chatID)
 	if err != nil || file == nil {
 		return err
