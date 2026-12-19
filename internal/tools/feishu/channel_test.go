@@ -51,6 +51,12 @@ func receiver(t *testing.T, dir string, counts func(context.Context, string) (st
 	})
 	api := testClient(t, "feishu", nil)
 	api.transport = withTenantToken(func(req *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(req.URL.Path, "/reactions") && req.Method == http.MethodPost {
+			return response(200, strings.NewReader(`{"code":0,"data":{"reaction_id":"reaction"}}`)), nil
+		}
+		if strings.HasSuffix(req.URL.Path, "/reactions/reaction") && req.Method == http.MethodDelete {
+			return response(200, strings.NewReader(`{"code":0}`)), nil
+		}
 		chat, ok := strings.CutPrefix(req.URL.Path, "/open-apis/im/v1/chats/")
 		if !ok || req.Method != http.MethodGet || req.Header.Get("Authorization") != "Bearer private-token" {
 			t.Error("unexpected Get Chat request")

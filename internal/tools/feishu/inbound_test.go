@@ -40,8 +40,16 @@ func TestSnapshotFailureLeavesIntakePending(t *testing.T) {
 	if err := jpeg.Encode(&source, image.NewGray(image.Rect(0, 0, 2, 2)), nil); err != nil {
 		t.Fatal(err)
 	}
+	reactions := r.api.transport
 	r.api = testClient(t, "feishu", func(string) *http.Response {
 		return response(200, bytes.NewReader(source.Bytes()))
+	})
+	resources := r.api.transport
+	r.api.transport = roundTrip(func(req *http.Request) (*http.Response, error) {
+		if strings.Contains(req.URL.Path, "/reactions") {
+			return reactions.RoundTrip(req)
+		}
+		return resources.RoundTrip(req)
 	})
 	stage := filepath.Join(dir, "media", ".freeze.tmp")
 	if err := os.Mkdir(stage, 0o700); err != nil {
