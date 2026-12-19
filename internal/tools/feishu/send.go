@@ -3,45 +3,138 @@
 package feishu
 
 import (
+	"bytes"
 	"context"
 	"encoding/json/v2"
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"path"
+	"strings"
 
 	"github.com/chemwolf6922/tiny-harness/internal/protocol"
+	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 )
 
-// SendMessage makes one Markdown send attempt. Nothing is retried or saved,
-// including when an error leaves remote delivery uncertain.
+// SendMessage makes one Markdown send attempt.
 func (c *Client) SendMessage(ctx context.Context, chatID, text string) error {
 	if err := protocol.ValidateChatID(chatID); err != nil {
 		return err
 	}
-	token, err := c.accessToken(ctx)
-	if err != nil {
-		return err
-	}
-	card, err := json.Marshal(map[string]any{
+	return c.send(ctx, chatID, larkim.MsgTypeInteractive, map[string]any{
 		"schema": "2.0",
 		"body": map[string]any{
 			"elements": []map[string]string{{"tag": "markdown", "content": text}},
 		},
 	})
+}
+
+// SendFile uploads the completed sandbox download, then sends only its Lark key.
+func (c *Client) SendFile(ctx context.Context, chatID, filename string, data []byte) error {
+	if err := protocol.ValidateChatID(chatID); err != nil {
+		return err
+	}
+	src := bytes.NewReader(data)
+	mediaType := http.DetectContentType(data)
+	switch mediaType {
+	case "image/png", "image/jpeg", "image/webp", "image/gif":
+		key, err := c.uploadImage(ctx, src)
+		if err != nil {
+			return fmt.Errorf("image upload failed: %w", err)
+		}
+		return c.send(ctx, chatID, larkim.MsgTypeImage, larkim.MessageImage{ImageKey: key})
+	}
+
+	name := path.Base(path.Clean(filename))
+	key, err := c.uploadFile(ctx, name, fileType(name, mediaType, data), src)
 	if err != nil {
-		return errors.New("feishu: cannot encode card")
+		return fmt.Errorf("file upload failed: %w", err)
+	}
+	return c.send(ctx, chatID, larkim.MsgTypeFile, larkim.MessageFile{FileKey: key})
+}
+
+func (c *Client) uploadImage(ctx context.Context, src io.Reader) (string, error) {
+	token, err := c.accessToken(ctx)
+	if err != nil {
+		return "", err
+	}
+	resp, err := c.sdk.Im.Image.Create(ctx, larkim.NewCreateImageReqBuilder().
+		Body(larkim.NewCreateImageReqBodyBuilder().
+			ImageType(larkim.CreateImageImageTypeMessage).Image(src).Build()).Build(), token.use)
+	if err != nil {
+		return "", c.rejected(token, sdkError(ctx, err))
+	}
+	if !resp.Success() {
+		return "", c.rejected(token, &HTTPError{StatusCode: resp.StatusCode, Code: resp.Code})
+	}
+	if resp.Data == nil || larkcore.StringValue(resp.Data.ImageKey) == "" {
+		return "", errors.New("feishu: missing image key")
+	}
+	return *resp.Data.ImageKey, nil
+}
+
+func (c *Client) uploadFile(ctx context.Context, name, kind string, src io.Reader) (string, error) {
+	token, err := c.accessToken(ctx)
+	if err != nil {
+		return "", err
+	}
+	resp, err := c.sdk.Im.File.Create(ctx, larkim.NewCreateFileReqBuilder().
+		Body(larkim.NewCreateFileReqBodyBuilder().
+			FileType(kind).FileName(name).File(src).Build()).Build(), token.use)
+	if err != nil {
+		return "", c.rejected(token, sdkError(ctx, err))
+	}
+	if !resp.Success() {
+		return "", c.rejected(token, &HTTPError{StatusCode: resp.StatusCode, Code: resp.Code})
+	}
+	if resp.Data == nil || larkcore.StringValue(resp.Data.FileKey) == "" {
+		return "", errors.New("feishu: missing file key")
+	}
+	return *resp.Data.FileKey, nil
+}
+
+func fileType(name, mediaType string, data []byte) string {
+	if mediaType == "application/pdf" {
+		return larkim.CreateFileFileTypePdf
+	}
+	// Only use a legacy Office extension for the shared MS-CFB container.
+	if bytes.HasPrefix(data, []byte("\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")) {
+		switch ext := strings.ToLower(path.Ext(name)); ext {
+		case ".doc", ".xls", ".ppt":
+			return ext[1:]
+		}
+	}
+	return larkim.CreateFileFileTypeStream
+}
+
+// Do not retry or save a send, even when delivery is uncertain.
+func (c *Client) send(ctx context.Context, chatID, kind string, content any) error {
+	token, err := c.accessToken(ctx)
+	if err != nil {
+		return fmt.Errorf("cannot send message: %w", err)
+	}
+	body, err := json.Marshal(content)
+	if err != nil {
+		return errors.New("feishu: cannot encode message")
 	}
 	resp, err := c.sdk.Im.Message.Create(ctx,
 		larkim.NewCreateMessageReqBuilder().ReceiveIdType("chat_id").
 			Body(larkim.NewCreateMessageReqBodyBuilder().
-				ReceiveId(chatID).MsgType("interactive").Content(string(card)).Build()).Build(), token.use)
+				ReceiveId(chatID).MsgType(kind).Content(string(body)).Build()).Build(), token.use)
 	if err != nil {
-		return c.rejected(token, sdkError(ctx, err))
+		err = c.rejected(token, sdkError(ctx, err))
+		if status, ok := errors.AsType[*HTTPError](err); ok && status.StatusCode/100 == 4 {
+			return fmt.Errorf("message rejected: %w", err)
+		}
+		return fmt.Errorf("message delivery unconfirmed: %w", err)
 	}
 	if !resp.Success() {
-		return c.rejected(token, &HTTPError{StatusCode: resp.StatusCode, Code: resp.Code})
+		return fmt.Errorf("message rejected: %w", c.rejected(token, &HTTPError{StatusCode: resp.StatusCode, Code: resp.Code}))
 	}
-	if resp.Data == nil || resp.Data.MessageId == nil || *resp.Data.MessageId == "" {
-		return errors.New("feishu: invalid send response")
+	if resp.Data == nil || larkcore.StringValue(resp.Data.MessageId) == "" {
+		return errors.New("feishu: message delivery unconfirmed: invalid send response")
 	}
 	return nil
 }

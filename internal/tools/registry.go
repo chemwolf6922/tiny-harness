@@ -14,14 +14,15 @@ import (
 
 type Registry struct {
 	sandbox Sandbox
+	sender  Sender
 	media   *store.Store
 }
 
-func New(sandbox Sandbox, media *store.Store) (*Registry, error) {
-	if sandbox == nil || media == nil {
-		return nil, errors.New("tools: sandbox and media store are required")
+func New(sandbox Sandbox, sender Sender, media *store.Store) (*Registry, error) {
+	if sandbox == nil || sender == nil || media == nil {
+		return nil, errors.New("tools: sandbox, sender and media store are required")
 	}
-	return &Registry{sandbox: sandbox, media: media}, nil
+	return &Registry{sandbox: sandbox, sender: sender, media: media}, nil
 }
 
 type result struct {
@@ -48,10 +49,11 @@ func failure(message string) result {
 func (r *Registry) Run(ctx context.Context, chatID string, step store.Message) (store.Message, error) {
 	results := make([]result, len(step.ToolCalls))
 	var wg sync.WaitGroup
-	// Input, EOF and kill for the same session must not race one another.
-	sessions := make(map[string][]func())
+	// Preserve chat delivery order and serialize input, EOF and kill within
+	// each shell session. Unrelated calls can still run concurrently.
+	groups := make(map[string][]func())
 	for i, call := range step.ToolCalls {
-		sessionID, run := r.prepare(ctx, chatID, call)
+		group, run := r.prepare(ctx, chatID, call)
 		execute := func() {
 			if err := ctx.Err(); err != nil {
 				results[i] = failure(err.Error())
@@ -59,13 +61,13 @@ func (r *Registry) Run(ctx context.Context, chatID string, step store.Message) (
 			}
 			results[i] = run()
 		}
-		if sessionID == "" {
+		if group == "" {
 			wg.Go(execute)
 		} else {
-			sessions[sessionID] = append(sessions[sessionID], execute)
+			groups[group] = append(groups[group], execute)
 		}
 	}
-	for _, group := range sessions {
+	for _, group := range groups {
 		wg.Go(func() {
 			for _, execute := range group {
 				execute()
