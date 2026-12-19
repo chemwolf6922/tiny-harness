@@ -71,7 +71,7 @@ jobs:
               test -f /context/go.mod && test ! -e /context/config.json
           EOF
 
-      - name: Smoke-test Compose startup and workspace persistence
+      - name: Smoke-test offline containers and workspace persistence
         run: |
           set -euo pipefail
           fixture=$(mktemp -d)
@@ -87,11 +87,10 @@ jobs:
           printf '%s\n' "$SMOKE_CONFIG" > "$fixture/config.json"
           chmod 600 "$fixture/config.json"
           if [[ $UID != 1000 ]]; then sudo chown 1000:1000 "$fixture/config.json"; fi
-          docker compose up --no-build --pull never --wait --wait-timeout 75
+          docker compose up --no-build --pull never --wait --wait-timeout 75 sandbox
+          docker compose create --no-build --pull never harness
           sandbox=$(docker compose ps -q sandbox)
-          harness=$(docker compose ps -q harness)
-          read -r -t 15 ready < <(docker logs --follow "$harness" 2>&1)
-          [[ $ready == *'"msg":"harness ready"'* ]]
+          harness=$(docker compose ps --all -q harness)
 
           docker network inspect "${COMPOSE_PROJECT_NAME}_harness_internal" |
             jq -e '.[0].Internal and .[0].Options["com.docker.network.bridge.name"] == "br-th-internal"'
@@ -114,12 +113,17 @@ jobs:
           [[ $(docker exec "$sandbox" stat -c %u:%g:%a /usr/local/bin/sandboxd) == 0:0:755 ]]
           docker exec "$sandbox" cat /workspace/AGENTS.md | cmp - docker/sandbox-agents.md
 
-          [[ $(docker exec "$harness" id -u) == 1000 ]]
-          [[ $(docker exec "$harness" id -g) == 1000 ]]
-          [[ $(docker exec "$harness" stat -c %u:%g:%a /data) == 1000:1000:700 ]]
-          [[ $(docker exec "$harness" stat -c %u:%g:%a /usr/local/bin/harness) == 0:0:755 ]]
-          docker stop --timeout 5 "$harness"
-          [[ $(docker inspect -f '{{.State.ExitCode}}' "$harness") == 0 ]]
+          [[ $(docker compose run --rm --no-deps --entrypoint id harness -u) == 1000 ]]
+          [[ $(docker compose run --rm --no-deps --entrypoint id harness -g) == 1000 ]]
+          [[ $(docker compose run --rm --no-deps --entrypoint stat harness -c %u:%g:%a /data) == 1000:1000:700 ]]
+          [[ $(docker compose run --rm --no-deps --entrypoint stat harness -c %u:%g:%a /usr/local/bin/harness) == 0:0:755 ]]
+          # A live harness now requires real Feishu credentials. Check the binary
+          # offline; SDK connection, recovery and shutdown run in the Go tests.
+          if output=$(docker compose run --rm --no-deps harness unexpected 2>&1); then
+            echo "Harness accepted unexpected arguments"
+            exit 1
+          fi
+          [[ $output == *'"error":"unexpected command arguments"'* ]]
 
           printf 'custom instructions\n' | docker exec -i "$sandbox" tee /workspace/AGENTS.md >/dev/null
           docker compose up --no-build --pull never --wait --wait-timeout 75 --force-recreate sandbox

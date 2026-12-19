@@ -22,6 +22,7 @@ import (
 
 type Client struct {
 	sdk         *lark.Client
+	domain      string
 	transport   http.RoundTripper
 	credentials larkcore.SelfBuiltTenantAccessTokenReq
 	token       atomic.Pointer[tenantToken]
@@ -49,6 +50,7 @@ func NewClient(cfg config.Feishu, logger *slog.Logger) (*Client, error) {
 		return nil, errors.New("feishu: invalid domain")
 	}
 	c := &Client{
+		domain:      baseURL,
 		transport:   http.DefaultTransport,
 		credentials: larkcore.SelfBuiltTenantAccessTokenReq{AppID: cfg.AppID, AppSecret: string(cfg.AppSecret)},
 		refresh:     make(chan struct{}, 1),
@@ -61,6 +63,33 @@ func NewClient(cfg config.Feishu, logger *slog.Logger) (*Client, error) {
 		lark.WithLogger(sdkLogger{logger}),
 	)
 	return c, nil
+}
+
+func (c *Client) BotOpenID(ctx context.Context) (string, error) {
+	token, err := c.accessToken(ctx)
+	if err != nil {
+		return "", err
+	}
+	resp, err := c.sdk.Get(ctx, "/open-apis/bot/v3/info", nil, larkcore.AccessTokenTypeTenant, token.use)
+	if err != nil {
+		return "", c.rejected(token, sdkError(ctx, err))
+	}
+	var body struct {
+		larkcore.CodeError
+		Bot struct {
+			OpenID string `json:"open_id"`
+		} `json:"bot"`
+	}
+	if err := json.Unmarshal(resp.RawBody, &body); err != nil {
+		return "", errors.New("feishu: invalid bot identity response")
+	}
+	if body.Code != 0 {
+		return "", c.rejected(token, &HTTPError{StatusCode: resp.StatusCode, Code: body.Code})
+	}
+	if strings.TrimSpace(body.Bot.OpenID) == "" {
+		return "", errors.New("feishu: missing bot identity")
+	}
+	return body.Bot.OpenID, nil
 }
 
 type HTTPError struct {
