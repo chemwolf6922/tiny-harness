@@ -319,7 +319,7 @@ func TestCompactionAfterLiveToolResult(t *testing.T) {
 }
 
 func TestCompactionFailureDoesNotCommitNewTurn(t *testing.T) {
-	for _, mode := range []string{"incomplete", "too large", "persistence", "canceled"} {
+	for _, mode := range []string{"incomplete", "refusal", "too large", "persistence", "canceled"} {
 		t.Run(mode, func(t *testing.T) {
 			var a *Agent
 			a = openAgent(t, t.TempDir(), sandbox{}, new(outbox), func(ctx context.Context, wire []byte) (string, error) {
@@ -329,6 +329,8 @@ func TestCompactionFailureDoesNotCommitNewTurn(t *testing.T) {
 				switch mode {
 				case "incomplete":
 					return strings.Replace(finished, `"completed"`, `"incomplete"`, 1), nil
+				case "refusal":
+					return strings.Replace(finished, `{"type":"output_text","text":"done"}`, `{"type":"refusal","refusal":"Cannot summarize"}`, 1), nil
 				case "too large":
 					return strings.Replace(finished, `"done"`, strings.Repeat("z", 14000), 1), nil
 				case "persistence":

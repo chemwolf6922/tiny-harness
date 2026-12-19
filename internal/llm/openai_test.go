@@ -72,6 +72,7 @@ func TestSummarizePreservesRequestPrefixAndDisablesTools(t *testing.T) {
 		t.Fatalf("summary prefix/tool choice: %s", summaryWire)
 	}
 	for _, body := range []string{
+		`{"status":"completed","usage":{"input_tokens":200,"output_tokens":2},"output":[{"type":"message","role":"assistant","content":[{"type":"refusal","refusal":"Cannot summarize"}]}]}`,
 		`{"status":"completed","usage":{"input_tokens":200,"output_tokens":2},"output":[{"type":"function_call","call_id":"a","name":"shell","arguments":"{}"}]}`,
 		`{"status":"completed","usage":{"input_tokens":200,"output_tokens":2},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":" " }]}]}`,
 		`{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":200,"output_tokens":2},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"partial"}]}]}`,
@@ -97,6 +98,37 @@ func TestCompactionUsesConfiguredInputBudget(t *testing.T) {
 		}
 	}
 }
+func TestNormalAdmissionReservesAFeasibleSummaryRequest(t *testing.T) {
+	c, err := NewOpenAI(settings(), "", nil, nil, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	estimate := c.cfg.ContextWindow - summaryHeadroom - minOutputTokens
+	history := []store.Message{{Role: "user", TurnID: "turn",
+		Text: strings.Repeat("x", estimate*7/2-int(c.staticBytes))}}
+	req, err := c.Prepare("chat", history)
+	if err != nil || req.params.MaxOutputTokens.Value != minOutputTokens {
+		t.Fatalf("near-window admission: %+v, %v", req, err)
+	}
+	history = append(history, store.Message{Role: "assistant", TurnID: "turn", Model: c.cfg.Model, Text: "done",
+		Usage:       []byte(fmt.Sprintf(`{"input_tokens":%d,"output_tokens":%d}`, estimate, minOutputTokens)),
+		OpaqueItems: []jsontext.Value{[]byte(`{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}`)},
+	})
+	c.http.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		var wire struct {
+			Budget int `json:"max_output_tokens"`
+		}
+		data, err := io.ReadAll(r.Body)
+		if err != nil || json.Unmarshal(data, &wire) != nil || wire.Budget != minOutputTokens {
+			t.Fatalf("summary did not fit reserved headroom: %s, %v", data, err)
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(completed))}, nil
+	})
+	if _, err := c.Summarize(t.Context(), "chat", history); err != nil {
+		t.Fatalf("admitted completed reply could not be summarized: %v", err)
+	}
+}
+
 func TestStatusUsesAdmissionEstimateAndSavedUsage(t *testing.T) {
 	c, err := NewOpenAI(settings(), "", nil, func(string) ([]byte, error) {
 		t.Fatal("status read frozen media")
@@ -150,6 +182,7 @@ const completed = `{"status":"completed","usage":{"input_tokens":200,"output_tok
 
 func TestPrepareToolFollowUp(t *testing.T) {
 	cfg := settings()
+	cfg.ContextWindow += summaryHeadroom
 	reads := 0
 	c, err := NewOpenAI(cfg, "fixed prompt", nil, func(string) ([]byte, error) {
 		reads++
@@ -168,7 +201,7 @@ func TestPrepareToolFollowUp(t *testing.T) {
 		},
 		{Role: "tool", TurnID: "t1", MediaRefs: []string{"chart"}, ToolResults: []store.ToolResult{{CallID: "a", Output: "abcdef"}}},
 	}
-	// 2,430 prior input + 16 output + 1,536 image + 2 text leaves exactly 16.
+	// Leave exactly 16 output tokens after reserving summary headroom.
 	req, err := c.Prepare("chat", history)
 	if err != nil || reads != 1 {
 		t.Fatalf("preparing frozen image: %d reads, %v", reads, err)

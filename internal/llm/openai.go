@@ -29,6 +29,9 @@ var (
 	ErrOutputLimit     = errors.New("llm: output token limit reached")
 )
 
+// The Responses API requires at least 16 max_output_tokens.
+const minOutputTokens = 16
+
 type HTTPError struct {
 	StatusCode int
 }
@@ -128,6 +131,10 @@ func skipRejectedBody(r *http.Request, next option.MiddlewareNext) (*http.Respon
 
 // Prepare assembles the complete input before the agent commits a new user turn.
 func (c *OpenAI) Prepare(chatID string, messages []store.Message) (*Request, error) {
+	return c.prepare(chatID, messages, true)
+}
+
+func (c *OpenAI) prepare(chatID string, messages []store.Message, reserveSummary bool) (*Request, error) {
 	if chatID == "" || len(messages) == 0 || messages[len(messages)-1].TurnID == "" {
 		return nil, ErrInvalidRequest
 	}
@@ -135,10 +142,13 @@ func (c *OpenAI) Prepare(chatID string, messages []store.Message) (*Request, err
 	if err != nil {
 		return nil, err
 	}
-	budget := min(c.cfg.MaxOutputTokens, c.cfg.ContextWindow-estimate)
+	available := c.cfg.ContextWindow - estimate
+	if reserveSummary {
+		available -= summaryHeadroom
+	}
+	budget := min(c.cfg.MaxOutputTokens, available)
 	// The Responses API sets a minimum of 16 for max_output_tokens. Rounding
 	// up would exceed either the configured output cap or the context window.
-	const minOutputTokens = 16
 	if budget < minOutputTokens {
 		return nil, fmt.Errorf("%w: Responses requires at least %d output tokens", ErrInvalidRequest, minOutputTokens)
 	}
