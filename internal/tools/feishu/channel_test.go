@@ -70,7 +70,7 @@ func receiver(t *testing.T, dir string, counts func(context.Context, string) (st
 
 func receive(r *Receiver, ctx context.Context, payload string) (*store.Intake, error) {
 	var work *store.Intake
-	d := r.Dispatcher(func(msg store.Intake) { work = &msg })
+	d := r.Dispatcher(func(msg store.Intake) { work = &msg }, func(error) {})
 	_, err := d.Do(ctx, []byte(payload))
 	return work, err
 }

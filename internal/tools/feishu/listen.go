@@ -5,7 +5,9 @@ package feishu
 import (
 	"context"
 	"errors"
+	"net/http"
 	"sync"
+	"time"
 
 	"github.com/chemwolf6922/tiny-harness/internal/store"
 	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
@@ -19,7 +21,9 @@ func (r *Receiver) Listen(ctx context.Context, runner Runner) error {
 	return r.listen(ctx, runner, func(ctx context.Context, events *dispatcher.EventDispatcher) error {
 		client := larkws.NewClient(r.api.credentials.AppID, r.api.credentials.AppSecret,
 			larkws.WithDomain(r.api.domain),
-			larkws.WithHttpClient(sdkHTTP{r.api}),
+			// Preserve the SDK's bootstrap-only HTTP timeout, including body
+			// reads, without bounding the long-lived WebSocket connection.
+			larkws.WithHttpClient(&http.Client{Transport: sdkHTTP{r.api}, Timeout: 10 * time.Second}),
 			larkws.WithLogger(sdkLogger{r.logger}),
 			larkws.WithLogLevel(larkcore.LogLevelWarn),
 			larkws.WithEventHandler(events),
@@ -53,7 +57,7 @@ func (r *Receiver) listen(parent context.Context, runner Runner, connect func(co
 	if ctx.Err() == nil {
 		// SDK errors can contain credential-bearing URLs or upstream bodies.
 		// Keep them out of startup errors as well as the SDK logger.
-		if err := connect(ctx, r.Dispatcher(start)); err != nil {
+		if err := connect(ctx, r.Dispatcher(start, cancel)); err != nil {
 			cancel(errors.New("feishu: websocket connection failed"))
 		} else if ctx.Err() == nil {
 			cancel(errors.New("feishu: websocket connection ended"))

@@ -7,11 +7,15 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/chemwolf6922/tiny-harness/internal/agent"
 	"github.com/gorilla/websocket"
@@ -84,6 +88,37 @@ func TestListenRecoversAndJoinsWorkers(t *testing.T) {
 }
 
 func TestListenFatalFailures(t *testing.T) {
+	t.Run("intake", func(t *testing.T) {
+		dir := t.TempDir()
+		r := receiver(t, dir, noLookup)
+		err := r.listen(t.Context(), runTurn(func(context.Context, agent.Turn) (string, error) {
+			t.Error("ran a worker without durable intake")
+			return "", nil
+		}), func(ctx context.Context, d *dispatcher.EventDispatcher) error {
+			for _, invalid := range [][]byte{
+				[]byte(`{}`),
+				textEvent(""),
+				[]byte(strings.Replace(string(textEvent("bad")), `"p2p"`, `"unknown"`, 1)),
+				[]byte(strings.Replace(string(textEvent("bad")), `"message_type":"text"`, `"message_type":""`, 1)),
+				[]byte(strings.Replace(string(textEvent("bad")), `"content":"{\"text\":\"hello\"}"`, `"content":""`, 1)),
+			} {
+				if _, err := d.Do(ctx, invalid); err == nil || ctx.Err() != nil {
+					t.Error("malformed event was accepted or stopped the listener")
+				}
+			}
+			path := filepath.Join(dir, "sessions", "chat.jsonl")
+			if err := os.WriteFile(path, []byte("unexpected journal contents"), 0o600); err != nil {
+				t.Error(err)
+			}
+			if _, err := d.Do(ctx, textEvent("first")); !errors.Is(err, errPersistIntake) || ctx.Err() == nil {
+				t.Errorf("intake persistence failure did not stop the listener: %v", err)
+			}
+			return ctx.Err()
+		})
+		if !errors.Is(err, errPersistIntake) {
+			t.Fatalf("lost fatal intake error: %v", err)
+		}
+	})
 	t.Run("worker", func(t *testing.T) {
 		r := receiver(t, t.TempDir(), noLookup)
 		err := r.listen(t.Context(), runTurn(func(context.Context, agent.Turn) (string, error) {
@@ -108,6 +143,63 @@ func TestListenFatalFailures(t *testing.T) {
 			}), func(context.Context, *dispatcher.EventDispatcher) error { return connectionErr })
 			if err == nil || strings.Contains(err.Error(), "private-") {
 				t.Fatalf("missing or unsafe connection error: %v", err)
+			}
+		})
+	}
+}
+
+func TestStartupRequestTimeouts(t *testing.T) {
+	for _, stage := range []string{"identity token headers", "identity bot body", "bootstrap headers", "bootstrap body"} {
+		t.Run(stage, func(t *testing.T) {
+			check := func(t *testing.T) {
+				r := receiver(t, t.TempDir(), noLookup)
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				started := time.Now()
+				r.api.transport = roundTrip(func(req *http.Request) (*http.Response, error) {
+					deadline, ok := req.Context().Deadline()
+					if !ok || time.Until(deadline) > 10*time.Second {
+						t.Error("startup request has no ten-second deadline")
+					}
+					if stage == "identity bot body" && strings.Contains(req.URL.Path, "tenant_access_token") {
+						return response(200, strings.NewReader(`{"code":0,"tenant_access_token":"private-token","expire":7200}`)), nil
+					}
+					if strings.HasSuffix(stage, "body") {
+						reader, writer := io.Pipe()
+						context.AfterFunc(req.Context(), func() {
+							writer.CloseWithError(req.Context().Err())
+							if strings.HasPrefix(stage, "bootstrap") {
+								cancel()
+							}
+						})
+						return response(200, reader), nil
+					}
+					<-req.Context().Done()
+					if strings.HasPrefix(stage, "bootstrap") {
+						cancel()
+					}
+					return nil, req.Context().Err()
+				})
+				if strings.HasPrefix(stage, "identity") {
+					if _, err := r.api.BotOpenID(ctx); !errors.Is(err, context.DeadlineExceeded) {
+						t.Fatalf("identity timeout: %v", err)
+					}
+				} else {
+					if err := r.Listen(ctx, runTurn(func(context.Context, agent.Turn) (string, error) {
+						t.Error("unexpected turn")
+						return "", nil
+					})); err != nil {
+						t.Fatalf("bootstrap shutdown: %v", err)
+					}
+				}
+				if elapsed := time.Since(started); strings.HasPrefix(stage, "identity") && elapsed != 10*time.Second {
+					t.Fatalf("did not preserve SDK's ten-second request budget: %s", elapsed)
+				}
+			}
+			if strings.HasPrefix(stage, "identity") {
+				synctest.Test(t, check)
+			} else {
+				check(t)
 			}
 		})
 	}

@@ -66,6 +66,10 @@ func NewClient(cfg config.Feishu, logger *slog.Logger) (*Client, error) {
 }
 
 func (c *Client) BotOpenID(ctx context.Context) (string, error) {
+	// Match the SDK's ten-second bootstrap budget for startup identity,
+	// including token acquisition and reading both response bodies.
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
 	token, err := c.accessToken(ctx)
 	if err != nil {
 		return "", err
@@ -214,6 +218,10 @@ func (c *Client) messages(ctx context.Context, id string) ([]*larkim.Message, er
 }
 
 type sdkHTTP struct{ client *Client }
+
+func (h sdkHTTP) RoundTrip(req *http.Request) (*http.Response, error) {
+	return h.Do(req)
+}
 
 func (h sdkHTTP) Do(req *http.Request) (*http.Response, error) {
 	// RoundTrip rejects redirects. Sanitizing transport errors here also
