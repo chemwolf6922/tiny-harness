@@ -3,12 +3,42 @@
 package store
 
 import (
+	"context"
 	"errors"
 	"maps"
 	"os"
 	"slices"
 	"time"
 )
+
+// ChatIDs lists saved sessions, not every chat the bot has joined. Empty
+// journals created by a read or rejected input are not saved sessions.
+func (s *Store) ChatIDs(ctx context.Context) ([]string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.lock == nil {
+		return nil, os.ErrClosed
+	}
+	ids := []string{}
+	s.journals.Range(func(key, value any) bool {
+		if ctx.Err() != nil {
+			return false
+		}
+		j := value.(*journal)
+		j.mu.Lock()
+		saved := j.size != 0
+		j.mu.Unlock()
+		if saved {
+			ids = append(ids, key.(string))
+		}
+		return true
+	})
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	slices.Sort(ids)
+	return ids, nil
+}
 
 // Intake is the part of a Feishu receive event needed to process it after
 // restart. MessageID, not the delivery's event ID, is also the agent turn ID.

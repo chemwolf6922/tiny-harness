@@ -61,6 +61,7 @@ func (s sandbox) Download(_ context.Context, chat, path string, dst io.Writer) (
 }
 
 type outbox struct {
+	tools.Sender
 	sent         []string
 	afterMessage func() error
 }

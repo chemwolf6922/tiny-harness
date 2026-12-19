@@ -4,6 +4,7 @@ package store
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -15,6 +16,79 @@ import (
 	"testing/synctest"
 	"time"
 )
+
+func TestChatIDsSurviveRestartWithoutReadingHistory(t *testing.T) {
+	dir := t.TempDir()
+	s := openStore(t, dir)
+	if ids, err := s.ChatIDs(t.Context()); err != nil || ids == nil || len(ids) != 0 {
+		t.Fatalf("empty store: %v, %v", ids, err)
+	}
+	if err := s.Replay("empty", func(Record) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Enqueue(incoming("z_group", "first")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Finish("z_group", "first"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.MarkCommand("command", "status"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Append("a_legacy", Message{Role: "user", TurnID: "turn", Text: "private-history"}); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"a_legacy", "command", "z_group"}
+	check := func() {
+		t.Helper()
+		ids, err := s.ChatIDs(t.Context())
+		if err != nil || !reflect.DeepEqual(ids, want) {
+			t.Fatalf("saved chats: %v, %v", ids, err)
+		}
+		ids[0] = "changed"
+	}
+	check()
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if ids, err := s.ChatIDs(t.Context()); !errors.Is(err, os.ErrClosed) || ids != nil {
+		t.Fatalf("closed store: %v, %v", ids, err)
+	}
+	s = openStore(t, dir)
+	check()
+	// Enumeration must not read the journal or expose message contents.
+	if err := os.Rename(filepath.Join(dir, "sessions", "a_legacy.jsonl"), filepath.Join(dir, "saved.jsonl")); err != nil {
+		t.Fatal(err)
+	}
+	check()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if ids, err := s.ChatIDs(ctx); !errors.Is(err, context.Canceled) || ids != nil {
+		t.Fatalf("canceled enumeration: %v, %v", ids, err)
+	}
+}
+
+func TestChatIDsConcurrentIntake(t *testing.T) {
+	s := openStore(t, t.TempDir())
+	var wg sync.WaitGroup
+	for _, id := range []string{"a", "b", "c"} {
+		wg.Go(func() {
+			if _, err := s.Enqueue(incoming(id, "first")); err != nil {
+				t.Error(err)
+			}
+			if _, err := s.ChatIDs(t.Context()); err != nil {
+				t.Error(err)
+			}
+			if _, err := s.Finish(id, "first"); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	if ids, err := s.ChatIDs(t.Context()); err != nil || !slices.Equal(ids, []string{"a", "b", "c"}) {
+		t.Fatalf("lost concurrent chats: %v, %v", ids, err)
+	}
+}
 
 func incoming(chatID, messageID string) Intake {
 	return Intake{

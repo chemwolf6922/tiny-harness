@@ -26,6 +26,82 @@ import (
 
 var _ tools.Sender = (*Client)(nil)
 
+func TestChatName(t *testing.T) {
+	for _, domain := range []string{"feishu", "lark"} {
+		t.Run(domain, func(t *testing.T) {
+			c := testClient(t, domain, nil)
+			calls := 0
+			body := `{"code":0,"data":{"name":"Finance \"reports\"\nnext"}}`
+			c.transport = withTenantToken(func(req *http.Request) (*http.Response, error) {
+				calls++
+				host := "open.feishu.cn"
+				if domain == "lark" {
+					host = "open.larksuite.com"
+				}
+				if req.Method != http.MethodGet || req.URL.Scheme != "https" || req.URL.Host != host ||
+					req.URL.RequestURI() != "/open-apis/im/v1/chats/oc_chat" ||
+					req.Header.Get("Authorization") != "Bearer private-token" {
+					t.Fatal("unexpected SDK Get Chat request")
+				}
+				return response(200, strings.NewReader(body)), nil
+			})
+			if name, err := c.ChatName(t.Context(), "oc_chat"); err != nil || name != "Finance \"reports\"\nnext" || calls != 1 {
+				t.Fatalf("title: %q, %v, calls=%d", name, err, calls)
+			}
+			if _, err := c.ChatName(t.Context(), "../private-chat"); err == nil || calls != 1 {
+				t.Fatal("looked up invalid chat ID")
+			}
+			for _, bad := range []string{
+				`{"code":0}`, `{"code":0,"data":{}}`, `{"code":0,"data":{"name":" "}}`,
+				`{"code":999,"msg":"private-upstream-body"}`, `private-invalid-json`,
+			} {
+				body = bad
+				before := calls
+				if name, err := c.ChatName(t.Context(), "oc_chat"); err == nil || name != "" ||
+					strings.Contains(err.Error(), "private-") || calls != before+1 {
+					t.Fatalf("masked or leaked lookup failure: %q, %v", name, err)
+				}
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			before := calls
+			if _, err := c.ChatName(ctx, "oc_chat"); !errors.Is(err, context.Canceled) || calls != before {
+				t.Fatalf("ignored cancellation: %v", err)
+			}
+			c.transport = withTenantToken(func(*http.Request) (*http.Response, error) {
+				return response(403, strings.NewReader(`{"code":999,"msg":"private-error"}`)), nil
+			})
+			if _, err := c.ChatName(t.Context(), "oc_chat"); err == nil || err.Error() != "feishu: HTTP 403 (code 999)" {
+				t.Fatalf("wrong HTTP error: %v", err)
+			}
+		})
+	}
+}
+
+func TestChatNameDeadlineAndTransportFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := testClient(t, "feishu", nil)
+		calls := 0
+		c.transport = withTenantToken(func(req *http.Request) (*http.Response, error) {
+			calls++
+			<-req.Context().Done()
+			return nil, req.Context().Err()
+		})
+		start := time.Now()
+		if _, err := c.ChatName(t.Context(), "oc_chat"); !errors.Is(err, context.DeadlineExceeded) ||
+			time.Since(start) != 10*time.Second || calls != 1 {
+			t.Fatalf("lookup budget: %v, elapsed=%v, calls=%d", err, time.Since(start), calls)
+		}
+		c.transport = withTenantToken(func(*http.Request) (*http.Response, error) {
+			calls++
+			return nil, errors.New("private-token-in-transport-error")
+		})
+		if _, err := c.ChatName(t.Context(), "oc_chat"); err == nil || strings.Contains(err.Error(), "private-") || calls != 2 {
+			t.Fatalf("retried or leaked transport failure: %v, calls=%d", err, calls)
+		}
+	})
+}
+
 func messageContent(t *testing.T, data []byte, kind string) string {
 	t.Helper()
 	var request struct {

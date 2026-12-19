@@ -25,10 +25,12 @@ type Sandbox interface {
 	Download(context.Context, string, string, io.Writer) (int64, error)
 }
 
-// Sender makes one attempt and returns only errors safe to show the model.
+// Sender delivers to and looks up chats, returning only model-safe errors.
+// Delivery makes one attempt.
 type Sender interface {
 	SendMessage(ctx context.Context, chatID, text string) error
 	SendFile(ctx context.Context, chatID, filename string, data []byte) error
+	ChatName(ctx context.Context, chatID string) (string, error)
 }
 
 const (
@@ -38,11 +40,16 @@ const (
 	shellInput  = "shell_input"
 	shellKill   = "shell_kill"
 	viewImage   = "view_image"
+	listChats   = "list_chats"
 )
 
 // Definitions returns a fresh, deterministic set of model-visible functions.
 func Definitions(search config.Search) []llm.Tool {
 	definitions := []llm.Tool{
+		{
+			Name: listChats, Description: "List saved chat sessions with their current Feishu/Lark titles and workspace paths. Use this to find files from another trusted chat. Title lookup errors are reported per chat; this does not fetch messages or list every chat the bot has joined.",
+			Parameters: []byte(`{"type":"object","additionalProperties":false,"required":[],"properties":{}}`),
+		},
 		{
 			Name: sendFile, Description: "Send a workspace file to the current chat. PNG, JPEG, WebP and GIF images appear inline.",
 			Parameters: []byte(`{
@@ -123,6 +130,12 @@ func invalidArguments() result {
 // policy belong to the harness, never to the model's argument object.
 func (r *Registry) prepare(ctx context.Context, chatID string, call store.ToolCall) (group string, run func() result) {
 	switch call.Name {
+	case listChats:
+		var args struct{}
+		if !decode(call.Arguments, &args) {
+			return "", invalidArguments
+		}
+		return "", func() result { return r.listChats(ctx) }
 	case webSearch:
 		if r.search.TavilyAPIKey == "" {
 			return "", func() result { return failure("web search is disabled") }

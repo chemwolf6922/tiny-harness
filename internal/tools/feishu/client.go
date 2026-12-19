@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/chemwolf6922/tiny-harness/internal/config"
+	"github.com/chemwolf6922/tiny-harness/internal/protocol"
 	lark "github.com/larksuite/oapi-sdk-go/v3"
 	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
@@ -164,21 +165,48 @@ func (c *Client) rejected(token *tenantToken, err error) error {
 }
 
 func (c *Client) memberCounts(ctx context.Context, chatID string) (string, string, error) {
-	token, err := c.accessToken(ctx)
+	data, err := c.chat(ctx, chatID)
 	if err != nil {
 		return "", "", err
 	}
+	return larkcore.StringValue(data.UserCount), larkcore.StringValue(data.BotCount), nil
+}
+
+// ChatName uses the same SDK Get Chat operation as group admission.
+func (c *Client) ChatName(ctx context.Context, chatID string) (string, error) {
+	if err := protocol.ValidateChatID(chatID); err != nil {
+		return "", err
+	}
+	// Match the SDK bootstrap budget, including token and response bodies.
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	data, err := c.chat(ctx, chatID)
+	if err != nil {
+		return "", err
+	}
+	name := larkcore.StringValue(data.Name)
+	if strings.TrimSpace(name) == "" {
+		return "", errors.New("feishu: chat title unavailable")
+	}
+	return name, nil
+}
+
+func (c *Client) chat(ctx context.Context, chatID string) (*larkim.GetChatRespData, error) {
+	token, err := c.accessToken(ctx)
+	if err != nil {
+		return nil, err
+	}
 	resp, err := c.sdk.Im.Chat.Get(ctx, larkim.NewGetChatReqBuilder().ChatId(chatID).Build(), token.use)
 	if err != nil {
-		return "", "", c.rejected(token, sdkError(ctx, err))
+		return nil, c.rejected(token, sdkError(ctx, err))
 	}
 	if !resp.Success() {
-		return "", "", c.rejected(token, &HTTPError{StatusCode: resp.StatusCode, Code: resp.Code})
+		return nil, c.rejected(token, &HTTPError{StatusCode: resp.StatusCode, Code: resp.Code})
 	}
 	if resp.Data == nil {
-		return "", "", errors.New("feishu: invalid chat response")
+		return nil, errors.New("feishu: invalid chat response")
 	}
-	return larkcore.StringValue(resp.Data.UserCount), larkcore.StringValue(resp.Data.BotCount), nil
+	return resp.Data, nil
 }
 
 func (c *Client) resource(ctx context.Context, messageID string, file attachment) ([]byte, error) {

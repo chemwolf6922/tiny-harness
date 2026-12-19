@@ -56,6 +56,94 @@ func (s stubSandbox) Download(ctx context.Context, chat, path string, dst io.Wri
 type stubSender struct {
 	file    func(string) error
 	message func(string) error
+	chat    func(string) (string, error)
+}
+
+func (s stubSender) ChatName(_ context.Context, chatID string) (string, error) {
+	return s.chat(chatID)
+}
+
+func TestListChats(t *testing.T) {
+	dir := t.TempDir()
+	r := registry(t, dir, stubSandbox{})
+	run := func() string {
+		t.Helper()
+		reply, err := r.Run(t.Context(), "current", step(store.ToolCall{CallID: "list", Name: "list_chats", Arguments: `{}`}))
+		if err != nil || len(reply.ToolResults) != 1 || len(reply.MediaRefs) != 0 {
+			t.Fatalf("list chats: %+v, %v", reply, err)
+		}
+		return reply.ToolResults[0].Output
+	}
+	if output := run(); output != `{"chats":[]}` {
+		t.Fatalf("empty list: %s", output)
+	}
+	for _, id := range []string{"z_group", "a_direct"} {
+		if _, err := r.media.Append(id, store.Message{Role: "user", TurnID: "turn", Text: "private-history"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := r.media.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var err error
+	r.media, err = store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.media.Close()
+	var lookups []string
+	r.sender = stubSender{chat: func(id string) (string, error) {
+		lookups = append(lookups, id)
+		if id == "z_group" {
+			return "", errors.New("feishu: HTTP 403 (code 999)")
+		}
+		return "Finance \"reports\"\nnext", nil
+	}}
+	var got struct {
+		Chats []chat `json:"chats"`
+	}
+	output := run()
+	if err := json.Unmarshal([]byte(output), &got, json.RejectUnknownMembers(true)); err != nil {
+		t.Fatal(err)
+	}
+	if len(lookups) != 2 || strings.Join(lookups, ",") != "a_direct,z_group" || len(got.Chats) != 2 ||
+		got.Chats[0] != (chat{ChatID: "a_direct", Name: "Finance \"reports\"\nnext", Workspace: "/workspace/chats/a_direct"}) ||
+		got.Chats[1] != (chat{ChatID: "z_group", Workspace: "/workspace/chats/z_group", Error: "feishu: HTTP 403 (code 999)"}) ||
+		strings.Contains(output, "private-") {
+		t.Fatalf("wrong chat discovery: %s, lookups=%v", output, lookups)
+	}
+	r.sender = stubSender{chat: func(string) (string, error) { return "renamed", nil }}
+	if output := run(); !strings.Contains(output, `"name":"renamed"`) || strings.Contains(output, "Finance") {
+		t.Fatalf("cached a stale title: %s", output)
+	}
+	if err := r.media.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if output := run(); !strings.Contains(output, `"error"`) || strings.Contains(output, `"chats"`) {
+		t.Fatalf("masked storage failure: %s", output)
+	}
+}
+
+func TestListChatsCancellationStopsLookups(t *testing.T) {
+	r := registry(t, t.TempDir(), stubSandbox{})
+	for _, id := range []string{"a", "b"} {
+		if _, err := r.media.MarkCommand(id, "status"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	calls := 0
+	r.sender = stubSender{chat: func(string) (string, error) {
+		calls++
+		cancel()
+		return "", ctx.Err()
+	}}
+	reply, err := r.Run(ctx, "current", step(store.ToolCall{CallID: "list", Name: "list_chats", Arguments: `{}`}))
+	if !errors.Is(err, context.Canceled) || calls != 1 || len(reply.ToolResults) != 1 ||
+		!strings.Contains(reply.ToolResults[0].Output, `"error"`) {
+		t.Fatalf("continued canceled discovery: %+v, %v, calls=%d", reply, err, calls)
+	}
 }
 
 func (s stubSender) SendMessage(_ context.Context, _, text string) error {
@@ -310,6 +398,10 @@ func TestModelArgumentBoundary(t *testing.T) {
 	}
 	r := registry(t, t.TempDir(), stubSandbox{})
 	calls := []store.ToolCall{
+		{Name: "list_chats", Arguments: `{"chat_id":"other"}`},
+		{Name: "list_chats", Arguments: `null`},
+		{Name: "list_chats", Arguments: `[]`},
+		{Name: "list_chats", Arguments: `{}{}`},
 		{Name: "send_message", Arguments: `{"text":"hello","chat_id":"other"}`},
 		{Name: "send_message", Arguments: `{"is_progress":true}`},
 		{Name: "send_message", Arguments: `{"text":"hello","is_progress":null}`},
