@@ -51,13 +51,23 @@ func (r *Receiver) listen(parent context.Context, runner Runner, connect func(co
 			}
 		})
 	}
+	status := func(chatID string) {
+		workers.Go(func() {
+			if err := r.sendStatus(ctx, chatID, runner); err != nil {
+				if errors.Is(err, store.ErrPersistence) && ctx.Err() == nil {
+					cancel(err)
+				}
+				r.logger.ErrorContext(ctx, "feishu: status failed", "chat_id", chatID, "error", err)
+			}
+		})
+	}
 	for _, msg := range ready {
 		start(msg)
 	}
 	if ctx.Err() == nil {
 		// SDK errors can contain credential-bearing URLs or upstream bodies.
 		// Keep them out of startup errors as well as the SDK logger.
-		if err := connect(ctx, r.Dispatcher(start, cancel)); err != nil {
+		if err := connect(ctx, r.dispatcher(start, status, cancel)); err != nil {
 			cancel(errors.New("feishu: websocket connection failed"))
 		} else if ctx.Err() == nil {
 			cancel(errors.New("feishu: websocket connection ended"))

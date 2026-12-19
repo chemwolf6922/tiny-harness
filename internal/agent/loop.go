@@ -22,6 +22,7 @@ type Agent struct {
 	sessions *store.Store
 	client   llm.Client
 	tools    *tools.Registry
+	status   func([]store.Message) (string, error)
 
 	active sync.Map // chat ID -> context.CancelFunc
 }
@@ -45,7 +46,31 @@ func New(cfg config.Config, sessions *store.Store, sandbox tools.Sandbox, sender
 	if err != nil {
 		return nil, err
 	}
-	return &Agent{sessions: sessions, client: client, tools: registry}, nil
+	return &Agent{sessions: sessions, client: client, tools: registry, status: client.Status}, nil
+}
+
+// Status reads only saved messages; it never calls the model or replays tools.
+func (a *Agent) Status(ctx context.Context, chatID string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	var history []store.Message
+	err := a.sessions.Replay(chatID, func(rec store.Record) error {
+		history = append(history, rec.Message)
+		return ctx.Err()
+	})
+	if err != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		return "", fmt.Errorf("%w: status replay: %w", store.ErrPersistence, err)
+	}
+	text, err := a.status(history)
+	if err != nil {
+		return "", err
+	}
+	_, active := a.active.Load(chatID)
+	return fmt.Sprintf("Chat/session: %s\nAgent turn active: %t\n%s", chatID, active, text), nil
 }
 
 // Run is called by the one worker selected by Store.Enqueue or ReadyIntakes.

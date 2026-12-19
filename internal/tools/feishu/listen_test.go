@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/chemwolf6922/tiny-harness/internal/agent"
+	"github.com/chemwolf6922/tiny-harness/internal/protocol"
 	"github.com/chemwolf6922/tiny-harness/internal/store"
 	"github.com/gorilla/websocket"
 	"github.com/larksuite/oapi-sdk-go/v3/event/dispatcher"
@@ -28,6 +29,203 @@ func textEvent(id string) []byte {
 	return []byte(fmt.Sprintf(`{"schema":"2.0","header":{"event_type":"im.message.receive_v1"},
 		"event":{"sender":{"sender_type":"user","sender_id":{"open_id":"user"}},
 		"message":{"chat_type":"p2p","chat_id":"chat","message_id":%q,"message_type":"text","content":"{\"text\":\"hello\"}"}}}`, id))
+}
+
+type reportingRunner struct {
+	Runner
+	status func(context.Context, string) (string, error)
+}
+
+func (r reportingRunner) Status(ctx context.Context, chatID string) (string, error) {
+	return r.status(ctx, chatID)
+}
+
+func TestStatusAdmissionDeduplicationAndPersistence(t *testing.T) {
+	for _, test := range []struct {
+		name, text                           string
+		group, mention, wantStatus, wantWork bool
+	}{
+		{name: "direct", text: " /status ", wantStatus: true},
+		{name: "mentioned group", text: "@_user_1 /status", group: true, mention: true, wantStatus: true},
+		{name: "unmentioned group", text: "/status", group: true},
+		{name: "arguments", text: "/status now", wantWork: true},
+		{name: "embedded", text: "please /status", wantWork: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir := t.TempDir()
+			r := receiver(t, dir, func(context.Context, string) (string, string, error) { return "2", "1", nil })
+			count, work := 0, 0
+			dispatch := func() *dispatcher.EventDispatcher {
+				return r.dispatcher(func(store.Intake) { work++ }, func(chatID string) {
+					if chatID != "chat" {
+						t.Fatal(chatID)
+					}
+					count++
+				}, func(error) { t.Fatal("unexpected persistence failure") })
+			}
+			event := strings.Replace(string(textEvent("status")), "hello", test.text, 1)
+			if test.group {
+				event = strings.Replace(event, `"p2p"`, `"group"`, 1)
+			}
+			if test.mention {
+				event = strings.Replace(event, `"message_type":"text"`,
+					`"mentions":[{"key":"@_user_1","id":{"open_id":"ou_bot"},"name":"bot"}],"message_type":"text"`, 1)
+			}
+			for range 2 {
+				if _, err := dispatch().Do(t.Context(), []byte(event)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if (count == 1) != test.wantStatus || (work == 1) != test.wantWork {
+				t.Fatalf("status=%d, work=%d", count, work)
+			}
+			if test.wantStatus {
+				if err := r.sessions.Close(); err != nil {
+					t.Fatal(err)
+				}
+				r = receiver(t, dir, noLookup)
+				if _, err := dispatch().Do(t.Context(), []byte(event)); err != nil {
+					t.Fatal(err)
+				}
+				if count != 1 {
+					t.Fatal("replayed status after restart")
+				}
+			}
+		})
+	}
+	r := receiver(t, t.TempDir(), noLookup)
+	if err := r.sessions.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var fatal error
+	d := r.dispatcher(func(store.Intake) { t.Fatal("queued status") }, func(string) { t.Fatal("sent before sync") }, func(err error) { fatal = err })
+	_, err := d.Do(t.Context(), []byte(strings.Replace(string(textEvent("status")), "hello", "/status", 1)))
+	if !errors.Is(err, errPersistIntake) || !errors.Is(fatal, errPersistIntake) {
+		t.Fatalf("status persistence failure: %v, %v", err, fatal)
+	}
+}
+
+func TestStatusBypassesBusyFIFOAndJoinsShutdown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := receiver(t, t.TempDir(), noLookup)
+		enqueueText(t, r, "chat", "first", `{"text":"one"}`)
+		enqueueText(t, r, "chat", "second", `{"text":"two"}`)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		turnStarted, statusStarted := make(chan struct{}), make(chan struct{})
+		joined := false
+		runner := reportingRunner{
+			Runner: runTurn(func(ctx context.Context, turn agent.Turn) (string, error) {
+				if turn.ID != "first" {
+					t.Error("status advanced FIFO")
+				}
+				close(turnStarted)
+				<-ctx.Done()
+				return "", ctx.Err()
+			}),
+			status: func(ctx context.Context, chatID string) (string, error) {
+				if chatID != "chat" {
+					t.Error(chatID)
+				}
+				close(statusStarted)
+				<-ctx.Done()
+				joined = true
+				return "", ctx.Err()
+			},
+		}
+		err := r.listen(ctx, runner, func(ctx context.Context, d *dispatcher.EventDispatcher) error {
+			<-turnStarted
+			event := []byte(strings.Replace(string(textEvent("status")), "hello", "/status", 1))
+			if _, err := d.Do(ctx, event); err != nil {
+				t.Fatal(err)
+			}
+			<-statusStarted
+			if _, err := d.Do(ctx, event); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+			cancel()
+			<-ctx.Done()
+			return nil
+		})
+		if err != nil || !joined {
+			t.Fatalf("shutdown: %v, joined=%t", err, joined)
+		}
+		ready, err := r.sessions.ReadyIntakes()
+		if err != nil || len(ready) != 1 || ready[0].MessageID != "first" {
+			t.Fatalf("status disturbed FIFO: %+v, %v", ready, err)
+		}
+	})
+}
+
+func TestStatusTypedHealthAndOneShotDelivery(t *testing.T) {
+	for _, healthFails := range []bool{false, true} {
+		for _, sendFails := range []bool{false, true} {
+			r := receiver(t, t.TempDir(), noLookup)
+			r.health = func(ctx context.Context) (*protocol.HealthResponse, error) {
+				deadline, ok := ctx.Deadline()
+				if !ok || time.Until(deadline) > 5*time.Second {
+					t.Error("missing health deadline")
+				}
+				if healthFails {
+					return nil, errors.New("private-health-error")
+				}
+				return &protocol.HealthResponse{OK: true, DiskFreeMB: 123, Version: "private-sandbox-version"}, nil
+			}
+			sends := 0
+			r.api.transport = withTenantToken(func(req *http.Request) (*http.Response, error) {
+				sends++
+				deadline, ok := req.Context().Deadline()
+				if !ok || time.Until(deadline) > 10*time.Second {
+					t.Error("missing delivery deadline")
+				}
+				body, err := io.ReadAll(req.Body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if strings.Contains(string(body), "private-") {
+					t.Fatal("exposed untrusted health diagnostics")
+				}
+				want := "Sandbox disk free MB: 123"
+				if healthFails {
+					want = "Sandbox health: unavailable"
+				}
+				if !strings.Contains(string(body), want) {
+					t.Fatalf("status missing %q: %s", want, body)
+				}
+				if !sendFails {
+					return response(200, strings.NewReader(`{"code":0,"data":{"message_id":"om_sent"}}`)), nil
+				}
+				return response(403, strings.NewReader(`{"code":999,"msg":"private-upstream-error"}`)), nil
+			})
+			err := r.sendStatus(t.Context(), "chat", reportingRunner{status: func(context.Context, string) (string, error) { return "report", nil }})
+			if (err != nil) != sendFails || (err != nil && strings.Contains(err.Error(), "private-")) || sends != 1 {
+				t.Fatalf("delivery not one-shot/sanitized: %v, sends=%d", err, sends)
+			}
+		}
+	}
+}
+
+func TestStatusReplayFailureStopsListener(t *testing.T) {
+	r := receiver(t, t.TempDir(), noLookup)
+	runner := reportingRunner{
+		Runner: runTurn(func(context.Context, agent.Turn) (string, error) {
+			t.Fatal("status reached model runner")
+			return "", nil
+		}),
+		status: func(context.Context, string) (string, error) { return "", store.ErrPersistence },
+	}
+	err := r.listen(t.Context(), runner, func(ctx context.Context, d *dispatcher.EventDispatcher) error {
+		event := []byte(strings.Replace(string(textEvent("status")), "hello", "/status", 1))
+		if _, err := d.Do(ctx, event); err != nil {
+			t.Fatal(err)
+		}
+		<-ctx.Done()
+		return nil
+	})
+	if !errors.Is(err, store.ErrPersistence) {
+		t.Fatalf("status replay failure: %v", err)
+	}
 }
 
 func TestStopBypassesFIFOAndDeduplicates(t *testing.T) {

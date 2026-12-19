@@ -121,6 +121,47 @@ func history(t *testing.T, a *Agent, chatID string) []store.Message {
 	return messages
 }
 
+func TestStatusAcrossRestartAndActiveToolRound(t *testing.T) {
+	dir := t.TempDir()
+	provider := func(context.Context, []byte) (string, error) {
+		t.Fatal("status called model")
+		return "", nil
+	}
+	a := openAgent(t, dir, sandbox{}, &outbox{}, provider)
+	for _, msg := range []store.Message{
+		{TurnID: "turn", Role: "user", Text: "private-user"},
+		{TurnID: "turn", Role: "assistant", Model: "model", Text: "private-assistant",
+			ToolCalls: []store.ToolCall{{CallID: "call", Name: "shell", Arguments: `{"cmd":"private-command"}`}},
+			Usage:     []byte(`{"input_tokens":200,"output_tokens":10,"input_tokens_details":{"cached_tokens":100}}`)},
+	} {
+		if _, err := a.sessions.Append("chat", msg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a.active.Store("chat", context.CancelFunc(func() { t.Fatal("status stopped agent") }))
+	text, err := a.Status(t.Context(), "chat")
+	if err != nil || !strings.Contains(text, "Agent turn active: true") ||
+		!strings.Contains(text, "Cached / input tokens: 100 / 200") || strings.Contains(text, "private-") {
+		t.Fatalf("active status: %s, %v", text, err)
+	}
+	if err := a.sessions.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Status(t.Context(), "chat"); !errors.Is(err, store.ErrPersistence) {
+		t.Fatalf("status persistence failure: %v", err)
+	}
+	a = openAgent(t, dir, sandbox{}, &outbox{}, provider)
+	text, err = a.Status(t.Context(), "chat")
+	if err != nil || !strings.Contains(text, "Agent turn active: false") ||
+		!strings.Contains(text, "Prompt cache hit rate: 50.00%") {
+		t.Fatalf("restarted status: %s, %v", text, err)
+	}
+	text, err = a.Status(t.Context(), "other")
+	if err != nil || !strings.Contains(text, "Cached / input tokens: 0 / 0") {
+		t.Fatalf("other chat status: %s, %v", text, err)
+	}
+}
+
 const (
 	mixed = `{"status":"completed","usage":{"input_tokens":900,"output_tokens":100},"output":[
 		{"type":"reasoning","encrypted_content":"private-reasoning\u002f+=="},

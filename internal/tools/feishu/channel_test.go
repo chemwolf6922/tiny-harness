@@ -17,6 +17,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/chemwolf6922/tiny-harness/internal/protocol"
 	"github.com/chemwolf6922/tiny-harness/internal/store"
 )
 
@@ -67,7 +68,9 @@ func receiver(t *testing.T, dir string, counts func(context.Context, string) (st
 		}
 		return response(200, strings.NewReader(fmt.Sprintf(`{"code":0,"data":{"user_count":%q,"bot_count":%q}}`, users, bots))), nil
 	})
-	r, err := NewReceiver(s, "ou_bot", api, noUpload, slog.New(slog.NewJSONHandler(&logs, nil)))
+	r, err := NewReceiver(s, "ou_bot", api, noUpload, func(context.Context) (*protocol.HealthResponse, error) {
+		return &protocol.HealthResponse{OK: true}, nil
+	}, slog.New(slog.NewJSONHandler(&logs, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}

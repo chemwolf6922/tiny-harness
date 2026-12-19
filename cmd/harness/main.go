@@ -50,7 +50,7 @@ func run(ctx context.Context, logger *slog.Logger) error {
 		if err != nil {
 			return err
 		}
-		receiver, err := feishu.NewReceiver(sessions, botID, api, sandbox.Upload, logger)
+		receiver, err := feishu.NewReceiver(sessions, botID, api, sandbox.Upload, sandbox.Health, logger)
 		if err != nil {
 			return err
 		}
