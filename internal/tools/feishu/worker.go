@@ -51,6 +51,7 @@ func (r *Receiver) runIntake(parent context.Context, msg store.Intake, runner Ru
 	defer cancel()
 	r.active.Store(msg.ChatID, cancel)
 	defer r.active.Delete(msg.ChatID)
+	defer r.thinking(ctx, msg)()
 	turn, err := r.workerTurn(ctx, msg)
 	if err != nil {
 		return err

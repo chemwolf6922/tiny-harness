@@ -208,7 +208,11 @@ func TestStopCancelsAttachmentPreparation(t *testing.T) {
 	}
 	enqueueText(t, r, "chat", "second", `{"text":"next"}`)
 	preparing := make(chan struct{})
+	transport := r.api.transport
 	r.api.transport = withTenantToken(func(req *http.Request) (*http.Response, error) {
+		if strings.Contains(req.URL.Path, "/reactions") {
+			return transport.RoundTrip(req)
+		}
 		if req.URL.Path != "/open-apis/im/v1/messages/file/resources/key" {
 			t.Error("unexpected resource request")
 		}
@@ -461,7 +465,11 @@ func TestListenSDKWebSocketAcknowledgesBeforeTurnFinishes(t *testing.T) {
 		<-ctx.Done()
 	}))
 	defer server.Close()
-	r.api.transport = roundTrip(func(req *http.Request) (*http.Response, error) {
+	transport := r.api.transport
+	r.api.transport = withTenantToken(func(req *http.Request) (*http.Response, error) {
+		if strings.Contains(req.URL.Path, "/reactions") {
+			return transport.RoundTrip(req)
+		}
 		if req.URL.String() != "https://open.feishu.cn"+larkws.GenEndpointUri {
 			t.Errorf("unexpected bootstrap destination: %s", req.URL.Host)
 		}
