@@ -202,9 +202,11 @@ func TestWriteFileAtomicAndOpenFileForRead(t *testing.T) {
 		t.Errorf("FileHandle.CopyTo after concurrent growth = %d, %v", n, err)
 	}
 
-	// Upload 0-byte file and nil reader.
-	if _, n, err := w.WriteFileAtomic(t.Context(), "c1", "inbox/empty.bin", nil); err != nil || n != 0 {
-		t.Fatalf("WriteFileAtomic(nil) = (%d, %v), want (0, nil)", n, err)
+	if _, n, err := w.WriteFileAtomic(t.Context(), "c1", "inbox/empty.bin", strings.NewReader("")); err != nil || n != 0 {
+		t.Fatalf("empty file = (%d, %v), want (0, nil)", n, err)
+	}
+	if _, _, err := w.WriteFileAtomic(t.Context(), "c1", "inbox/nested/greeting.txt", nil); err == nil {
+		t.Fatal("missing reader replaced an existing file")
 	}
 
 	// Upload via absolute workspace path (e.g. /workspace/INDEX.md).
@@ -216,6 +218,16 @@ func TestWriteFileAtomicAndOpenFileForRead(t *testing.T) {
 	// Not found returns ErrNotFound.
 	if _, err := w.OpenFileForRead("c1", "inbox/missing.txt"); !errors.Is(err, ErrNotFound) {
 		t.Errorf("OpenFileForRead(missing) err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestDownloadDoesNotInitializeChat(t *testing.T) {
+	w := newTestWorkspace(t)
+	if _, err := w.OpenFileForRead("unseen", "missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing file: %v", err)
+	}
+	if _, err := w.root.Stat("chats/unseen"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("read changed the workspace: %v", err)
 	}
 }
 
@@ -273,6 +285,24 @@ func TestWriteFileAtomicReplacementAndRollback(t *testing.T) {
 	// Parent path component is a regular file -> ErrInvalidPath (not 500).
 	if _, _, err := w.WriteFileAtomic(t.Context(), "c1", "inbox/target.bin/child.txt", strings.NewReader("x")); !errors.Is(err, ErrInvalidPath) {
 		t.Errorf("WriteFileAtomic(parent is regular file) err = %v, want ErrInvalidPath", err)
+	}
+}
+
+func TestReadlinkPinnedWithUnderreportedSize(t *testing.T) {
+	w := newTestWorkspace(t)
+	if err := w.root.Symlink("relative/target", "link"); err != nil {
+		t.Fatal(err)
+	}
+	f, err := w.root.OpenFile("link", oPath, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := w.root.Remove("link"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := readlinkPinned(f, 0); err != nil || got != "relative/target" {
+		t.Fatalf("pinned link: %q, %v", got, err)
 	}
 }
 
@@ -632,7 +662,7 @@ func TestCreateSpoolFile(t *testing.T) {
 		t.Errorf("existing spool file modified/removed: %q (err=%v)", string(spoolBytes), err)
 	}
 
-	// Planted FIFO fails immediately with ErrNotRegularFile without blocking or unlinking.
+	// A collision fails without opening or removing the existing FIFO.
 	spoolFIFO := filepath.Join(tmpDir, "tool_call_fifo.txt")
 	if err := syscall.Mkfifo(spoolFIFO, 0o600); err != nil {
 		t.Fatalf("Mkfifo: %v", err)
@@ -647,23 +677,23 @@ func TestCreateSpoolFile(t *testing.T) {
 	}()
 	select {
 	case err := <-fifoDone:
-		if !errors.Is(err, ErrNotRegularFile) {
-			t.Errorf("CreateSpoolFile(planted FIFO) err = %v, want ErrNotRegularFile", err)
+		if !errors.Is(err, ErrInvalidPath) {
+			t.Errorf("CreateSpoolFile(planted FIFO) err = %v, want ErrInvalidPath", err)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("CreateSpoolFile(planted FIFO) blocked instead of failing immediately")
 	}
 
-	// Existing directory at spool path fails with ErrNotRegularFile and is NOT removed.
+	// Existing directories are not removed.
 	dirAtSpool := filepath.Join(tmpDir, "tool_call_dir.txt")
 	if err := os.Mkdir(dirAtSpool, 0o755); err != nil {
 		t.Fatalf("Mkdir spool dir: %v", err)
 	}
-	if fDir, _, err := w.CreateSpoolFile("c1", "call_dir"); !errors.Is(err, ErrNotRegularFile) {
+	if fDir, _, err := w.CreateSpoolFile("c1", "call_dir"); !errors.Is(err, ErrInvalidPath) {
 		if fDir != nil {
 			fDir.Close()
 		}
-		t.Errorf("CreateSpoolFile(existing dir) err = %v, want ErrNotRegularFile", err)
+		t.Errorf("CreateSpoolFile(existing dir) err = %v, want ErrInvalidPath", err)
 	}
 	if fi, err := os.Stat(dirAtSpool); err != nil || !fi.IsDir() {
 		t.Errorf("expected directory %s to remain intact, err=%v", dirAtSpool, err)
@@ -759,7 +789,7 @@ func TestDiskFreeMB(t *testing.T) {
 	}
 }
 
-func TestIsPathEscapeErrorIgnoresFilename(t *testing.T) {
+func TestRootErrorPreservesIOFailures(t *testing.T) {
 	spoofed := &os.PathError{
 		Op:   "openat",
 		Path: "path escapes from parent",
@@ -774,19 +804,6 @@ func TestIsPathEscapeErrorIgnoresFilename(t *testing.T) {
 	}
 }
 
-func namedStage(t *testing.T, root *os.Root) *stagedFile {
-	t.Helper()
-	dir, err := root.Open(".")
-	if err != nil {
-		t.Fatal(err)
-	}
-	tmp, err := openNamedStagedFile(root, dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return tmp
-}
-
 func TestCanceledUploadBeforePublication(t *testing.T) {
 	for _, named := range []bool{false, true} {
 		for _, existing := range []bool{false, true} {
@@ -797,23 +814,19 @@ func TestCanceledUploadBeforePublication(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				var tmp *stagedFile
-				if named {
-					tmp = namedStage(t, ws.root)
-				} else {
-					var err error
-					tmp, err = openStagedFile(ws.root)
-					if err != nil {
-						t.Fatal(err)
-					}
-				}
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				src := readerFunc(func(buf []byte) (int, error) {
 					cancel()
 					return copy(buf, "replacement"), io.EOF
 				})
-				if _, err := tmp.upload(ctx, "doc", src); !errors.Is(err, context.Canceled) {
+				var err error
+				if named {
+					_, err = namedStage(t, ws.root).upload(ctx, "doc", src)
+				} else {
+					_, _, err = ws.WriteFileAtomic(ctx, "chat", ws.RootDir()+"/doc", src)
+				}
+				if !errors.Is(err, context.Canceled) {
 					t.Fatalf("upload error = %v, want cancellation", err)
 				}
 				data, err := ws.root.ReadFile("doc")
@@ -828,7 +841,51 @@ func TestCanceledUploadBeforePublication(t *testing.T) {
 	}
 }
 
-func TestCommitNamedUploadDetectsStagingReplacement(t *testing.T) {
+func namedStage(t *testing.T, root *os.Root) *stagedFile {
+	t.Helper()
+	file, err := openNamedStagedFile(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return file
+}
+
+func TestNamedStagePublication(t *testing.T) {
+	w := newTestWorkspace(t)
+	for _, contents := range []string{"initial", "replacement"} {
+		tmp := namedStage(t, w.root)
+		staged := tmp.name
+		n, err := tmp.upload(t.Context(), "doc", strings.NewReader(contents))
+		if err != nil || n != int64(len(contents)) {
+			t.Fatalf("upload: %d, %v", n, err)
+		}
+		if got, err := w.root.ReadFile("doc"); err != nil || string(got) != contents {
+			t.Fatalf("published %q, %v", got, err)
+		}
+		if _, err := w.root.Lstat(staged); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("staging entry not removed: %v", err)
+		}
+	}
+}
+
+func TestUploadDetectsStagingTruncation(t *testing.T) {
+	w := newTestWorkspace(t)
+	tmp := namedStage(t, w.root)
+	src := io.MultiReader(strings.NewReader("payload"), readerFunc(func([]byte) (int, error) {
+		if err := tmp.file.Truncate(0); err != nil {
+			t.Fatal(err)
+		}
+		return 0, io.EOF
+	}))
+	if _, err := tmp.upload(t.Context(), "new", src); err == nil {
+		t.Fatal("truncated upload succeeded")
+	}
+	if _, err := w.root.Stat("new"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("published truncated upload: %v", err)
+	}
+}
+
+func TestUploadDetectsStagingReplacement(t *testing.T) {
 	for _, readErr := range []error{io.EOF, io.ErrUnexpectedEOF} {
 		t.Run(readErr.Error(), func(t *testing.T) {
 			ws := newTestWorkspace(t)
@@ -923,24 +980,8 @@ func TestSeedFileIfMissing(t *testing.T) {
 	}
 }
 
-func TestSeedNamedFallbackLinksPinnedInode(t *testing.T) {
+func TestSeedRejectsStagingReplacement(t *testing.T) {
 	w := newTestWorkspace(t)
-
-	// Normal fallback seed creates the file and cleans up staging entry.
-	created, err := namedStage(t, w.root).seed("AGENTS.md", strings.NewReader("# Fallback\n"))
-	if err != nil || !created {
-		t.Fatalf("first seed = (%v, %v), want (true, nil)", created, err)
-	}
-	got, err := os.ReadFile(filepath.Join(w.RootDir(), "AGENTS.md"))
-	if err != nil || string(got) != "# Fallback\n" {
-		t.Fatalf("AGENTS.md = %q (err=%v)", string(got), err)
-	}
-
-	// Second seed returns (false, nil) without overwriting.
-	created, err = namedStage(t, w.root).seed("AGENTS.md", strings.NewReader("overwrite"))
-	if err != nil || created {
-		t.Fatalf("second seed = (%v, %v), want (false, nil)", created, err)
-	}
 
 	// Concurrent replacement of the staging entry mid-stream must NOT publish
 	// the replacement file under the target name.
@@ -969,7 +1010,7 @@ func TestSeedNamedFallbackLinksPinnedInode(t *testing.T) {
 		return 0, io.EOF
 	})
 
-	created, err = namedStage(t, w.root).seed("REPLACED.md", swapReader)
+	created, err := namedStage(t, w.root).seed("REPLACED.md", swapReader)
 	if err == nil || created {
 		t.Fatalf("seed(replaced staging) = (%v, %v), want (false, error)", created, err)
 	}
