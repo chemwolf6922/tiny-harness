@@ -18,6 +18,12 @@ import (
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 )
 
+func (c *Client) sendCommandReply(ctx context.Context, chatID, text string) error {
+	ctx, cancel := context.WithTimeout(ctx, sdkRequestTimeout)
+	defer cancel()
+	return c.SendMessage(ctx, chatID, text)
+}
+
 // SendMessage makes one Markdown send attempt.
 func (c *Client) SendMessage(ctx context.Context, chatID, text string) error {
 	if err := protocol.ValidateChatID(chatID); err != nil {

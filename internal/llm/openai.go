@@ -40,13 +40,6 @@ func (err *HTTPError) Error() string {
 	return fmt.Sprintf("llm: HTTP %d", err.StatusCode)
 }
 
-type Client interface {
-	Prepare(chatID string, messages []store.Message) (*Request, error)
-	Respond(context.Context, *Request) (*store.Message, error)
-	NeedsCompaction([]store.Message) (bool, error)
-	Summarize(context.Context, string, []store.Message) (*store.Message, error)
-}
-
 type Request struct {
 	turnID string
 	params responses.ResponseNewParams
@@ -131,22 +124,27 @@ func skipRejectedBody(r *http.Request, next option.MiddlewareNext) (*http.Respon
 
 // Prepare assembles the complete input before the agent commits a new user turn.
 func (c *OpenAI) Prepare(chatID string, messages []store.Message) (*Request, error) {
-	return c.prepare(chatID, messages, true)
+	return c.prepare(chatID, messages, summaryHeadroom)
 }
 
-func (c *OpenAI) prepare(chatID string, messages []store.Message, reserveSummary bool) (*Request, error) {
-	if chatID == "" || len(messages) == 0 || messages[len(messages)-1].TurnID == "" {
-		return nil, ErrInvalidRequest
-	}
+func (c *OpenAI) outputBudget(messages []store.Message, headroom int) (int, error) {
 	estimate, err := c.estimate(messages)
+	available := max(0, c.cfg.ContextWindow-estimate)
+	return min(c.cfg.MaxOutputTokens, available-headroom), err
+}
+
+func (c *OpenAI) prepare(chatID string, messages []store.Message, headroom int) (*Request, error) {
+	budget, err := c.outputBudget(messages, headroom)
 	if err != nil {
 		return nil, err
 	}
-	available := c.cfg.ContextWindow - estimate
-	if reserveSummary {
-		available -= summaryHeadroom
+	return c.request(chatID, messages, budget)
+}
+
+func (c *OpenAI) request(chatID string, messages []store.Message, budget int) (*Request, error) {
+	if chatID == "" || len(messages) == 0 || messages[len(messages)-1].TurnID == "" {
+		return nil, ErrInvalidRequest
 	}
-	budget := min(c.cfg.MaxOutputTokens, available)
 	// The Responses API sets a minimum of 16 for max_output_tokens. Rounding
 	// up would exceed either the configured output cap or the context window.
 	if budget < minOutputTokens {
@@ -188,5 +186,5 @@ func (c *OpenAI) Respond(ctx context.Context, req *Request) (*store.Message, err
 	if json.Unmarshal(data, &body) != nil {
 		return nil, ErrInvalidResponse
 	}
-	return c.decode(ctx, &body, req.turnID)
+	return c.decode(ctx, &body, req)
 }

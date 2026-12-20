@@ -55,8 +55,9 @@ func TestSummarizePreservesRequestPrefixAndDisablesTools(t *testing.T) {
 		}
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(completed))}, nil
 	})
-	if _, err := c.Summarize(t.Context(), "chat", history); err != nil {
-		t.Fatal(err)
+	result, err := c.Summarize(t.Context(), "chat", history)
+	if err != nil || result.Text != "hello" || len(result.OpaqueItems) != 0 {
+		t.Fatalf("summary result: %+v, %v", result, err)
 	}
 	var old, summary map[string]jsontext.Value
 	if json.Unmarshal(previous, &old) != nil || json.Unmarshal(summaryWire, &summary) != nil {
@@ -73,6 +74,7 @@ func TestSummarizePreservesRequestPrefixAndDisablesTools(t *testing.T) {
 	}
 	for _, body := range []string{
 		`{"status":"completed","usage":{"input_tokens":200,"output_tokens":2},"output":[{"type":"message","role":"assistant","content":[{"type":"refusal","refusal":"Cannot summarize"}]}]}`,
+		`{"status":"completed","usage":{"input_tokens":200,"output_tokens":2},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"some text"},{"type":"refusal","refusal":"Cannot summarize"}]}]}`,
 		`{"status":"completed","usage":{"input_tokens":200,"output_tokens":2},"output":[{"type":"function_call","call_id":"a","name":"shell","arguments":"{}"}]}`,
 		`{"status":"completed","usage":{"input_tokens":200,"output_tokens":2},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":" " }]}]}`,
 		`{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":200,"output_tokens":2},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"partial"}]}]}`,
@@ -93,9 +95,13 @@ func TestCompactionUsesConfiguredInputBudget(t *testing.T) {
 	}
 	budget := c.cfg.ContextWindow - c.cfg.MaxOutputTokens - summaryHeadroom
 	for _, tokens := range []int{budget, budget + 1} {
-		needed, err := c.NeedsCompaction([]store.Message{{Role: "user", Text: strings.Repeat("x", tokens*7/2-int(c.staticBytes))}})
-		if err != nil || needed != (tokens == budget+1) {
-			t.Fatalf("budget boundary at %d: %t, %v", tokens, needed, err)
+		req, err := c.PrepareFull("chat", []store.Message{{TurnID: "turn", Role: "user", Text: strings.Repeat("x", tokens*7/2-int(c.staticBytes))}})
+		if tokens == budget {
+			if err != nil || req.params.MaxOutputTokens.Value != int64(c.cfg.MaxOutputTokens) {
+				t.Fatalf("full output at budget boundary: %+v, %v", req, err)
+			}
+		} else if !errors.Is(err, ErrContextLength) {
+			t.Fatalf("accepted over-budget input: %v", err)
 		}
 	}
 }
@@ -119,8 +125,8 @@ func TestLowOutputCapTriggersRecoverableCompaction(t *testing.T) {
 	if _, err := c.Prepare("chat", history); !errors.Is(err, ErrInvalidRequest) {
 		t.Fatalf("fixture should exceed normal admission: %v", err)
 	}
-	if needed, err := c.NeedsCompaction(history); err != nil || !needed {
-		t.Fatalf("recoverable input skipped compaction: %t, %v", needed, err)
+	if _, err := c.PrepareFull("chat", history); !errors.Is(err, ErrContextLength) {
+		t.Fatalf("recoverable input skipped compaction: %v", err)
 	}
 	c.http.Transport = roundTrip(func(*http.Request) (*http.Response, error) {
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(completed))}, nil
@@ -175,7 +181,8 @@ func TestStatusUsesAdmissionEstimateAndSavedUsage(t *testing.T) {
 			OpaqueItems: []jsontext.Value{[]byte(`{"private":"reasoning"}`)}},
 		{Role: "user", Text: "abcdefg", MediaRefs: []string{"private-media"}},
 	}
-	text, err := c.Status(messages)
+	history := store.History{Active: messages, Usage: []jsontext.Value{messages[0].Usage, messages[1].Usage}}
+	text, err := c.Status(history)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -189,12 +196,12 @@ func TestStatusUsesAdmissionEstimateAndSavedUsage(t *testing.T) {
 	if strings.Contains(text, "private") || strings.Contains(text, "previous-model") {
 		t.Fatal("status exposed saved content")
 	}
-	text, err = c.Status(nil)
+	text, err = c.Status(store.History{})
 	if err != nil || !strings.Contains(text, "not available (no input tokens recorded)") {
 		t.Fatalf("empty status: %s, %v", text, err)
 	}
-	messages[0].Usage = []byte(`{"input_tokens":"100","output_tokens":10}`)
-	if _, err := c.Status(messages); !errors.Is(err, ErrInvalidRequest) {
+	history.Usage[0] = []byte(`{"input_tokens":"100","output_tokens":10}`)
+	if _, err := c.Status(history); !errors.Is(err, ErrInvalidRequest) {
 		t.Fatalf("accepted invalid saved usage: %v", err)
 	}
 }
@@ -233,6 +240,9 @@ func TestPrepareToolFollowUp(t *testing.T) {
 		{Role: "tool", TurnID: "t1", MediaRefs: []string{"chart"}, ToolResults: []store.ToolResult{{CallID: "a", Output: "abcdef"}}},
 	}
 	// Leave exactly 16 output tokens after reserving summary headroom.
+	if _, err := c.PrepareFull("chat", history); !errors.Is(err, ErrContextLength) || reads != 0 {
+		t.Fatalf("loaded media before compaction: %d reads, %v", reads, err)
+	}
 	req, err := c.Prepare("chat", history)
 	if err != nil || reads != 1 {
 		t.Fatalf("preparing frozen image: %d reads, %v", reads, err)

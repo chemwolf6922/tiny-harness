@@ -5,7 +5,6 @@ package feishu
 import (
 	"context"
 	"errors"
-	"time"
 
 	"github.com/chemwolf6922/tiny-harness/internal/store"
 	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
@@ -13,8 +12,7 @@ import (
 )
 
 func (c *Client) addThinking(ctx context.Context, messageID string) (string, error) {
-	// Match the SDK's ten-second request budget, including token and body reads.
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, sdkRequestTimeout)
 	defer cancel()
 	token, err := c.accessToken(ctx)
 	if err != nil {
@@ -38,7 +36,7 @@ func (c *Client) addThinking(ctx context.Context, messageID string) (string, err
 }
 
 func (c *Client) removeThinking(ctx context.Context, messageID, reactionID string) error {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, sdkRequestTimeout)
 	defer cancel()
 	token, err := c.accessToken(ctx)
 	if err != nil {

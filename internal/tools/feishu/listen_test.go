@@ -562,8 +562,12 @@ func TestListenFatalFailures(t *testing.T) {
 func TestStartupRequestTimeouts(t *testing.T) {
 	for _, stage := range []string{"identity token headers", "identity bot body", "bootstrap headers", "bootstrap body"} {
 		t.Run(stage, func(t *testing.T) {
-			check := func(t *testing.T) {
-				r := receiver(t, t.TempDir(), noLookup)
+			r := receiver(t, t.TempDir(), noLookup)
+			var client *larkws.Client
+			if strings.HasPrefix(stage, "bootstrap") {
+				client = r.webSocket(dispatcher.NewEventDispatcher("", ""))
+			}
+			synctest.Test(t, func(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				started := time.Now()
@@ -581,39 +585,29 @@ func TestStartupRequestTimeouts(t *testing.T) {
 						reader, writer := io.Pipe()
 						context.AfterFunc(req.Context(), func() {
 							writer.CloseWithError(req.Context().Err())
-							if strings.HasPrefix(stage, "bootstrap") {
+							if client != nil {
 								cancel()
 							}
 						})
 						return response(200, reader), nil
 					}
 					<-req.Context().Done()
-					if strings.HasPrefix(stage, "bootstrap") {
+					if client != nil {
 						cancel()
 					}
 					return nil, req.Context().Err()
 				})
-				if strings.HasPrefix(stage, "identity") {
+				if client == nil {
 					if _, err := r.api.BotOpenID(ctx); !errors.Is(err, context.DeadlineExceeded) {
 						t.Fatalf("identity timeout: %v", err)
 					}
-				} else {
-					if err := r.Listen(ctx, runTurn(func(context.Context, agent.Turn) (string, error) {
-						t.Error("unexpected turn")
-						return "", nil
-					})); err != nil {
-						t.Fatalf("bootstrap shutdown: %v", err)
-					}
+				} else if err := client.Start(ctx); err != nil && !errors.Is(err, context.Canceled) {
+					t.Fatalf("bootstrap shutdown: %v", err)
 				}
-				if elapsed := time.Since(started); strings.HasPrefix(stage, "identity") && elapsed != 10*time.Second {
+				if elapsed := time.Since(started); elapsed != 10*time.Second {
 					t.Fatalf("did not preserve SDK's ten-second request budget: %s", elapsed)
 				}
-			}
-			if strings.HasPrefix(stage, "identity") {
-				synctest.Test(t, check)
-			} else {
-				check(t)
-			}
+			})
 		})
 	}
 }

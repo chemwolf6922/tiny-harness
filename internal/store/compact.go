@@ -6,7 +6,7 @@ import (
 	"context"
 	"encoding/json/jsontext"
 	"errors"
-	"slices"
+	"fmt"
 	"strings"
 )
 
@@ -40,22 +40,43 @@ func (s *Store) Compact(chatID string, checkpoint Checkpoint) error {
 	if j.err != nil {
 		return j.err
 	}
-	if !checkpoint.valid() || checkpoint.ThroughSeq != j.completed || checkpoint.ThroughSeq <= j.through ||
-		j.round.Pending() {
+	if !checkpoint.valid() || checkpoint.ThroughSeq != j.completed || j.round.Pending() {
 		return errors.New("invalid compaction boundary or checkpoint")
 	}
 	if err := j.write(s.dir, chatID, checkpointRecord{j.header("compaction"), checkpoint}); err != nil {
 		return err
 	}
-	j.through = checkpoint.ThroughSeq
+	j.completed = 0
 	return nil
 }
 
 // History reads one fixed journal prefix. Usage retains token accounting from
 // all model calls without keeping archived conversation content in memory.
 type History struct {
-	Active []Record
-	Usage  []Message
+	Active     []Message
+	Usage      []jsontext.Value
+	completed  int
+	throughSeq uint64
+}
+
+func (h History) Completed() []Message {
+	return h.Active[:h.completed]
+}
+
+func (h *History) ReplaceCompleted(summary Message) Checkpoint {
+	cp := Checkpoint{ThroughSeq: h.throughSeq, Summary: summary.Text, Model: summary.Model, Usage: summary.Usage}
+	h.apply(cp)
+	return cp
+}
+
+func (h *History) apply(cp Checkpoint) {
+	tail := h.Active[h.completed:]
+	for index := range tail {
+		tail[index].Unanchored = true
+	}
+	h.Active = append([]Message{{Role: "user", Text: "Conversation checkpoint:\n" + cp.Summary}}, tail...)
+	h.Usage = append(h.Usage, cp.Usage)
+	h.completed, h.throughSeq = 0, 0
 }
 
 func (s *Store) History(ctx context.Context, chatID string) (History, error) {
@@ -68,20 +89,20 @@ func (s *Store) History(ctx context.Context, chatID string) (History, error) {
 			return err
 		}
 		if cp := rec.Checkpoint; cp != nil {
-			history.Usage = append(history.Usage, Message{Role: "assistant", Model: cp.Model, Usage: cp.Usage})
-			tail := slices.DeleteFunc(history.Active, func(rec Record) bool { return rec.Seq <= cp.ThroughSeq })
-			for i := range tail {
-				tail[i].Unanchored = true
-			}
-			summary := Record{Message: Message{Role: "user", Text: "Conversation checkpoint:\n" + cp.Summary}}
-			history.Active = append([]Record{summary}, tail...)
-		} else {
-			if rec.Role == "assistant" && rec.Usage != nil {
-				history.Usage = append(history.Usage, Message{Role: rec.Role, Model: rec.Model, Usage: rec.Usage})
-			}
-			history.Active = append(history.Active, rec)
+			history.apply(*cp)
+			return nil
+		}
+		history.Active = append(history.Active, rec.Message)
+		if rec.CompletesTurn() {
+			history.completed, history.throughSeq = len(history.Active), rec.Seq
+		}
+		if rec.Role == "assistant" && rec.Usage != nil {
+			history.Usage = append(history.Usage, rec.Usage)
 		}
 		return nil
 	})
-	return history, err
+	if err != nil && !errors.Is(err, ctx.Err()) {
+		return History{}, fmt.Errorf("%w: replay: %w", ErrPersistence, err)
+	}
+	return history, ctx.Err()
 }

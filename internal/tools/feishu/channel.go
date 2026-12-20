@@ -121,32 +121,20 @@ func (r *Receiver) receive(ctx context.Context, e *larkim.P2MessageReceiveV1, st
 		if err != nil {
 			return nil, err
 		}
-		if body.text == "/stop" {
+		switch body.text {
+		case "/stop":
 			stop := r.stopTarget(msg.ChatID)
-			fresh, err := r.sessions.MarkCommand(msg.ChatID, msg.MessageID)
-			if err != nil {
-				return nil, fmt.Errorf("%w: %w", errPersistIntake, err)
-			}
-			if fresh {
+			return nil, r.commandOnce(msg, func() {
 				if stop != nil {
 					stop()
 				}
 				r.logger.InfoContext(ctx, "feishu: stop command", "chat_id", msg.ChatID, "stopped", stop != nil)
-			}
-			return nil, nil
-		}
-		if body.text == "/status" {
+			})
+		case "/status":
 			if status == nil {
 				return nil, errors.New("feishu: status handler unavailable")
 			}
-			fresh, err := r.sessions.MarkCommand(msg.ChatID, msg.MessageID)
-			if err != nil {
-				return nil, fmt.Errorf("%w: %w", errPersistIntake, err)
-			}
-			if fresh {
-				status(msg.ChatID)
-			}
-			return nil, nil
+			return nil, r.commandOnce(msg, func() { status(msg.ChatID) })
 		}
 	}
 	work, err := r.sessions.Enqueue(msg)
@@ -154,6 +142,17 @@ func (r *Receiver) receive(ctx context.Context, e *larkim.P2MessageReceiveV1, st
 		return nil, fmt.Errorf("%w: %w", errPersistIntake, err)
 	}
 	return work, nil
+}
+
+func (r *Receiver) commandOnce(msg store.Intake, run func()) error {
+	fresh, err := r.sessions.MarkCommand(msg.ChatID, msg.MessageID)
+	if err != nil {
+		return fmt.Errorf("%w: %w", errPersistIntake, err)
+	}
+	if fresh {
+		run()
+	}
+	return nil
 }
 
 // Capture before syncing the command: a worker handoff during persistence must

@@ -33,6 +33,14 @@ func validUsage(u responses.ResponseUsage) bool {
 		out.ReasoningTokens >= 0 && out.ReasoningTokens <= u.OutputTokens
 }
 
+func savedUsage(raw jsontext.Value) (responses.ResponseUsage, error) {
+	var usage responses.ResponseUsage
+	if json.Unmarshal(raw, &usage) != nil || !validUsage(usage) {
+		return usage, ErrInvalidRequest
+	}
+	return usage, nil
+}
+
 func (c *OpenAI) logUsage(ctx context.Context, u responses.ResponseUsage) {
 	in := u.InputTokensDetails
 	var hitRate float64
@@ -50,8 +58,8 @@ func (c *OpenAI) logUsage(ctx context.Context, u responses.ResponseUsage) {
 	c.logger.LogAttrs(ctx, slog.LevelInfo, "llm usage", attrs...)
 }
 
-func (c *OpenAI) decode(ctx context.Context, body *responses.Response, turnID string) (*store.Message, error) {
-	msg := &store.Message{TurnID: turnID, Role: "assistant", Model: c.cfg.Model}
+func (c *OpenAI) decode(ctx context.Context, body *responses.Response, req *Request) (*store.Message, error) {
+	msg := &store.Message{TurnID: req.turnID, Role: "assistant", Model: c.cfg.Model}
 	if body.JSON.Usage.Valid() {
 		if !validUsage(body.Usage) {
 			return nil, ErrInvalidResponse
@@ -81,12 +89,13 @@ func (c *OpenAI) decode(ctx context.Context, body *responses.Response, turnID st
 	}
 
 	partial := body.Status == responses.ResponseStatusIncomplete
+	summary := req.params.ToolChoice.OfToolChoiceMode.Value == responses.ToolChoiceOptionsNone
 	var text strings.Builder
 	for _, item := range body.Output {
-		if !partial {
-			if item.Status != "" && item.Status != "completed" {
-				return nil, ErrInvalidResponse
-			}
+		if !partial && item.Status != "" && item.Status != "completed" {
+			return nil, ErrInvalidResponse
+		}
+		if !partial && !summary {
 			msg.OpaqueItems = append(msg.OpaqueItems, jsontext.Value(item.RawJSON()))
 		}
 		switch item.Type {
@@ -100,7 +109,7 @@ func (c *OpenAI) decode(ctx context.Context, body *responses.Response, turnID st
 				switch {
 				case part.Type == "output_text" && part.JSON.Text.Valid():
 					text.WriteString(part.Text)
-				case part.Type == "refusal" && part.JSON.Refusal.Valid():
+				case !summary && part.Type == "refusal" && part.JSON.Refusal.Valid():
 					text.WriteString(part.Refusal)
 				default:
 					return nil, ErrInvalidResponse
@@ -109,6 +118,9 @@ func (c *OpenAI) decode(ctx context.Context, body *responses.Response, turnID st
 		case "function_call":
 			if partial {
 				continue
+			}
+			if summary {
+				return nil, ErrInvalidResponse
 			}
 			// Do not let SDK string coercion change the ID or arguments of an
 			// executable call relative to the opaque item replayed to the model.
@@ -124,6 +136,9 @@ func (c *OpenAI) decode(ctx context.Context, body *responses.Response, turnID st
 	msg.Text = text.String()
 	if partial {
 		return msg, ErrOutputLimit
+	}
+	if summary && strings.TrimSpace(msg.Text) == "" {
+		return nil, ErrInvalidResponse
 	}
 	var round store.ToolRound
 	if err := round.Add(*msg); err != nil {

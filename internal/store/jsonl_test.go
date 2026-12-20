@@ -4,6 +4,7 @@ package store
 
 import (
 	"bytes"
+	"context"
 	"encoding/json/jsontext"
 	"errors"
 	"fmt"
@@ -28,6 +29,33 @@ func openStore(t *testing.T, dir string) *Store {
 		}
 	})
 	return s
+}
+
+type cancelAfterCheck struct {
+	context.Context
+	cancel context.CancelFunc
+}
+
+func (ctx cancelAfterCheck) Err() error {
+	err := ctx.Context.Err()
+	ctx.cancel()
+	return err
+}
+
+func TestHistoryCancellationDoesNotMaskReplayFailure(t *testing.T) {
+	sessions := openStore(t, t.TempDir())
+	if err := sessions.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	_, err := sessions.History(cancelAfterCheck{ctx, cancel}, "chat")
+	if !errors.Is(err, ErrPersistence) || !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("lost replay failure on cancellation: %v", err)
+	}
+	if _, err := sessions.History(ctx, "chat"); !errors.Is(err, context.Canceled) || errors.Is(err, ErrPersistence) {
+		t.Fatalf("already canceled replay: %v", err)
+	}
 }
 
 func TestCheckpointsPreserveJournalAndIntakeAcrossRestart(t *testing.T) {

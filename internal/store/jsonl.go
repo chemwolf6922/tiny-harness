@@ -66,6 +66,10 @@ type Record struct {
 	Checkpoint *Checkpoint `json:"-"`
 }
 
+func (m Message) CompletesTurn() bool {
+	return m.Role == "assistant" && len(m.ToolCalls) == 0
+}
+
 func (m Message) valid() bool {
 	if m.TurnID == "" || (m.Usage != nil && m.Usage.Kind() != '{') {
 		return false
@@ -114,16 +118,15 @@ type Store struct {
 type journal struct {
 	mu sync.Mutex
 	position
-	round     ToolRound
-	inbox     inbox
-	err       error
-	completed uint64
-	through   uint64
+	round ToolRound
+	inbox inbox
+	err   error
 }
 
 type position struct {
-	seq  uint64
-	size int64
+	seq       uint64
+	size      int64
+	completed uint64
 }
 
 // Open takes the writer lock before inspecting or repairing any journals.
@@ -258,11 +261,7 @@ func (s *Store) recoverJournal(chatID string) error {
 			if j.round.Pending() {
 				return errors.New("compaction interrupts a tool round")
 			}
-			j.through = rec.Checkpoint.ThroughSeq
 			return nil
-		}
-		if rec.Role == "assistant" && len(rec.ToolCalls) == 0 {
-			j.completed = rec.Seq
 		}
 		return j.round.Add(rec.Message)
 	})
@@ -289,7 +288,6 @@ func (s *Store) recoverJournal(chatID string) error {
 func scan(r io.Reader, chatID string, inbox *inbox, visit func(Record) error) (position, error) {
 	reader := bufio.NewReader(r)
 	var pos position
-	var completed, through uint64
 	for {
 		line, err := reader.ReadBytes('\n')
 		if err == io.EOF {
@@ -312,16 +310,16 @@ func scan(r io.Reader, chatID string, inbox *inbox, visit func(Record) error) (p
 			if err := visit(rec); err != nil {
 				return position{}, err
 			}
-			if rec.Role == "assistant" && len(rec.ToolCalls) == 0 {
-				completed = rec.Seq
+			if rec.CompletesTurn() {
+				pos.completed = rec.Seq
 			}
 		case "compaction":
 			var rec checkpointRecord
 			if json.Unmarshal(line, &rec, json.RejectUnknownMembers(true)) != nil ||
-				!rec.Checkpoint.valid() || rec.ThroughSeq != completed || rec.ThroughSeq <= through {
+				!rec.Checkpoint.valid() || rec.ThroughSeq != pos.completed {
 				return position{}, fmt.Errorf("invalid compaction record at byte %d", pos.size)
 			}
-			through = rec.ThroughSeq
+			pos.completed = 0
 			if err := visit(Record{recordHeader: h, Checkpoint: &rec.Checkpoint}); err != nil {
 				return position{}, err
 			}
@@ -396,7 +394,7 @@ func (s *Store) Append(chatID string, msg Message) (uint64, error) {
 		return 0, err
 	}
 	j.round = next
-	if msg.Role == "assistant" && len(msg.ToolCalls) == 0 {
+	if msg.CompletesTurn() {
 		j.completed = j.seq
 	}
 	return j.seq, nil

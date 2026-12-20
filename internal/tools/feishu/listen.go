@@ -7,7 +7,6 @@ import (
 	"errors"
 	"net/http"
 	"sync"
-	"time"
 
 	"github.com/chemwolf6922/tiny-harness/internal/store"
 	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
@@ -19,18 +18,21 @@ import (
 // callbacks before Start returns; join our workers before the caller closes storage.
 func (r *Receiver) Listen(ctx context.Context, runner Runner) error {
 	return r.listen(ctx, runner, func(ctx context.Context, events *dispatcher.EventDispatcher) error {
-		client := larkws.NewClient(r.api.credentials.AppID, r.api.credentials.AppSecret,
-			larkws.WithDomain(r.api.domain),
-			// Preserve the SDK's bootstrap-only HTTP timeout, including body
-			// reads, without bounding the long-lived WebSocket connection.
-			larkws.WithHttpClient(&http.Client{Transport: sdkHTTP{r.api}, Timeout: 10 * time.Second}),
-			larkws.WithLogger(sdkLogger{r.logger}),
-			larkws.WithLogLevel(larkcore.LogLevelWarn),
-			larkws.WithEventHandler(events),
-			larkws.WithOnReady(func() { r.logger.Info("feishu connected") }),
-		)
-		return client.Start(ctx)
+		return r.webSocket(events).Start(ctx)
 	})
+}
+
+func (r *Receiver) webSocket(events *dispatcher.EventDispatcher) *larkws.Client {
+	return larkws.NewClient(r.api.credentials.AppID, r.api.credentials.AppSecret,
+		larkws.WithDomain(r.api.domain),
+		// Preserve the SDK's bootstrap-only HTTP timeout, including body
+		// reads, without bounding the long-lived WebSocket connection.
+		larkws.WithHttpClient(&http.Client{Transport: sdkHTTP{r.api}, Timeout: sdkRequestTimeout}),
+		larkws.WithLogger(sdkLogger{r.logger}),
+		larkws.WithLogLevel(larkcore.LogLevelWarn),
+		larkws.WithEventHandler(events),
+		larkws.WithOnReady(func() { r.logger.Info("feishu connected") }),
+	)
 }
 
 func (r *Receiver) listen(parent context.Context, runner Runner, connect func(context.Context, *dispatcher.EventDispatcher) error) error {
@@ -46,7 +48,7 @@ func (r *Receiver) listen(parent context.Context, runner Runner, connect func(co
 	var workers sync.WaitGroup
 	start := func(msg store.Intake) {
 		workers.Go(func() {
-			if err := r.Work(ctx, msg, runner); err != nil && ctx.Err() == nil {
+			if err := r.Work(ctx, msg, runner); err != nil {
 				cancel(err)
 			}
 		})
@@ -54,7 +56,7 @@ func (r *Receiver) listen(parent context.Context, runner Runner, connect func(co
 	status := func(chatID string) {
 		workers.Go(func() {
 			if err := r.sendStatus(ctx, chatID, runner); err != nil {
-				if errors.Is(err, store.ErrPersistence) && ctx.Err() == nil {
+				if errors.Is(err, store.ErrPersistence) {
 					cancel(err)
 				}
 				r.logger.ErrorContext(ctx, "feishu: status failed", "chat_id", chatID, "error", err)
@@ -69,11 +71,10 @@ func (r *Receiver) listen(parent context.Context, runner Runner, connect func(co
 		// Keep them out of startup errors as well as the SDK logger.
 		if err := connect(ctx, r.dispatcher(start, status, cancel)); err != nil {
 			cancel(errors.New("feishu: websocket connection failed"))
-		} else if ctx.Err() == nil {
+		} else {
 			cancel(errors.New("feishu: websocket connection ended"))
 		}
 	}
-	cancel(nil)
 	workers.Wait()
 	if parent.Err() != nil {
 		return nil

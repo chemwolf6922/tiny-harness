@@ -15,6 +15,12 @@ import (
 	"github.com/openai/openai-go/v4/responses"
 )
 
+// Estimate mixed English/CJK at 3.5 bytes per token and each new image
+// at the OpenAI 1,536-patch vision budget until exact usage arrives.
+func estimatedTokens(textBytes, images uint64) uint64 {
+	return uint64(math.Ceil(float64(textBytes)/3.5)) + images*1536
+}
+
 func (c *OpenAI) estimate(messages []store.Message) (int, error) {
 	textBytes := c.staticBytes
 	var prefix uint64
@@ -23,9 +29,9 @@ func (c *OpenAI) estimate(messages []store.Message) (int, error) {
 		if msg.Role != "assistant" || msg.Model != c.cfg.Model || msg.Usage == nil || msg.Unanchored {
 			continue
 		}
-		var usage responses.ResponseUsage
-		if json.Unmarshal(msg.Usage, &usage) != nil || !validUsage(usage) {
-			return 0, ErrInvalidRequest
+		usage, err := savedUsage(msg.Usage)
+		if err != nil {
+			return 0, err
 		}
 		// The last input count includes the static prompt and tools. Only
 		// complete responses replay the full output, including reasoning.
@@ -42,9 +48,9 @@ func (c *OpenAI) estimate(messages []store.Message) (int, error) {
 	for _, msg := range tail {
 		if msg.Unanchored && msg.Role == "assistant" && msg.Model == c.cfg.Model &&
 			msg.Usage != nil && len(msg.OpaqueItems) != 0 {
-			var usage responses.ResponseUsage
-			if json.Unmarshal(msg.Usage, &usage) != nil || !validUsage(usage) {
-				return 0, ErrInvalidRequest
+			usage, err := savedUsage(msg.Usage)
+			if err != nil {
+				return 0, err
 			}
 			if prefix > math.MaxInt || uint64(usage.OutputTokens) > math.MaxInt-prefix {
 				return 0, ErrInvalidRequest
@@ -61,9 +67,7 @@ func (c *OpenAI) estimate(messages []store.Message) (int, error) {
 			textBytes += uint64(len(result.CallID) + len(result.Output))
 		}
 	}
-	// Estimate mixed English/CJK at 3.5 bytes per token and each new image
-	// at the OpenAI 1,536-patch vision budget until exact usage arrives.
-	extra := uint64(math.Ceil(float64(textBytes)/3.5)) + images*1536
+	extra := estimatedTokens(textBytes, images)
 	if prefix > math.MaxInt || extra > math.MaxInt-prefix {
 		return 0, ErrInvalidRequest
 	}

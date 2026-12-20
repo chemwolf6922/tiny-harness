@@ -20,6 +20,9 @@ import (
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 )
 
+// Match the SDK's ten-second request budget, including token and body reads.
+const sdkRequestTimeout = 10 * time.Second
+
 type Client struct {
 	sdk         *lark.Client
 	domain      string
@@ -66,9 +69,7 @@ func NewClient(cfg config.Feishu, logger *slog.Logger) (*Client, error) {
 }
 
 func (c *Client) BotOpenID(ctx context.Context) (string, error) {
-	// Match the SDK's ten-second bootstrap budget for startup identity,
-	// including token acquisition and reading both response bodies.
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, sdkRequestTimeout)
 	defer cancel()
 	token, err := c.accessToken(ctx)
 	if err != nil {
