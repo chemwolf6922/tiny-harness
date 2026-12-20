@@ -200,8 +200,8 @@ func TestManualCompactionAcrossRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if needed, err := a.client.NeedsCompaction(messages(saved.Active)); err != nil || needed {
-		t.Fatalf("test history exceeds automatic threshold: %t, %v", needed, err)
+	if err := a.client.CheckBudget(saved.Active); err != nil {
+		t.Fatalf("test history exceeds automatic threshold: %v", err)
 	}
 	if text, err := a.Compact(t.Context(), "chat"); err != nil || text != "Context compacted." || calls != 1 {
 		t.Fatalf("manual compaction: %q, %v, calls=%d", text, err, calls)
@@ -712,7 +712,10 @@ func TestResumeSavedTurn(t *testing.T) {
 				t.Fatal(err)
 			}
 			a = openAgent(t, dir, sandbox{}, new(outbox), provider)
-			got, err := a.Run(t.Context(), Turn{ChatID: "chat", ID: "first", Text: "replacement input"})
+			got, err := a.RunQueued(t.Context(), "chat", "first", func(context.Context) (Turn, error) {
+				t.Fatal("prepared input again on resume")
+				return Turn{}, nil
+			})
 			if err != nil || got != "done" || requests != test.requests || len(history(t, a, "chat")) != 2 {
 				t.Fatalf("resume: %q, %v, requests=%d", got, err, requests)
 			}

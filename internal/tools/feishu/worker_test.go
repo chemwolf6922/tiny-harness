@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json/v2"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -18,13 +19,30 @@ import (
 	"time"
 
 	"github.com/chemwolf6922/tiny-harness/internal/agent"
+	"github.com/chemwolf6922/tiny-harness/internal/config"
+	"github.com/chemwolf6922/tiny-harness/internal/sandboxclient"
 	"github.com/chemwolf6922/tiny-harness/internal/store"
 )
 
 type runTurn func(context.Context, agent.Turn) (string, error)
 
-func (f runTurn) Run(ctx context.Context, turn agent.Turn) (string, error) {
+func (f runTurn) RunQueued(ctx context.Context, chatID, turnID string, prepare func(context.Context) (agent.Turn, error)) (string, error) {
+	turn, err := prepare(ctx)
+	if err != nil {
+		return "", err
+	}
+	if turn.ChatID != chatID || turn.ID != turnID {
+		panic("wrong queued turn")
+	}
 	return f(ctx, turn)
+}
+
+func (runTurn) Status(context.Context, string) (string, error) {
+	panic("unexpected status command")
+}
+
+func (runTurn) Compact(context.Context, string) (string, error) {
+	panic("unexpected compact command")
 }
 
 type compactingRunner struct {
@@ -103,6 +121,9 @@ func TestCompactCommandFIFORecoveryAndDeduplication(t *testing.T) {
 	var events []string
 	original := r.api.transport
 	r.api.transport = withTenantToken(func(req *http.Request) (*http.Response, error) {
+		if strings.Contains(req.URL.Path, "/messages/compact/reactions") {
+			t.Fatal("added a reaction to a slash command")
+		}
 		if req.URL.Path != "/open-apis/im/v1/messages" {
 			return original.RoundTrip(req)
 		}
@@ -318,6 +339,22 @@ func TestWorkerShutdownAndIndependentChats(t *testing.T) {
 	}
 }
 
+func workerAgent(t *testing.T, receiver *Receiver, transport roundTrip) *agent.Agent {
+	t.Helper()
+	original := http.DefaultTransport
+	http.DefaultTransport = transport
+	defer func() { http.DefaultTransport = original }()
+	cfg := config.Config{LLM: config.LLM{
+		Endpoint: "https://api.openai.com/v1", APIKey: "fixture", Model: "test",
+		ContextWindow: 4096, MaxOutputTokens: 1024,
+	}}
+	runner, err := agent.New(cfg, receiver.sessions, sandboxclient.New(), receiver.api, receiver.logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return runner
+}
+
 func TestWorkerUsesFrozenTurnAndReportsFinishFailure(t *testing.T) {
 	dir := t.TempDir()
 	r := receiver(t, dir, noLookup)
@@ -329,14 +366,28 @@ func TestWorkerUsesFrozenTurnAndReportsFinishFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	r = receiver(t, dir, noLookup)
-	err := r.Work(t.Context(), *first, runTurn(func(_ context.Context, turn agent.Turn) (string, error) {
-		if turn.Text != "saved input" {
-			t.Fatalf("reprepared a saved turn: %+v", turn)
+	requests := 0
+	runner := workerAgent(t, r, func(req *http.Request) (*http.Response, error) {
+		requests++
+		data, err := io.ReadAll(req.Body)
+		req.Body.Close()
+		if err != nil || !bytes.Contains(data, []byte("saved input")) {
+			t.Fatalf("missing saved input: %s, %v", data, err)
 		}
-		return "", r.sessions.Close()
-	}))
-	if !errors.Is(err, os.ErrClosed) || !strings.Contains(err.Error(), "cannot finish intake") {
-		t.Fatalf("finish failure: %v", err)
+		return response(200, strings.NewReader(`{"status":"completed","usage":{"input_tokens":10,"output_tokens":1},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}]}`)), nil
+	})
+	original := r.api.transport
+	r.api.transport = roundTrip(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodDelete {
+			if err := r.sessions.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return original.RoundTrip(req)
+	})
+	err := r.Work(t.Context(), *first, runner)
+	if requests != 1 || !errors.Is(err, os.ErrClosed) || !strings.Contains(err.Error(), "cannot finish intake") {
+		t.Fatalf("finish failure: %v, model requests: %d", err, requests)
 	}
 	r = receiver(t, dir, noLookup)
 	ready, err := r.sessions.ReadyIntakes()
@@ -372,17 +423,16 @@ func TestWorkerReplayFailureIsPersistenceError(t *testing.T) {
 	if err := os.Rename(path, path+".saved"); err != nil {
 		t.Fatal(err)
 	}
-	_, replayErr := r.workerTurn(t.Context(), *first)
+	runner := workerAgent(t, r, func(*http.Request) (*http.Response, error) {
+		t.Fatal("called model without reading journal")
+		return nil, nil
+	})
+	replayErr := r.Work(t.Context(), *first, runner)
 	if !errors.Is(replayErr, store.ErrPersistence) || !errors.Is(replayErr, os.ErrNotExist) {
 		t.Fatalf("lost journal replay failure: %v", replayErr)
 	}
 	if err := os.Rename(path+".saved", path); err != nil {
 		t.Fatal(err)
-	}
-	if err := r.Work(t.Context(), *first, runTurn(func(context.Context, agent.Turn) (string, error) {
-		return "", replayErr
-	})); !errors.Is(err, store.ErrPersistence) {
-		t.Fatalf("completed intake after transient replay failure: %v", err)
 	}
 	ready, err := r.sessions.ReadyIntakes()
 	if err != nil || len(ready) != 1 || ready[0].MessageID != "first" {

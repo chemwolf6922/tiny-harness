@@ -4,21 +4,12 @@ package feishu
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"time"
 )
 
-type statusRunner interface {
-	Status(context.Context, string) (string, error)
-}
-
 func (r *Receiver) sendStatus(ctx context.Context, chatID string, runner Runner) error {
-	reporter, ok := runner.(statusRunner)
-	if !ok {
-		return errors.New("feishu: agent status unavailable")
-	}
-	text, err := reporter.Status(ctx, chatID)
+	text, err := runner.Status(ctx, chatID)
 	if err != nil {
 		return err
 	}
@@ -35,8 +26,5 @@ func (r *Receiver) sendStatus(ctx context.Context, chatID string, runner Runner)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	// Match the SDK bootstrap budget for this one-shot command response.
-	send, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	return r.api.SendMessage(send, chatID, text)
+	return r.api.sendCommandReply(ctx, chatID, text)
 }

@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/chemwolf6922/tiny-harness/internal/config"
 	"github.com/chemwolf6922/tiny-harness/internal/store"
@@ -150,7 +151,7 @@ func TestWebSearchFailures(t *testing.T) {
 func TestWebSearchDefaultsAndCancellation(t *testing.T) {
 	r := registry(t, t.TempDir(), stubSandbox{})
 	r.search.TavilyAPIKey = "private-key"
-	for _, cancelDuringRequest := range []bool{false, true} {
+	for _, cancelAt := range []string{"", "request", "body"} {
 		ctx, cancel := context.WithCancel(t.Context())
 		r.transport = searchTransport(func(req *http.Request) (*http.Response, error) {
 			defer req.Body.Close()
@@ -158,15 +159,20 @@ func TestWebSearchDefaultsAndCancellation(t *testing.T) {
 			if err != nil || string(data) != `{"query":"Go"}` {
 				t.Errorf("added unrequested provider settings: %s, %v", data, err)
 			}
-			if cancelDuringRequest {
+			switch cancelAt {
+			case "request":
 				cancel()
 				return nil, req.Context().Err()
+			case "body":
+				cancel()
+				body := io.MultiReader(strings.NewReader(`{"query":"Go","results":[]}`), iotest.ErrReader(req.Context().Err()))
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(body)}, nil
 			}
 			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"query":"Go","results":[]}`))}, nil
 		})
 		reply, err := r.Run(ctx, "chat", step(store.ToolCall{Name: webSearch, Arguments: `{"query":"Go"}`}))
 		cancel()
-		if cancelDuringRequest {
+		if cancelAt != "" {
 			if !errors.Is(err, context.Canceled) || !strings.Contains(reply.ToolResults[0].Output, "context canceled") {
 				t.Fatalf("lost cancellation: %+v, %v", reply, err)
 			}

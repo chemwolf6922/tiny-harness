@@ -7,7 +7,6 @@ import (
 	"context"
 	"encoding/json/v2"
 	"fmt"
-	"io"
 	"net/http"
 
 	"github.com/chemwolf6922/tiny-harness/internal/llm"
@@ -78,15 +77,11 @@ func (r *Registry) webSearch(ctx context.Context, args searchArguments) result {
 	if resp.StatusCode != http.StatusOK {
 		return failure(fmt.Sprintf("web search: HTTP %d", resp.StatusCode))
 	}
-	data, err := io.ReadAll(resp.Body)
-	if err != nil {
+	var response searchResponse
+	if err := json.UnmarshalRead(resp.Body, &response); err != nil || response.Query == nil || response.Results == nil {
 		if ctx.Err() != nil {
 			return failure(ctx.Err().Error())
 		}
-		return failure("web search: cannot read response")
-	}
-	var response searchResponse
-	if json.Unmarshal(data, &response) != nil || response.Query == nil || response.Results == nil {
 		return failure("web search: invalid response")
 	}
 	for _, source := range response.Results {
