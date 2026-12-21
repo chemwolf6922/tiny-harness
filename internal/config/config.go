@@ -94,14 +94,19 @@ func (cfg *Config) validate() error {
 	if key := cfg.Search.TavilyAPIKey; key != "" && !key.valid() {
 		return errors.New("invalid search.tavily_api_key")
 	}
-	if image := cfg.ImageGen; image != nil {
-		if strings.TrimSpace(image.Deployment) == "" || !image.APIKey.valid() {
-			return errors.New("image_gen.deployment and image_gen.api_key are required")
-		}
-		image.Endpoint = normalizeEndpoint(image.Endpoint, true)
-		if image.Endpoint == "" {
-			return errors.New("image_gen.endpoint must be an HTTPS Azure OpenAI origin or v1 URL")
-		}
+	if cfg.ImageGen != nil {
+		return cfg.ImageGen.Validate()
+	}
+	return nil
+}
+
+func (image *ImageGen) Validate() error {
+	if strings.TrimSpace(image.Deployment) == "" || !image.APIKey.valid() {
+		return errors.New("image_gen.deployment and image_gen.api_key are required")
+	}
+	image.Endpoint = normalizeEndpoint(image.Endpoint, true)
+	if image.Endpoint == "" {
+		return errors.New("image_gen.endpoint must be an HTTPS Azure OpenAI origin or v1 URL")
 	}
 	return nil
 }

@@ -10,7 +10,6 @@ import (
 	"io"
 	"strings"
 
-	"github.com/chemwolf6922/tiny-harness/internal/config"
 	"github.com/chemwolf6922/tiny-harness/internal/llm"
 	"github.com/chemwolf6922/tiny-harness/internal/protocol"
 	"github.com/chemwolf6922/tiny-harness/internal/sandboxclient"
@@ -23,6 +22,7 @@ type Sandbox interface {
 	ExecInput(context.Context, protocol.ExecInputRequest) (*protocol.ExecResponse, error)
 	ExecKill(context.Context, protocol.ExecKillRequest) (*protocol.ExecResponse, error)
 	Download(context.Context, string, string, io.Writer) (int64, error)
+	Upload(context.Context, string, string, io.ReadCloser) (*protocol.FileUploadResponse, error)
 }
 
 // Sender makes one attempt and returns only errors safe to show the model.
@@ -41,7 +41,7 @@ const (
 )
 
 // Definitions returns a fresh, deterministic set of model-visible functions.
-func Definitions(search config.Search) []llm.Tool {
+func (r *Registry) Definitions() []llm.Tool {
 	definitions := []llm.Tool{
 		{
 			Name: sendFile, Description: "Send a workspace file to the current chat. PNG, JPEG, WebP and GIF images appear inline.",
@@ -105,7 +105,10 @@ func Definitions(search config.Search) []llm.Tool {
 			}`),
 		},
 	}
-	if search.TavilyAPIKey != "" {
+	if r.imageGen.Endpoint != "" {
+		definitions = append([]llm.Tool{imageDefinition()}, definitions...)
+	}
+	if r.search.TavilyAPIKey != "" {
 		definitions = append(definitions, searchDefinition())
 	}
 	return definitions
@@ -123,6 +126,15 @@ func invalidArguments() result {
 // policy belong to the harness, never to the model's argument object.
 func (r *Registry) prepare(ctx context.Context, chatID string, call store.ToolCall) (group string, run func() result) {
 	switch call.Name {
+	case generateImage:
+		if r.imageGen.Endpoint == "" {
+			return "", func() result { return failure("image generation is disabled") }
+		}
+		args := imageArguments{Size: "1024x1024", Quality: "high"}
+		if !decode(call.Arguments, &args) || strings.TrimSpace(args.Prompt) == "" {
+			return "", invalidArguments
+		}
+		return "", func() result { return r.generateImage(ctx, chatID, args) }
 	case webSearch:
 		if r.search.TavilyAPIKey == "" {
 			return "", func() result { return failure("web search is disabled") }

@@ -19,14 +19,22 @@ type Registry struct {
 	sender    Sender
 	media     *store.Store
 	search    config.Search
+	imageGen  config.ImageGen
 	transport http.RoundTripper
 }
 
-func New(search config.Search, sandbox Sandbox, sender Sender, media *store.Store) (*Registry, error) {
+func New(search config.Search, imageGen *config.ImageGen, sandbox Sandbox, sender Sender, media *store.Store) (*Registry, error) {
 	if sandbox == nil || sender == nil || media == nil {
 		return nil, errors.New("tools: sandbox, sender and media store are required")
 	}
-	return &Registry{sandbox: sandbox, sender: sender, media: media, search: search, transport: http.DefaultTransport}, nil
+	r := &Registry{sandbox: sandbox, sender: sender, media: media, search: search, transport: http.DefaultTransport}
+	if imageGen != nil {
+		r.imageGen = *imageGen
+		if err := r.imageGen.Validate(); err != nil {
+			return nil, err
+		}
+	}
+	return r, nil
 }
 
 type result struct {

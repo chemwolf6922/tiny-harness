@@ -38,11 +38,11 @@ type Turn struct {
 // New fixes the model, instructions and tools for the lifetime of the agent.
 // Share one agent across all chats in the store.
 func New(cfg config.Config, sessions *store.Store, sandbox tools.Sandbox, sender tools.Sender, logger *slog.Logger) (*Agent, error) {
-	registry, err := tools.New(cfg.Search, sandbox, sender, sessions)
+	registry, err := tools.New(cfg.Search, cfg.ImageGen, sandbox, sender, sessions)
 	if err != nil {
 		return nil, err
 	}
-	client, err := llm.NewOpenAI(cfg.LLM, instructions, tools.Definitions(cfg.Search), sessions.ReadMedia, logger)
+	client, err := llm.NewOpenAI(cfg.LLM, instructions, registry.Definitions(), sessions.ReadMedia, logger)
 	if err != nil {
 		return nil, err
 	}
