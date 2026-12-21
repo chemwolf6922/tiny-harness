@@ -1,0 +1,104 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+# Both images share the same moving minor and latest tags.
+concurrency:
+  group: release
+  queue: max
+
+jobs:
+  verify:
+    if: github.event.created
+    uses: ./.github/workflows/ci.yml
+
+  images:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      tag: ${{ steps.publish.outputs.tag }}
+      prerelease: ${{ steps.publish.outputs.prerelease }}
+    steps:
+      - name: Validate semantic version
+        run: |
+          set -euo pipefail
+          number='(0|[1-9][0-9]*)'
+          pre="($number|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+          build='[0-9A-Za-z-]+'
+          if [[ ! $GITHUB_REF_NAME =~ ^v$number\.$number\.$number(-$pre(\.$pre)*)?(\+$build(\.$build)*)?$ ]]; then
+            echo '::error::Expected a semantic version tag such as v1.2.3 or v1.2.3-rc.1'
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build both images before publishing
+        run: |
+          set -euo pipefail
+          for component in harness sandbox; do
+            docker build --file "docker/Dockerfile.$component" \
+              --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+              --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+              --label "org.opencontainers.image.version=$GITHUB_REF_NAME" \
+              --tag "tiny-harness-$component:release" .
+          done
+
+      - name: Publish to GitHub Container Registry
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Docker tags cannot contain SemVer's build metadata separator.
+          tag=${GITHUB_REF_NAME/+/_}
+          version=${GITHUB_REF_NAME%%+*}
+          tags=("$tag")
+          prerelease=true
+          if [[ $version != *-* ]]; then
+            prerelease=false
+            tags+=("${version%.*}" latest)
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF" | jq -e '.sha == env.GITHUB_SHA'
+          echo "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          for alias in "${tags[@]}"; do
+            for component in harness sandbox; do
+              image="ghcr.io/${GITHUB_REPOSITORY,,}/$component:$alias"
+              docker tag "tiny-harness-$component:release" "$image"
+              docker push "$image"
+            done
+          done
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+
+  release:
+    needs: images
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.images.outputs.tag }}
+          PRERELEASE: ${{ needs.images.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          flags=(--verify-tag --generate-notes)
+          if [[ $PRERELEASE == true ]]; then
+            flags+=(--prerelease --latest=false)
+          fi
+          registry="ghcr.io/${GITHUB_REPOSITORY,,}"
+          gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF" | jq -e '.sha == env.GITHUB_SHA'
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" "${flags[@]}" \
+            --notes "Container images: \`$registry/harness:$TAG\` and \`$registry/sandbox:$TAG\`."
