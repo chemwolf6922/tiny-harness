@@ -27,7 +27,7 @@ func (f searchTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 func TestWebSearch(t *testing.T) {
 	r := registry(t, t.TempDir(), stubSandbox{})
 	var err error
-	r, err = New(config.Search{TavilyAPIKey: "private-search-key"}, r.sandbox, r.sender, r.media)
+	r, err = New(config.Search{TavilyAPIKey: "private-search-key"}, nil, r.sandbox, r.sender, r.media)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +85,7 @@ func TestWebSearchDisabledAndArguments(t *testing.T) {
 		t.Fatal("contacted search provider")
 		return nil, nil
 	})
-	for _, def := range Definitions(config.Search{}) {
+	for _, def := range r.Definitions() {
 		if def.Name == webSearch {
 			t.Fatal("advertised disabled search")
 		}

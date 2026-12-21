@@ -60,15 +60,24 @@ func (s *Store) FreezeImage(ctx context.Context, src []byte) (FrozenImage, error
 	return s.FreezeImageFrom(ctx, func() ([]byte, error) { return src, nil })
 }
 
+// AcquireImageSlot shares the process-wide decode budget across image sources.
+func AcquireImageSlot(ctx context.Context) (release func(), err error) {
+	select {
+	case imageSlots <- struct{}{}:
+		return func() { <-imageSlots }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 // FreezeImageFrom reserves an image slot before loading the source, so
 // concurrent downloads don't buffer images while waiting to decode them.
 func (s *Store) FreezeImageFrom(ctx context.Context, load func() ([]byte, error)) (FrozenImage, error) {
-	select {
-	case imageSlots <- struct{}{}:
-		defer func() { <-imageSlots }()
-	case <-ctx.Done():
-		return FrozenImage{}, ctx.Err()
+	release, err := AcquireImageSlot(ctx)
+	if err != nil {
+		return FrozenImage{}, err
 	}
+	defer release()
 	if err := ctx.Err(); err != nil {
 		return FrozenImage{}, err
 	}

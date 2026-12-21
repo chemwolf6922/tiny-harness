@@ -59,6 +59,7 @@
     },
     "image_gen": {
       "type": "object",
+      "description": "Enables generate_image for Azure OpenAI image generation and editing. Uses its own deployment and key, never the chat model's credentials. Omit to disable.",
       "additionalProperties": false,
       "required": ["endpoint", "api_key", "deployment"],
       "properties": {

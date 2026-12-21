@@ -35,6 +35,7 @@ type stubSandbox struct {
 	input    func(context.Context, protocol.ExecInputRequest) (*protocol.ExecResponse, error)
 	kill     func(context.Context, protocol.ExecKillRequest) (*protocol.ExecResponse, error)
 	download func(context.Context, string, string, io.Writer) (int64, error)
+	upload   func(context.Context, string, string, io.ReadCloser) (*protocol.FileUploadResponse, error)
 }
 
 func (s stubSandbox) Exec(ctx context.Context, req protocol.ExecRequest) (*protocol.ExecResponse, error) {
@@ -51,6 +52,10 @@ func (s stubSandbox) ExecKill(ctx context.Context, req protocol.ExecKillRequest)
 
 func (s stubSandbox) Download(ctx context.Context, chat, path string, dst io.Writer) (int64, error) {
 	return s.download(ctx, chat, path, dst)
+}
+
+func (s stubSandbox) Upload(ctx context.Context, chat, path string, src io.ReadCloser) (*protocol.FileUploadResponse, error) {
+	return s.upload(ctx, chat, path, src)
 }
 
 type stubSender struct {
@@ -73,7 +78,7 @@ func registry(t *testing.T, dir string, sandbox Sandbox) *Registry {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { media.Close() })
-	r, err := New(config.Search{}, sandbox, stubSender{}, media)
+	r, err := New(config.Search{}, nil, sandbox, stubSender{}, media)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -287,7 +292,10 @@ func TestSessionOperations(t *testing.T) {
 
 func TestModelArgumentBoundary(t *testing.T) {
 	cfg := config.LLM{Endpoint: "https://api.openai.com/v1", Model: "test", APIKey: "fixture", ContextWindow: 4096, MaxOutputTokens: 1024}
-	definitions := Definitions(config.Search{TavilyAPIKey: "fixture"})
+	r := registry(t, t.TempDir(), stubSandbox{})
+	r.search.TavilyAPIKey = "fixture"
+	r.imageGen.Endpoint = "https://test.openai.azure.com"
+	definitions := r.Definitions()
 	if _, err := llm.NewOpenAI(cfg, "", definitions, nil, slog.New(slog.DiscardHandler)); err != nil {
 		t.Fatal(err)
 	}
@@ -308,7 +316,6 @@ func TestModelArgumentBoundary(t *testing.T) {
 			}
 		}
 	}
-	r := registry(t, t.TempDir(), stubSandbox{})
 	calls := []store.ToolCall{
 		{Name: "send_message", Arguments: `{"text":"hello","chat_id":"other"}`},
 		{Name: "send_message", Arguments: `{"is_progress":true}`},

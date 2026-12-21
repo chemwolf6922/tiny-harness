@@ -649,6 +649,96 @@ func TestWebSearchToolLoop(t *testing.T) {
 	}
 }
 
+type imageWorkspace struct{ sandbox }
+
+func (s *imageWorkspace) Upload(_ context.Context, chat, path string, src io.ReadCloser) (*protocol.FileUploadResponse, error) {
+	defer src.Close()
+	if chat != "private-chat" || path != "chart.jpg" {
+		return nil, errors.New("unexpected upload")
+	}
+	data, err := io.ReadAll(src)
+	s.photo = data
+	return &protocol.FileUploadResponse{Path: "chats/" + chat + "/" + path, Bytes: int64(len(data))}, err
+}
+
+func TestGenerateAndSendImage(t *testing.T) {
+	sessions, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sessions.Close()
+	var photo bytes.Buffer
+	if err := jpeg.Encode(&photo, image.NewGray(image.Rect(0, 0, 3, 2)), nil); err != nil {
+		t.Fatal(err)
+	}
+	encoded := base64.StdEncoding.EncodeToString(photo.Bytes())
+	modelCalls, imageCalls := 0, 0
+	transport := agentHTTP(func(req *http.Request) (*http.Response, error) {
+		defer req.Body.Close()
+		wire, err := io.ReadAll(req.Body)
+		if err != nil {
+			return nil, err
+		}
+		var body string
+		switch req.URL.Host {
+		case "art.openai.azure.com":
+			imageCalls++
+			if req.Method != http.MethodPost || req.URL.RequestURI() != "/openai/v1/images/generations?api-version=preview" ||
+				req.Header.Get("api-key") != "private-image-key" || req.Header.Get("Authorization") != "" {
+				t.Error("wrong generation endpoint or credentials")
+			}
+			var args map[string]any
+			if json.Unmarshal(wire, &args) != nil || len(args) != 6 || args["model"] != "illustrator" ||
+				args["prompt"] != "draw a chart" || args["n"] != float64(1) || args["size"] != "1024x1024" ||
+				args["quality"] != "high" || args["output_format"] != "jpeg" {
+				t.Error("wrong generation parameters")
+			}
+			body = `{"data":[{"b64_json":"` + encoded + `"}]}`
+		case "api.openai.com":
+			modelCalls++
+			if req.Header.Get("Authorization") != "Bearer private-model-key" || req.Header.Get("api-key") != "" ||
+				bytes.Contains(wire, []byte("private-")) || bytes.Contains(wire, []byte(encoded)) ||
+				!bytes.Contains(wire, []byte(`"name":"generate_image"`)) {
+				t.Error("model tool definition or credential isolation failed")
+			}
+			switch modelCalls {
+			case 1:
+				body = `{"status":"completed","usage":{"input_tokens":900,"output_tokens":30},"output":[
+					{"type":"function_call","call_id":"create","name":"generate_image","arguments":"{\"prompt\":\"draw a chart\",\"output_path\":\"chart.jpg\"}"}]}`
+			case 2:
+				if !bytes.Contains(wire, []byte(`\"path\":\"chart.jpg\"`)) {
+					t.Error("workspace path did not reach the next model step")
+				}
+				body = `{"status":"completed","usage":{"input_tokens":1000,"output_tokens":30},"output":[
+					{"type":"function_call","call_id":"send","name":"send_file","arguments":"{\"path\":\"chart.jpg\"}"}]}`
+			default:
+				body = finished
+			}
+		default:
+			return nil, errors.New("unexpected endpoint")
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	var sender outbox
+	old := http.DefaultTransport
+	http.DefaultTransport = transport
+	a, err := New(config.Config{
+		LLM: config.LLM{
+			Endpoint: "https://api.openai.com/v1", APIKey: "private-model-key", Model: "model",
+			ContextWindow: 4096, MaxOutputTokens: 1024,
+		},
+		ImageGen: &config.ImageGen{Endpoint: "https://art.openai.azure.com/openai/v1", APIKey: "private-image-key", Deployment: "illustrator"},
+	}, sessions, &imageWorkspace{}, &sender, slog.New(slog.DiscardHandler))
+	http.DefaultTransport = old
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = a.Run(t.Context(), Turn{ChatID: "private-chat", ID: "first", Text: "Draw and send a chart"})
+	if err != nil || modelCalls != 3 || imageCalls != 1 || !slices.Equal(sender.sent, []string{"private-chat:chart.jpg:" + photo.String()}) {
+		t.Fatalf("generation or delivery failed: %v, model=%d images=%d sends=%d", err, modelCalls, imageCalls, len(sender.sent))
+	}
+}
+
 func TestDeliveryBeforeResultPersistence(t *testing.T) {
 	dir := t.TempDir()
 	var sender outbox
