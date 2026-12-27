@@ -86,8 +86,6 @@ jobs:
           trap cleanup EXIT
 
           printf '%s\n' "$SMOKE_CONFIG" > "$fixture/config.json"
-          chmod 600 "$fixture/config.json"
-          if [[ $UID != 1000 ]]; then sudo chown 1000:1000 "$fixture/config.json"; fi
           docker compose up --no-build --pull never --wait --wait-timeout 75 sandbox
           docker compose create --no-build --pull never harness
           sandbox=$(docker compose ps -q sandbox)
