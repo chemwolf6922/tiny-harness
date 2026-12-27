@@ -78,8 +78,10 @@ jobs:
           fixture=$(mktemp -d)
           cp docker-compose.yml "$fixture/"
           export COMPOSE_FILE="$fixture/docker-compose.yml"
+          second_project="${COMPOSE_PROJECT_NAME}-second"
           cleanup() {
             set +e
+            docker compose -p "$second_project" down --volumes --rmi local
             docker compose down --volumes
             rm -rf -- "$fixture"
           }
@@ -91,8 +93,14 @@ jobs:
           sandbox=$(docker compose ps -q sandbox)
           harness=$(docker compose ps --all -q harness)
 
+          # Both projects must be able to create their networks on the same host.
+          for service in harness sandbox; do
+            docker image tag "${COMPOSE_PROJECT_NAME}-$service" "${second_project}-$service"
+          done
+          docker compose -p "$second_project" create --no-build --pull never
+
           docker network inspect "${COMPOSE_PROJECT_NAME}_harness_internal" |
-            jq -e '.[0].Internal and .[0].Options["com.docker.network.bridge.name"] == "br-th-internal"'
+            jq -e '.[0].Internal'
           docker inspect "$harness" "$sandbox" | jq -e '
             def local_name: ltrimstr(env.COMPOSE_PROJECT_NAME + "_");
             def networks: .NetworkSettings.Networks | keys | map(local_name);

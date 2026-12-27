@@ -54,11 +54,7 @@ networks:
   harness_internal:
     internal: true
     enable_ipv6: false
-    driver_opts:
-      com.docker.network.bridge.name: br-th-internal
   harness_egress:
     enable_ipv6: false
   sandbox_egress:
     enable_ipv6: false
-    driver_opts:
-      com.docker.network.bridge.name: br-th-sandbox
