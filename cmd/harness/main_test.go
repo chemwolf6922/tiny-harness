@@ -25,7 +25,7 @@ func TestCheckConfig(t *testing.T) {
 	if err := os.WriteFile(path, []byte("{}"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := loadConfig(path, os.Getuid()); err == nil {
+	if _, err := loadConfig(path); err == nil {
 		t.Fatal("accepted empty config despite missing credentials")
 	}
 	const valid = `{
@@ -35,8 +35,17 @@ func TestCheckConfig(t *testing.T) {
 	if err := os.WriteFile(path, []byte(valid), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if cfg, err := loadConfig(path, os.Getuid()); err != nil || cfg.Feishu.AppID != "fixture" {
-		t.Fatal(err)
+	for _, mode := range []os.FileMode{0o400, 0o600, 0o664} {
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := loadConfig(path)
+		if err != nil {
+			t.Fatalf("load config with mode %o: %v", mode, err)
+		}
+		if cfg.Feishu.AppID != "fixture" {
+			t.Fatal("unexpected app ID")
+		}
 	}
 	link := filepath.Join(dir, "link")
 	if err := os.Symlink(path, link); err != nil {
@@ -47,18 +56,9 @@ func TestCheckConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, invalid := range []string{filepath.Join(dir, "missing"), dir, link, fifo} {
-		if _, err := loadConfig(invalid, os.Getuid()); err == nil {
+		if _, err := loadConfig(invalid); err == nil {
 			t.Errorf("accepted invalid config %q", invalid)
 		}
-	}
-	if _, err := loadConfig(path, os.Getuid()+1); err == nil {
-		t.Error("accepted config with wrong owner")
-	}
-	if err := os.Chmod(path, 0o640); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := loadConfig(path, os.Getuid()); err == nil {
-		t.Error("accepted group-readable config")
 	}
 }
 

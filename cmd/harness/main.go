@@ -5,11 +5,9 @@ package main
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
-	"syscall"
 	"time"
 
 	"github.com/chemwolf6922/tiny-harness/internal/agent"
@@ -36,7 +34,7 @@ func run(ctx context.Context, logger *slog.Logger) error {
 	if len(os.Args) != 1 {
 		return errors.New("unexpected command arguments")
 	}
-	cfg, err := loadConfig("/etc/tiny-harness/config.json", 1000)
+	cfg, err := loadConfig("/etc/tiny-harness/config.json")
 	if err != nil {
 		return err
 	}
@@ -62,7 +60,7 @@ func run(ctx context.Context, logger *slog.Logger) error {
 	})
 }
 
-func loadConfig(path string, owner int) (*config.Config, error) {
+func loadConfig(path string) (*config.Config, error) {
 	file, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, errors.New("cannot open config file")
@@ -73,8 +71,8 @@ func loadConfig(path string, owner int) (*config.Config, error) {
 	if err != nil {
 		return nil, errors.New("cannot inspect config file")
 	}
-	if info.Mode() != 0o600 || int(info.Sys().(*syscall.Stat_t).Uid) != owner {
-		return nil, fmt.Errorf("config must be a regular file owned by uid %d with mode 0600", owner)
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("config must be a regular file")
 	}
 	return config.Load(file)
 }
