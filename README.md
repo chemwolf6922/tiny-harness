@@ -24,8 +24,9 @@ don't need a public IP, inbound ports, or a webhook server.
 - Make sure you can create a custom app in your Feishu or Lark workspace.
 
 The [published images](https://github.com/chemwolf6922/tiny-harness/releases)
-need only two local files: `docker-compose.yml` and `config.json`. No clone or
-local build is required.
+need only `docker-compose.yml` and `config.json`. While `latest` points to
+`v0.1.0` (one session per DM), [build from source](#docker-commands) for
+private threads.
 
 ## 1. Set up the Feishu or Lark bot
 
@@ -33,17 +34,17 @@ local build is required.
    developer console and create a **Custom App**.
 2. Under **Features**, add **Bot**. This is the only capability you need.
 3. Find the **App ID** and **App Secret** under **Credentials & Basic Info**.
-4. Under **Permissions & Scopes**, grant the two required **app identity**
-   permissions below. Add optional permissions only for the features you use.
-   No group message, group membership, or separate thread permission is needed.
+4. Under **Permissions & Scopes**, grant the first two **app identity** scopes
+   for text chat, or one scope per row for all features. No group event,
+   membership, or separate thread scope is needed.
 
 | App identity permission | What it enables |
 | --- | --- |
 | `im:message.p2p_msg:readonly` | **Required.** [Receive DMs](https://open.feishu.cn/document/server-docs/im-v1/message/events/receive?lang=en-US) and follow-ups in their threads. |
 | `im:message:send_as_bot` | **Required.** [Reply in the thread](https://open.feishu.cn/document/server-docs/im-v1/message/reply?lang=en-US) as the bot. |
-| `im:message:readonly` | Download attachments and read quoted or forwarded text. |
-| `im:resource:upload` (or `im:resource`) | Upload files and images for the bot's replies. |
-| `im:message.reactions:write_only` | Show a thinking reaction while working. |
+| `im:message:readonly` | [Download attachments](https://open.feishu.cn/document/server-docs/im-v1/message/get-2?lang=en-US) and [read quoted or forwarded text](https://open.feishu.cn/document/server-docs/im-v1/message/get?lang=en-US). |
+| `im:resource:upload` (or `im:resource`) | Upload [files](https://open.feishu.cn/document/server-docs/im-v1/file/create?lang=en-US) and [images](https://open.feishu.cn/document/server-docs/im-v1/image/create?lang=en-US) for replies. |
+| `im:message.reactions:write_only` | [Add](https://open.feishu.cn/document/server-docs/im-v1/message-reaction/create?lang=en-US) and [remove](https://open.feishu.cn/document/server-docs/im-v1/message-reaction/delete?lang=en-US) the thinking reaction. Without it, tasks still run but log a warning. |
 
 5. In **Events & Callbacks > Event Configuration**, select **Receive events
    through long connection** (WebSocket) and save.
@@ -216,6 +217,5 @@ same history and working directory. Group messages are ignored.
 | Build from a checkout using the [repository's Compose file](docker-compose.yml) | `docker compose up -d --build` |
 | Stop without deleting history or files | `docker compose down` |
 
-Builds that report `Chat/session:` in `/status` predate threads. When switching
-to threads, use a fresh `harness_data` volume. **`docker compose down -v`
-deletes both history and workspace files.**
+When switching from chat-based sessions to threads, use a fresh `harness_data`
+volume. **`docker compose down -v` deletes both history and workspace files.**
