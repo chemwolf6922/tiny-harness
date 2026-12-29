@@ -90,7 +90,7 @@ func (r *Registry) generateImage(ctx context.Context, chatID string, args imageA
 		return toolFailure(err, "image generation: request failed")
 	}
 	// Do not occupy a decode slot while Azure is generating the image.
-	release, err := store.AcquireImageSlot(ctx)
+	release, err := store.AcquireMediaSlot(ctx)
 	if err != nil {
 		return failure(err.Error())
 	}

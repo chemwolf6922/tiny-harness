@@ -24,7 +24,7 @@ type Agent struct {
 	client   *llm.OpenAI
 	tools    *tools.Registry
 
-	active sync.Map // chat ID -> context.CancelFunc
+	active sync.Map // thread root ID -> context.CancelFunc
 }
 
 // Turn contains only user input and references to already frozen images.
@@ -36,7 +36,7 @@ type Turn struct {
 }
 
 // New fixes the model, instructions and tools for the lifetime of the agent.
-// Share one agent across all chats in the store.
+// Share one agent across all threads in the store.
 func New(cfg config.Config, sessions *store.Store, sandbox tools.Sandbox, sender tools.Sender, logger *slog.Logger) (*Agent, error) {
 	registry, err := tools.New(cfg.Search, cfg.ImageGen, sandbox, sender, sessions)
 	if err != nil {
@@ -60,14 +60,14 @@ func (a *Agent) Status(ctx context.Context, chatID string) (string, error) {
 		return "", err
 	}
 	_, active := a.active.Load(chatID)
-	return fmt.Sprintf("Chat/session: %s\nAgent turn active: %t\n%s", chatID, active, text), nil
+	return fmt.Sprintf("Thread root: %s\nAgent turn active: %t\n%s", chatID, active, text), nil
 }
 
 func (a *Agent) begin(ctx context.Context, chatID string) (context.Context, func(), error) {
 	ctx, cancel := context.WithCancel(ctx)
 	if _, busy := a.active.LoadOrStore(chatID, cancel); busy {
 		cancel()
-		return nil, nil, errors.New("agent: chat already has an active turn")
+		return nil, nil, errors.New("agent: thread already has an active turn")
 	}
 	return ctx, func() {
 		a.active.Delete(chatID)

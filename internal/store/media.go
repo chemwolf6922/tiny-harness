@@ -19,9 +19,9 @@ const mediaStage = ".freeze.tmp"
 
 var (
 	mediaName = regexp.MustCompile(`^[0-9a-f]{16}\.jpeg$`)
-	// Allow two concurrent images across chats: each full-size RGBA buffer
-	// alone can take 64 MiB, in addition to the source and JPEG data.
-	imageSlots = make(chan struct{}, 2)
+	// Share two slots across threads: an RGBA buffer alone can take 64 MiB,
+	// and the Feishu SDK buffers whole attachments (up to 100 MB per file).
+	mediaSlots = make(chan struct{}, 2)
 )
 
 // FrozenImage describes the exact JPEG available for replay.
@@ -60,20 +60,20 @@ func (s *Store) FreezeImage(ctx context.Context, src []byte) (FrozenImage, error
 	return s.FreezeImageFrom(ctx, func() ([]byte, error) { return src, nil })
 }
 
-// AcquireImageSlot shares the process-wide decode budget across image sources.
-func AcquireImageSlot(ctx context.Context) (release func(), err error) {
+// AcquireMediaSlot shares the process-wide budget for buffered media.
+func AcquireMediaSlot(ctx context.Context) (release func(), err error) {
 	select {
-	case imageSlots <- struct{}{}:
-		return func() { <-imageSlots }, nil
+	case mediaSlots <- struct{}{}:
+		return func() { <-mediaSlots }, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
 }
 
-// FreezeImageFrom reserves an image slot before loading the source, so
+// FreezeImageFrom reserves a media slot before loading the source, so
 // concurrent downloads don't buffer images while waiting to decode them.
 func (s *Store) FreezeImageFrom(ctx context.Context, load func() ([]byte, error)) (FrozenImage, error) {
-	release, err := AcquireImageSlot(ctx)
+	release, err := AcquireMediaSlot(ctx)
 	if err != nil {
 		return FrozenImage{}, err
 	}

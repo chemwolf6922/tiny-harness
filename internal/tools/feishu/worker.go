@@ -37,7 +37,7 @@ func (r *Receiver) Work(ctx context.Context, first store.Intake, runner Runner) 
 		if err != nil {
 			r.logger.ErrorContext(ctx, "feishu: turn failed", "chat_id", msg.ChatID, "message_id", msg.MessageID, "error", err)
 		}
-		msg, err = r.sessions.Finish(msg.ChatID, msg.MessageID)
+		msg, err = r.sessions.Finish(msg.ThreadRootID, msg.MessageID)
 		if err != nil {
 			return fmt.Errorf("feishu: cannot finish intake: %w", err)
 		}
@@ -46,18 +46,18 @@ func (r *Receiver) Work(ctx context.Context, first store.Intake, runner Runner) 
 }
 
 func (r *Receiver) runIntake(parent context.Context, msg store.Intake, runner Runner) error {
-	ctx, cancel := context.WithCancel(parent)
+	ctx, cancel := context.WithCancel(context.WithValue(parent, recipientKey{}, msg.SenderOpenID))
 	defer cancel()
-	r.active.Store(msg.ChatID, cancel)
-	defer r.active.Delete(msg.ChatID)
+	r.active.Store(msg.ThreadRootID, cancel)
+	defer r.active.Delete(msg.ThreadRootID)
 	if msg.MessageType == "text" {
 		body, err := r.parse(msg.MessageType, msg.RawContent, msg.Mentions)
 		if err == nil && body.text == "/compact" {
-			return r.sendCompaction(ctx, msg.ChatID, runner)
+			return r.sendCompaction(ctx, msg.ThreadRootID, runner)
 		}
 	}
 	defer r.thinking(ctx, msg)()
-	_, err := runner.RunQueued(ctx, msg.ChatID, msg.MessageID, func(ctx context.Context) (agent.Turn, error) {
+	_, err := runner.RunQueued(ctx, msg.ThreadRootID, msg.MessageID, func(ctx context.Context) (agent.Turn, error) {
 		return r.Prepare(ctx, msg)
 	})
 	return err

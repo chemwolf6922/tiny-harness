@@ -61,8 +61,8 @@ func (r *Receiver) save(ctx context.Context, msg store.Intake, index int, file a
 	if err != nil {
 		return "", err
 	}
-	saved, err := r.upload(ctx, msg.ChatID, dest, io.NopCloser(bytes.NewReader(data)))
-	if err != nil || saved.Path != "chats/"+msg.ChatID+"/"+dest {
+	saved, err := r.upload(ctx, msg.ThreadRootID, dest, io.NopCloser(bytes.NewReader(data)))
+	if err != nil || saved.Path != "chats/"+msg.ThreadRootID+"/"+dest {
 		return "", cmp.Or(ctx.Err(), errors.New("feishu: cannot save attachment"))
 	}
 	return fmt.Sprintf("[File attached by user: saved at %s (%d bytes, detected: %s)]", dest, saved.Bytes, mediaType), nil

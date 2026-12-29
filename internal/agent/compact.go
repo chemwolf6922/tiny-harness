@@ -22,7 +22,7 @@ func (a *Agent) prepare(ctx context.Context, chatID string, history *store.Histo
 	return req, err
 }
 
-// Compact runs on the same per-chat worker as ordinary turns.
+// Compact runs on the same per-thread worker as ordinary turns.
 func (a *Agent) Compact(ctx context.Context, chatID string) (string, error) {
 	ctx, finish, err := a.begin(ctx, chatID)
 	if err != nil {

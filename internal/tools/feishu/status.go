@@ -6,10 +6,12 @@ import (
 	"context"
 	"fmt"
 	"time"
+
+	"github.com/chemwolf6922/tiny-harness/internal/store"
 )
 
-func (r *Receiver) sendStatus(ctx context.Context, chatID string, runner Runner) error {
-	text, err := runner.Status(ctx, chatID)
+func (r *Receiver) sendStatus(ctx context.Context, msg store.Intake, runner Runner) error {
+	text, err := runner.Status(ctx, msg.ThreadRootID)
 	if err != nil {
 		return err
 	}
@@ -26,5 +28,5 @@ func (r *Receiver) sendStatus(ctx context.Context, chatID string, runner Runner)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return r.api.sendCommandReply(ctx, chatID, text)
+	return r.api.sendCommandReply(context.WithValue(ctx, recipientKey{}, msg.SenderOpenID), msg.ThreadRootID, text)
 }

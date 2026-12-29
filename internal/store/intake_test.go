@@ -16,12 +16,12 @@ import (
 	"time"
 )
 
-func incoming(chatID, messageID string) Intake {
+func incoming(rootID, messageID string) Intake {
 	return Intake{
-		ChatID: chatID, MessageID: messageID, ChatType: "group", SenderOpenID: "ou_sender",
+		ThreadRootID: rootID, MessageID: messageID, ChatID: "oc_chat", SenderOpenID: "ou_sender",
 		MessageType: "post", RawContent: `{"content":[[{"tag":"text","text":"private\npost"}]]}`,
 		Mentions: []Mention{{Key: "@_user_1", OpenID: "ou_bot", Name: "bot"}},
-		ParentID: "om_parent", RootID: "om_root",
+		QuoteID:  "om_parent",
 	}
 }
 
@@ -74,8 +74,8 @@ func TestCommandDeduplicationPreservesFIFO(t *testing.T) {
 func TestIntakeRecoveryAndRedelivery(t *testing.T) {
 	dir := t.TempDir()
 	s := openStore(t, dir)
-	first := incoming("oc_chat", "om_first")
-	second := incoming("oc_chat", "om_second")
+	first := incoming("om_first", "om_first")
+	second := incoming("om_first", "om_second")
 	second.MessageType, second.RawContent = "file", `{"file_key":"private-file","file_name":"report.xlsx"}`
 	start, err := s.Enqueue(first)
 	if err != nil || !reflect.DeepEqual(start, &first) {
@@ -86,11 +86,11 @@ func TestIntakeRecoveryAndRedelivery(t *testing.T) {
 	}
 	start.Mentions[0].Name = "changed by worker"
 	first.Mentions[0].Name = "changed by caller"
-	first = incoming("oc_chat", "om_first")
+	first = incoming("om_first", "om_first")
 	if ready, err := s.ReadyIntakes(); err != nil || !reflect.DeepEqual(ready, []Intake{first}) {
 		t.Fatalf("worker input aliased stored event: %+v, %v", ready, err)
 	}
-	if _, err := s.Finish(second.ChatID, second.MessageID); err == nil {
+	if _, err := s.Finish(second.ThreadRootID, second.MessageID); err == nil {
 		t.Fatal("completed a turn out of order")
 	}
 	if err := s.Close(); err != nil {
@@ -102,12 +102,12 @@ func TestIntakeRecoveryAndRedelivery(t *testing.T) {
 	if ready, err := s.ReadyIntakes(); err != nil || !reflect.DeepEqual(ready, []Intake{first}) {
 		t.Fatalf("lost queued event on restart: %+v, %v", ready, err)
 	}
-	redelivery := incoming(first.ChatID, first.MessageID)
+	redelivery := incoming(first.ThreadRootID, first.MessageID)
 	redelivery.RawContent = `{"changed":true}`
 	if start, err := s.Enqueue(redelivery); err != nil || start != nil {
 		t.Fatalf("redelivered active message: %+v, %v", start, err)
 	}
-	if next, err := s.Finish(first.ChatID, first.MessageID); err != nil || !reflect.DeepEqual(next, &second) {
+	if next, err := s.Finish(first.ThreadRootID, first.MessageID); err != nil || !reflect.DeepEqual(next, &second) {
 		t.Fatalf("lost next file: %+v, %v", next, err)
 	}
 	if err := s.Close(); err != nil {
@@ -117,13 +117,13 @@ func TestIntakeRecoveryAndRedelivery(t *testing.T) {
 	if ready, err := s.ReadyIntakes(); err != nil || !reflect.DeepEqual(ready, []Intake{second}) {
 		t.Fatalf("resumed a finished turn: %+v, %v", ready, err)
 	}
-	if next, err := s.Finish(second.ChatID, second.MessageID); err != nil || next != nil {
+	if next, err := s.Finish(second.ThreadRootID, second.MessageID); err != nil || next != nil {
 		t.Fatalf("worker did not drain: %+v, %v", next, err)
 	}
 	if start, err := s.Enqueue(redelivery); err != nil || start != nil {
 		t.Fatalf("redelivered completed message: %+v, %v", start, err)
 	}
-	if seq, err := s.Append(first.ChatID, Message{Role: "user", TurnID: "later"}); err != nil || seq != 5 {
+	if seq, err := s.Append(first.ThreadRootID, Message{Role: "user", TurnID: "later"}); err != nil || seq != 5 {
 		t.Fatalf("duplicate or rejected transition used a sequence number: %d, %v", seq, err)
 	}
 }
@@ -163,10 +163,10 @@ func TestConcurrentIntakeAndWorkerExit(t *testing.T) {
 	s := openStore(t, t.TempDir())
 	var wg sync.WaitGroup
 	starts := make(chan *Intake, 4)
-	for _, chat := range []string{"a", "b"} {
+	for _, root := range []string{"a", "b"} {
 		for range 2 {
 			wg.Go(func() {
-				start, err := s.Enqueue(incoming(chat, "same-id"))
+				start, err := s.Enqueue(incoming(root, "same-id"))
 				if err != nil {
 					t.Error(err)
 				}
@@ -177,8 +177,8 @@ func TestConcurrentIntakeAndWorkerExit(t *testing.T) {
 		}
 	}
 	wg.Wait()
-	if len(starts) != 2 || (<-starts).ChatID == (<-starts).ChatID {
-		t.Fatal("expected a single independent worker in each chat")
+	if len(starts) != 2 || (<-starts).ThreadRootID == (<-starts).ThreadRootID {
+		t.Fatal("expected a single independent worker in each thread")
 	}
 
 	// Whether the old worker exits first or a new message arrives first,
@@ -249,7 +249,7 @@ func TestIntakeClockCorrectionAfterOpen(t *testing.T) {
 		if _, err := s.Enqueue(msg); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := s.Finish(msg.ChatID, msg.MessageID); err != nil {
+		if _, err := s.Finish(msg.ThreadRootID, msg.MessageID); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -316,10 +316,10 @@ func TestIntakeWriteFailureAndTornCompletion(t *testing.T) {
 
 func TestInvalidCommittedIntake(t *testing.T) {
 	for _, fields := range []string{
-		`"chat_id":"other","status":"queued","chat_type":"p2p","sender_open_id":"ou","message_type":"text","raw_content":"{}"`,
-		`"chat_id":"chat","status":"queued"`,
-		`"chat_id":"chat","status":"done"`,
-		`"chat_id":"chat","status":"unknown"`,
+		`"thread_root_id":"other","status":"queued","chat_id":"oc_chat","sender_open_id":"ou","message_type":"text","raw_content":"{}"`,
+		`"thread_root_id":"chat","status":"queued"`,
+		`"thread_root_id":"chat","status":"done"`,
+		`"thread_root_id":"chat","status":"unknown"`,
 	} {
 		dir := t.TempDir()
 		if err := os.Mkdir(filepath.Join(dir, "sessions"), 0o700); err != nil {

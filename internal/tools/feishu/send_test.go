@@ -29,14 +29,14 @@ var _ tools.Sender = (*Client)(nil)
 func messageContent(t *testing.T, data []byte, kind string) string {
 	t.Helper()
 	var request struct {
-		ReceiveID string `json:"receive_id"`
-		Type      string `json:"msg_type"`
-		Content   string `json:"content"`
+		ReplyInThread bool   `json:"reply_in_thread"`
+		Type          string `json:"msg_type"`
+		Content       string `json:"content"`
 	}
 	if err := json.Unmarshal(data, &request, json.RejectUnknownMembers(true)); err != nil {
 		t.Fatal(err)
 	}
-	if request.ReceiveID != "oc_chat" || request.Type != kind {
+	if !request.ReplyInThread || request.Type != kind {
 		t.Fatalf("unexpected message: %s", data)
 	}
 	return request.Content
@@ -78,7 +78,7 @@ func TestSendMessage(t *testing.T) {
 					host = "open.larksuite.com"
 				}
 				if req.Method != "POST" || req.URL.Scheme != "https" || req.URL.Host != host ||
-					req.URL.RequestURI() != "/open-apis/im/v1/messages?receive_id_type=chat_id" ||
+					req.URL.RequestURI() != "/open-apis/im/v1/messages/om_root/reply" ||
 					req.Header.Get("Authorization") != "Bearer private-token" ||
 					!strings.HasPrefix(req.Header.Get("Content-Type"), "application/json") {
 					t.Fatal("unexpected SDK send request")
@@ -89,7 +89,7 @@ func TestSendMessage(t *testing.T) {
 				}
 				return response(200, strings.NewReader(`{"code":0,"data":{"message_id":"om_sent"}}`)), nil
 			})
-			if err := c.SendMessage(t.Context(), "oc_chat", text); err != nil || calls != 1 {
+			if err := c.SendMessage(t.Context(), "om_root", text); err != nil || calls != 1 {
 				t.Fatalf("send: %v, calls=%d", err, calls)
 			}
 		}
@@ -146,7 +146,7 @@ func TestSendFile(t *testing.T) {
 					return response(200, strings.NewReader(`{"code":0,"data":`+content+`}`)), nil
 				}
 				data, err := io.ReadAll(req.Body)
-				if err != nil || req.URL.RequestURI() != "/open-apis/im/v1/messages?receive_id_type=chat_id" ||
+				if err != nil || req.URL.RequestURI() != "/open-apis/im/v1/messages/om_root/reply" ||
 					messageContent(t, data, test.kind) != content {
 					t.Fatalf("wrong attachment message: %v", err)
 				}
@@ -156,7 +156,7 @@ func TestSendFile(t *testing.T) {
 			if test.name == "results.XLS" {
 				filename += "/."
 			}
-			err := c.SendFile(t.Context(), "oc_chat", filename, []byte(test.data))
+			err := c.SendFile(t.Context(), "om_root", filename, []byte(test.data))
 			if err != nil || calls != 2 {
 				t.Fatalf("attachment: %v, calls=%d", err, calls)
 			}
@@ -274,6 +274,47 @@ func TestSDKTenantTokenReusedUntilRejection(t *testing.T) {
 	if err := c.SendMessage(t.Context(), "oc_chat", "third"); err != nil || auth != 2 || sends != 3 {
 		t.Fatalf("next independent send did not refresh: %v, token requests=%d sends=%d", err, auth, sends)
 	}
+}
+
+func TestQueuedReplyChecksTokenAfterWaiting(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client := testClient(t, "feishu", nil)
+		var auth, sends int
+		client.transport = roundTrip(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Path == larkcore.TenantAccessTokenInternalUrlPath {
+				auth++
+				switch auth {
+				case 1:
+					return response(200, strings.NewReader(`{"code":0,"tenant_access_token":"initial","expire":1}`)), nil
+				case 2:
+					return response(503, strings.NewReader(`{}`)), nil
+				default:
+					return response(200, strings.NewReader(`{"code":0,"tenant_access_token":"fresh","expire":7200}`)), nil
+				}
+			}
+			sends++
+			if sends > 5 && req.Header.Get("Authorization") != "Bearer fresh" {
+				t.Fatal("reused a token that expired in the reply queue")
+			}
+			return response(200, strings.NewReader(`{"code":0,"data":{"message_id":"sent"}}`)), nil
+		})
+		batch := func() {
+			for range 5 {
+				if err := client.SendMessage(t.Context(), "om_root", "reply"); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		start := time.Now()
+		batch()
+		if err := client.SendMessage(t.Context(), "om_root", "queued"); err == nil || auth != 2 || sends != 5 {
+			t.Fatalf("expired token after queueing: auth=%d sends=%d err=%v", auth, sends, err)
+		}
+		batch()
+		if auth != 3 || sends != 10 || time.Since(start) != time.Second {
+			t.Fatalf("token failure consumed reply capacity: auth=%d sends=%d elapsed=%s", auth, sends, time.Since(start))
+		}
+	})
 }
 
 func TestConcurrentTokenMissAndRejection(t *testing.T) {

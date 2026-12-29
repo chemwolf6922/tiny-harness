@@ -77,7 +77,7 @@ func TestCheckpointsPreserveJournalAndIntakeAcrossRestart(t *testing.T) {
 	if err := s.Compact("chat", cp); err == nil {
 		t.Fatal("accepted duplicate checkpoint")
 	}
-	work := Intake{ChatID: "chat", MessageID: "next", ChatType: "p2p", SenderOpenID: "sender",
+	work := Intake{ThreadRootID: "chat", MessageID: "next", ChatID: "oc_chat", SenderOpenID: "sender",
 		MessageType: "text", RawContent: `{"text":"continue"}`}
 	if _, err := s.Enqueue(work); err != nil {
 		t.Fatal(err)
