@@ -47,7 +47,7 @@ func (s *Store) openMedia(data *os.File) error {
 	if err := unix.Unlinkat(int(dir.Fd()), mediaStage, 0); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove incomplete image: %w", err)
 	}
-	return probeAndSync(dir)
+	return checkAndSyncDir(dir)
 }
 
 func mediaRef(data []byte) string {

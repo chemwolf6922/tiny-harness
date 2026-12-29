@@ -40,14 +40,12 @@ func (c *Client) replyToken(ctx context.Context) (*tenantToken, error) {
 	return token, nil
 }
 
-func (c *Client) sendCommandReply(ctx context.Context, rootID, text string) error {
-	ctx, cancel := context.WithTimeout(ctx, sdkRequestTimeout)
-	defer cancel()
-	return c.SendMessage(ctx, rootID, text)
-}
-
 // SendMessage replies in the thread rooted at the opening user message.
 func (c *Client) SendMessage(ctx context.Context, rootID, text string) error {
+	return c.replyText(ctx, rootID, text, messageRequestTimeout)
+}
+
+func (c *Client) replyText(ctx context.Context, rootID, text string, timeout time.Duration) error {
 	if err := protocol.ValidateChatID(rootID); err != nil {
 		return err
 	}
@@ -56,7 +54,7 @@ func (c *Client) SendMessage(ctx context.Context, rootID, text string) error {
 		"body": map[string]any{
 			"elements": []map[string]string{{"tag": "markdown", "content": text}},
 		},
-	})
+	}, timeout)
 }
 
 // SendFile uploads the completed sandbox download, then replies with its Lark key.
@@ -72,7 +70,7 @@ func (c *Client) SendFile(ctx context.Context, rootID, filename string, data []b
 		if err != nil {
 			return fmt.Errorf("image upload failed: %w", err)
 		}
-		return c.reply(ctx, rootID, larkim.MsgTypeImage, larkim.MessageImage{ImageKey: key})
+		return c.reply(ctx, rootID, larkim.MsgTypeImage, larkim.MessageImage{ImageKey: key}, messageRequestTimeout)
 	}
 
 	name := path.Base(path.Clean(filename))
@@ -80,11 +78,11 @@ func (c *Client) SendFile(ctx context.Context, rootID, filename string, data []b
 	if err != nil {
 		return fmt.Errorf("file upload failed: %w", err)
 	}
-	return c.reply(ctx, rootID, larkim.MsgTypeFile, larkim.MessageFile{FileKey: key})
+	return c.reply(ctx, rootID, larkim.MsgTypeFile, larkim.MessageFile{FileKey: key}, messageRequestTimeout)
 }
 
 func (c *Client) uploadImage(ctx context.Context, src io.Reader) (string, error) {
-	token, err := c.accessToken(ctx)
+	token, err := c.transferToken(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -104,7 +102,7 @@ func (c *Client) uploadImage(ctx context.Context, src io.Reader) (string, error)
 }
 
 func (c *Client) uploadFile(ctx context.Context, name, kind string, src io.Reader) (string, error) {
-	token, err := c.accessToken(ctx)
+	token, err := c.transferToken(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -138,11 +136,13 @@ func fileType(name, mediaType string, data []byte) string {
 }
 
 // Do not retry or save a send, even when delivery is uncertain.
-func (c *Client) reply(ctx context.Context, rootID, kind string, content any) error {
+func (c *Client) reply(ctx context.Context, rootID, kind string, content any, timeout time.Duration) error {
 	body, err := json.Marshal(content)
 	if err != nil {
 		return errors.New("feishu: cannot encode message")
 	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	token, err := c.replyToken(ctx)
 	if err != nil {
 		return fmt.Errorf("cannot send message: %w", err)

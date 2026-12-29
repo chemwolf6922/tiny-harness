@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"testing/iotest"
+	"testing/synctest"
+	"time"
 
 	"github.com/chemwolf6922/tiny-harness/internal/config"
 	"github.com/chemwolf6922/tiny-harness/internal/store"
@@ -146,6 +148,25 @@ func TestWebSearchFailures(t *testing.T) {
 			checkFailure(t, reply.ToolResults[0])
 		})
 	}
+}
+
+func TestWebSearchStalledResponse(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		calls := 0
+		registry := &Registry{search: config.Search{TavilyAPIKey: "fixture"}}
+		registry.transport = searchTransport(func(req *http.Request) (*http.Response, error) {
+			calls++
+			req.Body.Close()
+			reader, writer := io.Pipe()
+			context.AfterFunc(req.Context(), func() { writer.CloseWithError(req.Context().Err()) })
+			return &http.Response{StatusCode: http.StatusOK, Body: reader}, nil
+		})
+		start := time.Now()
+		reply, err := registry.Run(t.Context(), "chat", step(store.ToolCall{Name: webSearch, Arguments: `{"query":"Go"}`}))
+		if err != nil || calls != 1 || time.Since(start) != time.Minute || !strings.Contains(reply.ToolResults[0].Output, context.DeadlineExceeded.Error()) {
+			t.Fatalf("stalled search: %+v, calls=%d, err=%v", reply, calls, err)
+		}
+	})
 }
 
 func TestWebSearchDefaultsAndCancellation(t *testing.T) {

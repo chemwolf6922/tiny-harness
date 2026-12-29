@@ -1274,16 +1274,16 @@ func TestInputDuringTeardown(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer r.Close()
-	s := &execSession{stdinPipe: w, writeSem: make(chan struct{}, 1), done: make(chan struct{})}
+	s := &execSession{stdin: w, writeSem: make(chan struct{}, 1), done: make(chan struct{})}
 	s.writeSem <- struct{}{}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	deadline := time.Now().Add(time.Second)
-	if err := s.writeInput(ctx, w, "canceled", deadline); !errors.Is(err, context.Canceled) {
+	if err := s.writeInput(ctx, "canceled", deadline); !errors.Is(err, context.Canceled) {
 		t.Fatalf("write after cancellation: %v", err)
 	}
 	s.exited = true
-	s.closeAllFDs()
+	s.closeInput()
 	if err := s.writeAndMaybeClose(t.Context(), "late", false, deadline); err != nil {
 		t.Fatalf("input during session teardown: %v", err)
 	}
@@ -1420,6 +1420,18 @@ func TestExecCleanExitTerminatesBackgroundProcessGroupChild(t *testing.T) {
 		t.Fatalf("stdout = %q, want %q", resp2.Stdout, "done\n")
 	}
 	waitForPIDDead(t, readPIDFile(t, pidFile2, 2*time.Second), 2*time.Second)
+}
+
+func TestExecDrainTimeoutPreservesCleanExit(t *testing.T) {
+	t.Parallel()
+	_, runner := newTestRunner(t)
+	resp, err := runner.Exec(t.Context(), protocol.ExecRequest{
+		ChatID: "chat", CallID: "detached",
+		Cmd: `read -r line < <(setsid sh -c 'echo done; sleep 1'); echo "$line"`,
+	})
+	if err != nil || resp.ExitCode == nil || *resp.ExitCode != 0 || resp.TimedOut || resp.Stdout != "done\n" {
+		t.Fatalf("detached writer changed shell result: %+v, %v", resp, err)
+	}
 }
 
 func TestExecInputCancelledPollRestoresOutputNotification(t *testing.T) {

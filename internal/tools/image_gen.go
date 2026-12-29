@@ -72,10 +72,10 @@ func (r *Registry) generateImage(ctx context.Context, chatID string, args imageA
 			return toolFailure(err, "cannot download reference image")
 		}
 		mime := http.DetectContentType(data)
-		if mime != "image/png" && mime != "image/jpeg" {
-			return failure("reference images must be PNG or JPEG")
+		name := fmt.Sprintf("image-%d", i+1)
+		if extension, ok := strings.CutPrefix(mime, "image/"); ok {
+			name += "." + extension
 		}
-		name := fmt.Sprintf("image-%d.%s", i+1, strings.TrimPrefix(mime, "image/"))
 		files = append(files, openai.File(bytes.NewReader(data), name, mime))
 	}
 

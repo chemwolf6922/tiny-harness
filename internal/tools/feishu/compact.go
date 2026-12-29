@@ -20,5 +20,5 @@ func (r *Receiver) sendCompaction(ctx context.Context, rootID string, runner Run
 	if err != nil {
 		text = "Context compaction failed."
 	}
-	return errors.Join(err, r.api.sendCommandReply(ctx, rootID, text))
+	return errors.Join(err, r.api.replyText(ctx, rootID, text, sdkRequestTimeout))
 }

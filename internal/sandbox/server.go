@@ -22,8 +22,12 @@ import (
 )
 
 const (
-	defaultJSONWriteTimeout = 30 * time.Second
-	defaultFileWriteTimeout = 5 * time.Minute
+	// Headers and small JSON replies should cross the local bridge within
+	// one Docker healthcheck interval, even when command execution takes hours.
+	ControlTimeout = 10 * time.Second
+	// Both directions must accommodate bulk data. Five minutes allows a
+	// 100 MB Lark attachment even at about 350 kB/s on a busy volume.
+	TransferTimeout = 5 * time.Minute
 )
 
 var (
@@ -237,7 +241,7 @@ func (s *Server) handleFileGet(w http.ResponseWriter, r *http.Request) {
 		s.onAfterOpenRead()
 	}
 
-	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(defaultFileWriteTimeout))
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(TransferTimeout))
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 
@@ -347,7 +351,7 @@ func writeError(w http.ResponseWriter, status int, code string) {
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) error {
-	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(defaultJSONWriteTimeout))
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(ControlTimeout))
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	data, err := json.Marshal(v)

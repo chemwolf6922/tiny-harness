@@ -120,11 +120,6 @@ func (cfg *LLM) Validate() error {
 	if cfg.Endpoint == "" {
 		return errors.New("llm.endpoint must be an HTTPS Azure OpenAI or OpenAI v1 URL")
 	}
-	switch cfg.ReasoningEffort {
-	case "", "low", "medium", "high", "xhigh":
-	default:
-		return errors.New("invalid llm.reasoning_effort")
-	}
 	if cfg.MaxOutputTokens <= 0 || cfg.ContextWindow <= cfg.MaxOutputTokens {
 		return errors.New("llm.max_output_tokens must be positive and less than llm.context_window")
 	}

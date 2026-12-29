@@ -38,6 +38,28 @@ func sandboxClient(t *testing.T) *Client {
 	})
 }
 
+func TestSandboxRejectsInvalidRequests(t *testing.T) {
+	client := sandboxClient(t)
+	ctx := t.Context()
+	_, call := client.Exec(ctx, protocol.ExecRequest{ChatID: "chat", CallID: "!", Cmd: "true"})
+	_, chat := client.Exec(ctx, protocol.ExecRequest{ChatID: "!", CallID: "call", Cmd: "true"})
+	_, blank := client.Exec(ctx, protocol.ExecRequest{ChatID: "chat", CallID: "call", Cmd: " "})
+	_, yield := client.Exec(ctx, protocol.ExecRequest{ChatID: "chat", CallID: "call", Cmd: "true", YieldMs: -1})
+	_, rows := client.Exec(ctx, protocol.ExecRequest{ChatID: "chat", CallID: "call", Cmd: "true", Rows: -1})
+	_, cols := client.Exec(ctx, protocol.ExecRequest{ChatID: "chat", CallID: "call", Cmd: "true", Cols: -1})
+	_, input := client.ExecInput(ctx, protocol.ExecInputRequest{ChatID: "chat", SessionID: "!"})
+	_, kill := client.ExecKill(ctx, protocol.ExecKillRequest{ChatID: "chat", SessionID: "!"})
+	_, file := client.Download(ctx, "!", "file", io.Discard)
+	for name, err := range map[string]error{
+		"call": call, "chat": chat, "blank": blank, "yield": yield, "rows": rows, "cols": cols,
+		"input": input, "kill": kill, "file": file,
+	} {
+		if status, ok := errors.AsType[*HTTPError](err); !ok || status.StatusCode != http.StatusBadRequest {
+			t.Errorf("%s: got %v, want HTTP 400", name, err)
+		}
+	}
+}
+
 func TestExecRoundTrip(t *testing.T) {
 	client := sandboxClient(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
