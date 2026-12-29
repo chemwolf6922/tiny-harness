@@ -3,7 +3,6 @@
 package feishu
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"slices"
@@ -18,7 +17,7 @@ import (
 const attachmentsOmitted = "[Attachments omitted. Ask the user to resend them directly if needed.]"
 
 // Prepare turns an admitted or recovered intake into input for Agent.Run.
-// The chat worker calls it after acknowledgement, not on the receive path.
+// The thread worker calls it after acknowledgement, not on the receive path.
 func (r *Receiver) Prepare(ctx context.Context, msg store.Intake) (agent.Turn, error) {
 	if err := ctx.Err(); err != nil {
 		return agent.Turn{}, err
@@ -34,8 +33,8 @@ func (r *Receiver) Prepare(ctx context.Context, msg store.Intake) (agent.Turn, e
 		return agent.Turn{}, err
 	}
 	var lines []string
-	if parent := cmp.Or(msg.ParentID, msg.RootID); parent != "" {
-		quote, err := r.preview(ctx, msg.ChatID, parent)
+	if msg.QuoteID != "" {
+		quote, err := r.preview(ctx, msg.ChatID, msg.QuoteID)
 		if err != nil {
 			if ctx.Err() != nil {
 				return agent.Turn{}, ctx.Err()
@@ -56,7 +55,7 @@ func (r *Receiver) Prepare(ctx context.Context, msg store.Intake) (agent.Turn, e
 	if body.omitted {
 		lines = append(lines, attachmentsOmitted)
 	}
-	turn := agent.Turn{ChatID: msg.ChatID, ID: msg.MessageID}
+	turn := agent.Turn{ChatID: msg.ThreadRootID, ID: msg.MessageID}
 	for i, file := range body.files {
 		var line string
 		load := func() ([]byte, error) {

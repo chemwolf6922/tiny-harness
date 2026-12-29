@@ -27,8 +27,8 @@ type Sandbox interface {
 
 // Sender makes one attempt and returns only errors safe to show the model.
 type Sender interface {
-	SendMessage(ctx context.Context, chatID, text string) error
-	SendFile(ctx context.Context, chatID, filename string, data []byte) error
+	SendMessage(ctx context.Context, rootID, text string) error
+	SendFile(ctx context.Context, rootID, filename string, data []byte) error
 }
 
 const (
@@ -44,17 +44,17 @@ const (
 func (r *Registry) Definitions() []llm.Tool {
 	definitions := []llm.Tool{
 		{
-			Name: sendFile, Description: "Send a workspace file to the current chat. PNG, JPEG, WebP and GIF images appear inline.",
+			Name: sendFile, Description: "Send a workspace file to the current thread. PNG, JPEG, WebP and GIF images appear inline.",
 			Parameters: []byte(`{
 				"type":"object","additionalProperties":false,"required":["path"],
 				"properties":{
-					"path":{"type":"string","description":"File path relative to the chat workspace or absolute under /workspace."},
+					"path":{"type":"string","description":"File path relative to the thread workspace or absolute under /workspace."},
 					"caption":{"type":"string","description":"Markdown to send as a separate message after the file."}
 				}
 			}`),
 		},
 		{
-			Name: sendMessage, Description: "Send Markdown to the current chat. Use this for replies; ordinary assistant text is not sent to the user.",
+			Name: sendMessage, Description: "Send Markdown to the current thread. Use this for replies; ordinary assistant text is not sent to the user.",
 			Parameters: []byte(`{
 				"type":"object","additionalProperties":false,"required":["text"],
 				"properties":{
@@ -64,12 +64,12 @@ func (r *Registry) Definitions() []llm.Tool {
 			}`),
 		},
 		{
-			Name: shell, Description: "Run Bash in the sandbox. Paths default to the current chat workspace. A running command returns a session_id for shell_input or shell_kill.",
+			Name: shell, Description: "Run Bash in the sandbox. Paths default to the current thread workspace. A running command returns a session_id for shell_input or shell_kill.",
 			Parameters: []byte(`{
 				"type":"object","additionalProperties":false,"required":["cmd"],
 				"properties":{
 					"cmd":{"type":"string","description":"Bash command to execute."},
-					"cwd":{"type":"string","description":"Working directory relative to the chat workspace or absolute under /workspace."},
+					"cwd":{"type":"string","description":"Working directory relative to the thread workspace or absolute under /workspace."},
 					"tty":{"type":"boolean","description":"Use a pseudo-terminal with merged stdout and stderr."},
 					"rows":{"type":"integer","minimum":0,"description":"Initial terminal rows."},
 					"cols":{"type":"integer","minimum":0,"description":"Initial terminal columns."},
@@ -101,7 +101,7 @@ func (r *Registry) Definitions() []llm.Tool {
 			Name: viewImage, Description: "Inspect a workspace image by path instead of printing encoded bytes. Supports JPEG, PNG, GIF (first frame) and static WebP up to 4096 pixels per side. The image is attached after the tool results.",
 			Parameters: []byte(`{
 				"type":"object","additionalProperties":false,"required":["path"],
-				"properties":{"path":{"type":"string","description":"Image path relative to the chat workspace or absolute under /workspace."}}
+				"properties":{"path":{"type":"string","description":"Image path relative to the thread workspace or absolute under /workspace."}}
 			}`),
 		},
 	}

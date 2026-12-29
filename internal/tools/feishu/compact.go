@@ -9,8 +9,8 @@ import (
 	"github.com/chemwolf6922/tiny-harness/internal/store"
 )
 
-func (r *Receiver) sendCompaction(ctx context.Context, chatID string, runner Runner) error {
-	text, err := runner.Compact(ctx, chatID)
+func (r *Receiver) sendCompaction(ctx context.Context, rootID string, runner Runner) error {
+	text, err := runner.Compact(ctx, rootID)
 	if errors.Is(err, store.ErrPersistence) {
 		return err
 	}
@@ -20,5 +20,5 @@ func (r *Receiver) sendCompaction(ctx context.Context, chatID string, runner Run
 	if err != nil {
 		text = "Context compaction failed."
 	}
-	return errors.Join(err, r.api.sendCommandReply(ctx, chatID, text))
+	return errors.Join(err, r.api.sendCommandReply(ctx, rootID, text))
 }

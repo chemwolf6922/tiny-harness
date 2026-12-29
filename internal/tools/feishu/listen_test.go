@@ -26,9 +26,17 @@ import (
 )
 
 func textEvent(id string) []byte {
+	return threadEvent(id, "")
+}
+
+func threadEvent(id, rootID string) []byte {
+	var thread string
+	if rootID != "" {
+		thread = fmt.Sprintf(`"thread_id":%q,"root_id":%q,"parent_id":%q,`, "omt_"+rootID, rootID, rootID)
+	}
 	return []byte(fmt.Sprintf(`{"schema":"2.0","header":{"event_type":"im.message.receive_v1"},
 		"event":{"sender":{"sender_type":"user","sender_id":{"open_id":"user"}},
-		"message":{"chat_type":"p2p","chat_id":"chat","message_id":%q,"message_type":"text","content":"{\"text\":\"hello\"}"}}}`, id))
+		"message":{%s"chat_type":"p2p","chat_id":"oc_chat","message_id":%q,"message_type":"text","content":"{\"text\":\"hello\"}"}}}`, thread, id))
 }
 
 type reportingRunner struct {
@@ -42,23 +50,24 @@ func (r reportingRunner) Status(ctx context.Context, chatID string) (string, err
 
 func TestStatusAdmissionDeduplicationAndPersistence(t *testing.T) {
 	for _, test := range []struct {
-		name, text                           string
-		group, mention, wantStatus, wantWork bool
+		name, text           string
+		group, mention       bool
+		wantStatus, wantWork int
 	}{
-		{name: "direct", text: " /status ", wantStatus: true},
-		{name: "mentioned group", text: "@_user_1 /status", group: true, mention: true, wantStatus: true},
+		{name: "direct", text: " /status ", wantStatus: 1},
+		{name: "mentioned group", text: "@_user_1 /status", group: true, mention: true},
 		{name: "unmentioned group", text: "/status", group: true},
-		{name: "arguments", text: "/status now", wantWork: true},
-		{name: "embedded", text: "please /status", wantWork: true},
+		{name: "arguments", text: "/status now", wantWork: 1},
+		{name: "embedded", text: "please /status", wantWork: 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			dir := t.TempDir()
-			r := receiver(t, dir, func(context.Context, string) (string, string, error) { return "2", "1", nil })
+			r := receiver(t, dir)
 			count, work := 0, 0
 			dispatch := func() *dispatcher.EventDispatcher {
-				return r.dispatcher(func(store.Intake) { work++ }, func(chatID string) {
-					if chatID != "chat" {
-						t.Fatal(chatID)
+				return r.dispatcher(func(store.Intake) { work++ }, func(rootID string) {
+					if rootID != "status" {
+						t.Fatal(rootID)
 					}
 					count++
 				}, func(error) { t.Fatal("unexpected persistence failure") })
@@ -76,14 +85,14 @@ func TestStatusAdmissionDeduplicationAndPersistence(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if (count == 1) != test.wantStatus || (work == 1) != test.wantWork {
+			if count != test.wantStatus || work != test.wantWork {
 				t.Fatalf("status=%d, work=%d", count, work)
 			}
-			if test.wantStatus {
+			if test.wantStatus != 0 {
 				if err := r.sessions.Close(); err != nil {
 					t.Fatal(err)
 				}
-				r = receiver(t, dir, noLookup)
+				r = receiver(t, dir)
 				if _, err := dispatch().Do(t.Context(), []byte(event)); err != nil {
 					t.Fatal(err)
 				}
@@ -93,7 +102,7 @@ func TestStatusAdmissionDeduplicationAndPersistence(t *testing.T) {
 			}
 		})
 	}
-	r := receiver(t, t.TempDir(), noLookup)
+	r := receiver(t, t.TempDir())
 	if err := r.sessions.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -107,7 +116,7 @@ func TestStatusAdmissionDeduplicationAndPersistence(t *testing.T) {
 
 func TestStatusBypassesBusyFIFOAndJoinsShutdown(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		r := receiver(t, t.TempDir(), noLookup)
+		r := receiver(t, t.TempDir())
 		enqueueText(t, r, "chat", "first", `{"text":"one"}`)
 		enqueueText(t, r, "chat", "second", `{"text":"two"}`)
 		ctx, cancel := context.WithCancel(t.Context())
@@ -135,7 +144,7 @@ func TestStatusBypassesBusyFIFOAndJoinsShutdown(t *testing.T) {
 		}
 		err := r.listen(ctx, runner, func(ctx context.Context, d *dispatcher.EventDispatcher) error {
 			<-turnStarted
-			event := []byte(strings.Replace(string(textEvent("status")), "hello", "/status", 1))
+			event := []byte(strings.Replace(string(threadEvent("status", "chat")), "hello", "/status", 1))
 			if _, err := d.Do(ctx, event); err != nil {
 				t.Fatal(err)
 			}
@@ -161,7 +170,7 @@ func TestStatusBypassesBusyFIFOAndJoinsShutdown(t *testing.T) {
 func TestStatusTypedHealthAndOneShotDelivery(t *testing.T) {
 	for _, healthFails := range []bool{false, true} {
 		for _, sendFails := range []bool{false, true} {
-			r := receiver(t, t.TempDir(), noLookup)
+			r := receiver(t, t.TempDir())
 			r.health = func(ctx context.Context) (*protocol.HealthResponse, error) {
 				deadline, ok := ctx.Deadline()
 				if !ok || time.Until(deadline) > 5*time.Second {
@@ -190,7 +199,7 @@ func TestStatusTypedHealthAndOneShotDelivery(t *testing.T) {
 				if healthFails {
 					want = "Sandbox health: unavailable"
 				}
-				if !strings.Contains(string(body), want) {
+				if req.URL.Path != "/open-apis/im/v1/messages/chat/reply" || !strings.Contains(cardText(t, body), want) {
 					t.Fatalf("status missing %q: %s", want, body)
 				}
 				if !sendFails {
@@ -207,7 +216,7 @@ func TestStatusTypedHealthAndOneShotDelivery(t *testing.T) {
 }
 
 func TestStatusReplayFailureStopsListener(t *testing.T) {
-	r := receiver(t, t.TempDir(), noLookup)
+	r := receiver(t, t.TempDir())
 	runner := reportingRunner{
 		Runner: runTurn(func(context.Context, agent.Turn) (string, error) {
 			t.Fatal("status reached model runner")
@@ -230,7 +239,7 @@ func TestStatusReplayFailureStopsListener(t *testing.T) {
 
 func TestStopBypassesFIFOAndDeduplicates(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		r := receiver(t, t.TempDir(), noLookup)
+		r := receiver(t, t.TempDir())
 		first := enqueueText(t, r, "chat", "first", `{"text":"one"}`)
 		enqueueText(t, r, "chat", "second", `{"text":"two"}`)
 		ctx, cancel := context.WithCancel(t.Context())
@@ -247,15 +256,15 @@ func TestStopBypassesFIFOAndDeduplicates(t *testing.T) {
 		if id := <-started; id != "first" {
 			t.Fatal(id)
 		}
-		stop := strings.Replace(string(textEvent("stop")), "hello", " /stop ", 1)
-		other := strings.Replace(stop, `"chat_id":"chat"`, `"chat_id":"other"`, 1)
+		stop := strings.Replace(string(threadEvent("stop", "chat")), "hello", " /stop ", 1)
+		other := strings.Replace(string(threadEvent("stop-other", "other")), "hello", "/stop", 1)
 		if work, err := receive(r, t.Context(), other); err != nil || work != nil {
-			t.Fatalf("inactive chat command: %+v, %v", work, err)
+			t.Fatalf("inactive thread command: %+v, %v", work, err)
 		}
 		synctest.Wait()
 		select {
 		case id := <-started:
-			t.Fatalf("another chat stopped the first turn: %s", id)
+			t.Fatalf("another thread stopped the first turn: %s", id)
 		default:
 		}
 		if work, err := receive(r, t.Context(), stop); err != nil || work != nil {
@@ -295,20 +304,18 @@ func TestStopAdmissionAndExactText(t *testing.T) {
 		wantStop   bool
 		wantWork   bool
 	}{
-		{name: "direct", text: "/stop", wantStop: true},
-		{name: "mentioned group", text: "@_user_1 /stop", group: true, mention: true, wantStop: true},
+		{name: "thread", text: "/stop", wantStop: true},
+		{name: "mentioned group", text: "@_user_1 /stop", group: true, mention: true},
 		{name: "unmentioned group", text: "/stop", group: true},
 		{name: "arguments", text: "/stop now", wantWork: true},
 		{name: "embedded", text: "please /stop", wantWork: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			r := receiver(t, t.TempDir(), func(context.Context, string) (string, string, error) {
-				return "2", "1", nil
-			})
+			r := receiver(t, t.TempDir())
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			r.active.Store("chat", context.CancelFunc(cancel))
-			event := strings.Replace(string(textEvent("command")), "hello", test.text, 1)
+			event := strings.Replace(string(threadEvent("command", "chat")), "hello", test.text, 1)
 			if test.group {
 				event = strings.Replace(event, `"p2p"`, `"group"`, 1)
 			}
@@ -325,7 +332,7 @@ func TestStopAdmissionAndExactText(t *testing.T) {
 }
 
 func TestStopTargetSurvivesWorkerHandoff(t *testing.T) {
-	r := receiver(t, t.TempDir(), noLookup)
+	r := receiver(t, t.TempDir())
 	first := enqueueText(t, r, "chat", "first", `{"text":"one"}`)
 	enqueueText(t, r, "chat", "second", `{"text":"two"}`)
 	ctx, cancel := context.WithCancel(t.Context())
@@ -380,7 +387,7 @@ func TestStopTargetSurvivesWorkerHandoff(t *testing.T) {
 }
 
 func TestStopPersistenceFailureStopsListener(t *testing.T) {
-	r := receiver(t, t.TempDir(), noLookup)
+	r := receiver(t, t.TempDir())
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	r.active.Store("chat", context.CancelFunc(cancel))
@@ -389,16 +396,16 @@ func TestStopPersistenceFailureStopsListener(t *testing.T) {
 	}
 	var failed error
 	d := r.Dispatcher(func(store.Intake) { t.Error("queued stop command") }, func(err error) { failed = err })
-	_, err := d.Do(t.Context(), []byte(strings.Replace(string(textEvent("stop")), "hello", "/stop", 1)))
+	_, err := d.Do(t.Context(), []byte(strings.Replace(string(threadEvent("stop", "chat")), "hello", "/stop", 1)))
 	if !errors.Is(err, errPersistIntake) || !errors.Is(failed, errPersistIntake) || ctx.Err() != nil {
 		t.Fatalf("stop was acknowledged or executed without persistence: %v, %v, %v", err, failed, ctx.Err())
 	}
 }
 
 func TestStopCancelsAttachmentPreparation(t *testing.T) {
-	r := receiver(t, t.TempDir(), noLookup)
+	r := receiver(t, t.TempDir())
 	first, err := r.sessions.Enqueue(store.Intake{
-		ChatID: "chat", MessageID: "file", ChatType: "p2p", SenderOpenID: "user",
+		ThreadRootID: "chat", MessageID: "file", ChatID: "oc_chat", SenderOpenID: "user",
 		MessageType: "file", RawContent: `{"file_key":"key","file_name":"report.csv"}`,
 	})
 	if err != nil {
@@ -428,7 +435,7 @@ func TestStopCancelsAttachmentPreparation(t *testing.T) {
 		}))
 	}()
 	<-preparing
-	stop := strings.Replace(string(textEvent("stop")), "hello", "/stop", 1)
+	stop := strings.Replace(string(threadEvent("stop", "chat")), "hello", "/stop", 1)
 	if work, err := receive(r, t.Context(), stop); err != nil || work != nil {
 		t.Fatalf("stop during preparation: %+v, %v", work, err)
 	}
@@ -442,12 +449,12 @@ func TestStopCancelsAttachmentPreparation(t *testing.T) {
 
 func TestListenRecoversAndJoinsWorkers(t *testing.T) {
 	dir := t.TempDir()
-	r := receiver(t, dir, noLookup)
+	r := receiver(t, dir)
 	enqueueText(t, r, "chat", "first", `{"text":"hello"}`)
 	if err := r.sessions.Close(); err != nil {
 		t.Fatal(err)
 	}
-	r = receiver(t, dir, noLookup)
+	r = receiver(t, dir)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	started, canceled, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
@@ -455,7 +462,7 @@ func TestListenRecoversAndJoinsWorkers(t *testing.T) {
 	go func() {
 		done <- r.listen(ctx, runTurn(func(ctx context.Context, turn agent.Turn) (string, error) {
 			if turn.ID != "first" {
-				t.Error("ran a second worker for the same chat")
+				t.Error("ran a second worker for the same thread")
 			}
 			close(started)
 			<-ctx.Done()
@@ -465,7 +472,7 @@ func TestListenRecoversAndJoinsWorkers(t *testing.T) {
 		}), func(ctx context.Context, d *dispatcher.EventDispatcher) error {
 			<-started
 			for _, id := range []string{"first", "second"} {
-				if _, err := d.Do(ctx, textEvent(id)); err != nil {
+				if _, err := d.Do(ctx, threadEvent(id, "chat")); err != nil {
 					t.Error(err)
 				}
 			}
@@ -501,7 +508,7 @@ func TestListenRecoversAndJoinsWorkers(t *testing.T) {
 func TestListenFatalFailures(t *testing.T) {
 	t.Run("intake", func(t *testing.T) {
 		dir := t.TempDir()
-		r := receiver(t, dir, noLookup)
+		r := receiver(t, dir)
 		err := r.listen(t.Context(), runTurn(func(context.Context, agent.Turn) (string, error) {
 			t.Error("ran a worker without durable intake")
 			return "", nil
@@ -509,6 +516,8 @@ func TestListenFatalFailures(t *testing.T) {
 			for _, invalid := range [][]byte{
 				[]byte(`{}`),
 				textEvent(""),
+				textEvent("../invalid"),
+				threadEvent("reply", "../invalid"),
 				[]byte(strings.Replace(string(textEvent("bad")), `"p2p"`, `"unknown"`, 1)),
 				[]byte(strings.Replace(string(textEvent("bad")), `"message_type":"text"`, `"message_type":""`, 1)),
 				[]byte(strings.Replace(string(textEvent("bad")), `"content":"{\"text\":\"hello\"}"`, `"content":""`, 1)),
@@ -517,7 +526,7 @@ func TestListenFatalFailures(t *testing.T) {
 					t.Error("malformed event was accepted or stopped the listener")
 				}
 			}
-			path := filepath.Join(dir, "sessions", "chat.jsonl")
+			path := filepath.Join(dir, "sessions", "first.jsonl")
 			if err := os.WriteFile(path, []byte("unexpected journal contents"), 0o600); err != nil {
 				t.Error(err)
 			}
@@ -531,7 +540,7 @@ func TestListenFatalFailures(t *testing.T) {
 		}
 	})
 	t.Run("worker", func(t *testing.T) {
-		r := receiver(t, t.TempDir(), noLookup)
+		r := receiver(t, t.TempDir())
 		err := r.listen(t.Context(), runTurn(func(context.Context, agent.Turn) (string, error) {
 			return "", r.sessions.Close()
 		}), func(ctx context.Context, d *dispatcher.EventDispatcher) error {
@@ -547,7 +556,7 @@ func TestListenFatalFailures(t *testing.T) {
 	})
 	for _, connectionErr := range []error{nil, errors.New("private-secret signed-url")} {
 		t.Run(fmt.Sprint(connectionErr == nil), func(t *testing.T) {
-			r := receiver(t, t.TempDir(), noLookup)
+			r := receiver(t, t.TempDir())
 			err := r.listen(t.Context(), runTurn(func(context.Context, agent.Turn) (string, error) {
 				t.Error("unexpected turn")
 				return "", nil
@@ -562,7 +571,7 @@ func TestListenFatalFailures(t *testing.T) {
 func TestStartupRequestTimeouts(t *testing.T) {
 	for _, stage := range []string{"identity token headers", "identity bot body", "bootstrap headers", "bootstrap body"} {
 		t.Run(stage, func(t *testing.T) {
-			r := receiver(t, t.TempDir(), noLookup)
+			r := receiver(t, t.TempDir())
 			var client *larkws.Client
 			if strings.HasPrefix(stage, "bootstrap") {
 				client = r.webSocket(dispatcher.NewEventDispatcher("", ""))
@@ -613,7 +622,7 @@ func TestStartupRequestTimeouts(t *testing.T) {
 }
 
 func TestListenSDKWebSocketAcknowledgesBeforeTurnFinishes(t *testing.T) {
-	r := receiver(t, t.TempDir(), noLookup)
+	r := receiver(t, t.TempDir())
 	// Allow one SDK bootstrap budget for this local protocol exchange.
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()

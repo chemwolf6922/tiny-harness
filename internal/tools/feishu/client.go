@@ -111,7 +111,7 @@ func (e *HTTPError) Error() string {
 
 func (c *Client) accessToken(ctx context.Context) (*tenantToken, error) {
 	// Concurrent misses must share one token identity for rejection to
-	// invalidate it. A short-lived chat lookup can cancel while waiting.
+	// invalidate it. A caller can cancel while waiting.
 	select {
 	case c.refresh <- struct{}{}:
 		defer func() { <-c.refresh }()
@@ -162,24 +162,6 @@ func (c *Client) rejected(token *tenantToken, err error) error {
 		c.token.CompareAndSwap(token, nil)
 	}
 	return err
-}
-
-func (c *Client) memberCounts(ctx context.Context, chatID string) (string, string, error) {
-	token, err := c.accessToken(ctx)
-	if err != nil {
-		return "", "", err
-	}
-	resp, err := c.sdk.Im.Chat.Get(ctx, larkim.NewGetChatReqBuilder().ChatId(chatID).Build(), token.use)
-	if err != nil {
-		return "", "", c.rejected(token, sdkError(ctx, err))
-	}
-	if !resp.Success() {
-		return "", "", c.rejected(token, &HTTPError{StatusCode: resp.StatusCode, Code: resp.Code})
-	}
-	if resp.Data == nil {
-		return "", "", errors.New("feishu: invalid chat response")
-	}
-	return larkcore.StringValue(resp.Data.UserCount), larkcore.StringValue(resp.Data.BotCount), nil
 }
 
 func (c *Client) resource(ctx context.Context, messageID string, file attachment) ([]byte, error) {

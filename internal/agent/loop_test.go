@@ -893,7 +893,7 @@ func TestChatFIFOAndStop(t *testing.T) {
 		ctx := t.Context()
 		for _, text := range []string{"hold", "second", "last"} {
 			work, err := a.sessions.Enqueue(store.Intake{
-				ChatID: "chat", MessageID: text, ChatType: "p2p", SenderOpenID: "user",
+				ThreadRootID: "chat", MessageID: text, ChatID: "oc_chat", SenderOpenID: "user",
 				MessageType: "text", RawContent: text,
 			})
 			if err != nil || (work != nil) != (text == "hold") {
@@ -912,10 +912,10 @@ func TestChatFIFOAndStop(t *testing.T) {
 		}
 		work, err := a.sessions.Finish("chat", "hold")
 		for work != nil {
-			if err := <-start(ctx, work.ChatID, work.MessageID); err != nil {
+			if err := <-start(ctx, work.ThreadRootID, work.MessageID); err != nil {
 				t.Fatal(err)
 			}
-			work, err = a.sessions.Finish(work.ChatID, work.MessageID)
+			work, err = a.sessions.Finish(work.ThreadRootID, work.MessageID)
 		}
 		if err != nil || a.Stop("chat") || !slices.Equal(starts, []string{"hold", "other", "second", "last"}) {
 			t.Fatalf("wrong queue order: %v, %v", starts, err)

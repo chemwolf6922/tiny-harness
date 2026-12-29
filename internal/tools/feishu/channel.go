@@ -4,13 +4,12 @@
 package feishu
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
-	"strconv"
 	"sync"
-	"time"
 
 	"github.com/chemwolf6922/tiny-harness/internal/protocol"
 	"github.com/chemwolf6922/tiny-harness/internal/store"
@@ -27,14 +26,7 @@ type Receiver struct {
 	upload    Upload
 	logger    *slog.Logger
 	health    func(context.Context) (*protocol.HealthResponse, error)
-	groups    sync.Map // chat ID -> *group
-	active    sync.Map // chat ID -> context.CancelFunc for the current intake
-}
-
-type group struct {
-	mu      sync.Mutex
-	pair    bool
-	expires time.Time
+	active    sync.Map // thread root ID -> context.CancelFunc for the current intake
 }
 
 func NewReceiver(sessions *store.Store, botOpenID string, api *Client, upload Upload, health func(context.Context) (*protocol.HealthResponse, error), logger *slog.Logger) (*Receiver, error) {
@@ -45,7 +37,7 @@ func NewReceiver(sessions *store.Store, botOpenID string, api *Client, upload Up
 }
 
 // Dispatcher is for the SDK's trusted WebSocket connection. start schedules
-// a chat worker after durable intake; it must not run the turn inline.
+// a thread worker after durable intake; it must not run the turn inline.
 // fail stops the listener on persistence failure, not on malformed events.
 func (r *Receiver) Dispatcher(start func(store.Intake), fail func(error)) *dispatcher.EventDispatcher {
 	return r.dispatcher(start, nil, fail)
@@ -69,13 +61,12 @@ func (r *Receiver) dispatcher(start func(store.Intake), status func(string), fai
 var errPersistIntake = errors.New("feishu: cannot persist intake")
 
 func (r *Receiver) receive(ctx context.Context, e *larkim.P2MessageReceiveV1, status func(string)) (*store.Intake, error) {
-	received := time.Now()
 	if e.EventV2Base == nil || e.Schema != "2.0" || e.EventV2Base.Header == nil ||
 		e.Event == nil || e.Event.Sender == nil || e.Event.Message == nil {
 		return nil, errors.New("feishu: invalid receive event")
 	}
 	sender, m := e.Event.Sender, e.Event.Message
-	if larkcore.StringValue(sender.SenderType) == "bot" {
+	if larkcore.StringValue(m.ChatType) == "group" || larkcore.StringValue(sender.SenderType) == "bot" {
 		return nil, nil
 	}
 	if larkcore.StringValue(sender.SenderType) != "user" || sender.SenderId == nil ||
@@ -84,34 +75,30 @@ func (r *Receiver) receive(ctx context.Context, e *larkim.P2MessageReceiveV1, st
 	}
 	msg := store.Intake{
 		ChatID: larkcore.StringValue(m.ChatId), MessageID: larkcore.StringValue(m.MessageId),
-		ChatType: larkcore.StringValue(m.ChatType), SenderOpenID: larkcore.StringValue(sender.SenderId.OpenId),
-		MessageType: larkcore.StringValue(m.MessageType), RawContent: larkcore.StringValue(m.Content),
-		ParentID: larkcore.StringValue(m.ParentId), RootID: larkcore.StringValue(m.RootId),
+		SenderOpenID: larkcore.StringValue(sender.SenderId.OpenId),
+		MessageType:  larkcore.StringValue(m.MessageType), RawContent: larkcore.StringValue(m.Content),
 	}
-	if msg.MessageID == "" || msg.MessageType == "" || msg.RawContent == "" ||
-		(msg.ChatType != "p2p" && msg.ChatType != "group") {
+	root, parent := larkcore.StringValue(m.RootId), larkcore.StringValue(m.ParentId)
+	if larkcore.StringValue(m.ThreadId) == "" {
+		msg.ThreadRootID = msg.MessageID
+		msg.QuoteID = cmp.Or(parent, root)
+	} else {
+		msg.ThreadRootID = cmp.Or(root, parent, msg.MessageID)
+		if parent != msg.ThreadRootID {
+			msg.QuoteID = parent
+		}
+	}
+	if larkcore.StringValue(m.ChatType) != "p2p" || msg.MessageType == "" || msg.RawContent == "" ||
+		protocol.ValidateChatID(msg.MessageID) != nil || protocol.ValidateChatID(msg.ThreadRootID) != nil {
 		return nil, errors.New("feishu: invalid message")
 	}
-	mentioned := false
 	for _, mention := range m.Mentions {
 		if mention == nil || mention.Id == nil {
 			return nil, errors.New("feishu: invalid mention")
 		}
-		id := larkcore.StringValue(mention.Id.OpenId)
-		mentioned = mentioned || id == r.botOpenID
 		msg.Mentions = append(msg.Mentions, store.Mention{
-			Key: larkcore.StringValue(mention.Key), OpenID: id, Name: larkcore.StringValue(mention.Name),
+			Key: larkcore.StringValue(mention.Key), OpenID: larkcore.StringValue(mention.Id.OpenId), Name: larkcore.StringValue(mention.Name),
 		})
-	}
-	if msg.ChatType == "group" {
-		// Keep a later mention from overtaking a message waiting on Get Chat.
-		value, _ := r.groups.LoadOrStore(msg.ChatID, new(group))
-		g := value.(*group)
-		g.mu.Lock()
-		defer g.mu.Unlock()
-		if !mentioned && !r.isPair(ctx, msg.ChatID, g, received) {
-			return nil, ctx.Err()
-		}
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -123,18 +110,18 @@ func (r *Receiver) receive(ctx context.Context, e *larkim.P2MessageReceiveV1, st
 		}
 		switch body.text {
 		case "/stop":
-			stop := r.stopTarget(msg.ChatID)
+			stop := r.stopTarget(msg.ThreadRootID)
 			return nil, r.commandOnce(msg, func() {
 				if stop != nil {
 					stop()
 				}
-				r.logger.InfoContext(ctx, "feishu: stop command", "chat_id", msg.ChatID, "stopped", stop != nil)
+				r.logger.InfoContext(ctx, "feishu: stop command", "thread_root_id", msg.ThreadRootID, "stopped", stop != nil)
 			})
 		case "/status":
 			if status == nil {
 				return nil, errors.New("feishu: status handler unavailable")
 			}
-			return nil, r.commandOnce(msg, func() { status(msg.ChatID) })
+			return nil, r.commandOnce(msg, func() { status(msg.ThreadRootID) })
 		}
 	}
 	work, err := r.sessions.Enqueue(msg)
@@ -145,7 +132,7 @@ func (r *Receiver) receive(ctx context.Context, e *larkim.P2MessageReceiveV1, st
 }
 
 func (r *Receiver) commandOnce(msg store.Intake, run func()) error {
-	fresh, err := r.sessions.MarkCommand(msg.ChatID, msg.MessageID)
+	fresh, err := r.sessions.MarkCommand(msg.ThreadRootID, msg.MessageID)
 	if err != nil {
 		return fmt.Errorf("%w: %w", errPersistIntake, err)
 	}
@@ -157,35 +144,9 @@ func (r *Receiver) commandOnce(msg store.Intake, run func()) error {
 
 // Capture before syncing the command: a worker handoff during persistence must
 // not redirect this command to a later intake.
-func (r *Receiver) stopTarget(chatID string) context.CancelFunc {
-	if cancel, ok := r.active.Load(chatID); ok {
+func (r *Receiver) stopTarget(rootID string) context.CancelFunc {
+	if cancel, ok := r.active.Load(rootID); ok {
 		return cancel.(context.CancelFunc)
 	}
 	return nil
-}
-
-func (r *Receiver) isPair(ctx context.Context, chatID string, g *group, received time.Time) bool {
-	if received.Before(g.expires) {
-		return g.pair
-	}
-	// Feishu expects an ACK within three seconds. Leave the last second
-	// for syncing the journal and sending the acknowledgement.
-	lookup, cancel := context.WithDeadline(ctx, received.Add(2*time.Second))
-	defer cancel()
-	users, bots, err := r.api.memberCounts(lookup, chatID)
-	u, userErr := strconv.ParseUint(users, 10, 64)
-	b, botErr := strconv.ParseUint(bots, 10, 64)
-	if err != nil || lookup.Err() != nil || userErr != nil || botErr != nil {
-		// Share a failed lookup with callers already waiting for it, but
-		// allow the next new arrival to retry.
-		g.pair = false
-		g.expires = time.Now()
-		r.logger.WarnContext(ctx, "feishu: cannot verify group size; requiring a bot mention")
-		return false
-	}
-	g.pair = u == 1 && b == 1
-	// Reuse a lookup across a burst of files, but recheck membership after
-	// five minutes so a formerly two-member group cannot stay on auto-reply.
-	g.expires = time.Now().Add(5 * time.Minute)
-	return g.pair
 }

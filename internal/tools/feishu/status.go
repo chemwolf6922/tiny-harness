@@ -8,8 +8,8 @@ import (
 	"time"
 )
 
-func (r *Receiver) sendStatus(ctx context.Context, chatID string, runner Runner) error {
-	text, err := runner.Status(ctx, chatID)
+func (r *Receiver) sendStatus(ctx context.Context, rootID string, runner Runner) error {
+	text, err := runner.Status(ctx, rootID)
 	if err != nil {
 		return err
 	}
@@ -26,5 +26,5 @@ func (r *Receiver) sendStatus(ctx context.Context, chatID string, runner Runner)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return r.api.sendCommandReply(ctx, chatID, text)
+	return r.api.sendCommandReply(ctx, rootID, text)
 }

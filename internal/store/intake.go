@@ -10,18 +10,17 @@ import (
 	"time"
 )
 
-// Intake is the part of a Feishu receive event needed to process it after
-// restart. MessageID, not the delivery's event ID, is also the agent turn ID.
+// Intake keeps the opening message ID as the session key across restarts.
+// ChatID identifies the source DM; MessageID identifies this turn and its retries.
 type Intake struct {
-	ChatID       string    `json:"chat_id"`
+	ThreadRootID string    `json:"thread_root_id"`
 	MessageID    string    `json:"message_id"`
-	ChatType     string    `json:"chat_type,omitempty"`
+	ChatID       string    `json:"chat_id,omitempty"`
 	SenderOpenID string    `json:"sender_open_id,omitempty"`
 	MessageType  string    `json:"message_type,omitempty"`
 	RawContent   string    `json:"raw_content,omitempty"`
 	Mentions     []Mention `json:"mentions,omitempty"`
-	ParentID     string    `json:"parent_id,omitempty"`
-	RootID       string    `json:"root_id,omitempty"`
+	QuoteID      string    `json:"quote_id,omitempty"`
 }
 
 type Mention struct {
@@ -42,17 +41,17 @@ type intakeRecord struct {
 	Intake
 }
 
-func (r intakeRecord) valid(chatID string) bool {
-	if r.ChatID != chatID || r.MessageID == "" || r.TurnID != r.MessageID {
+func (r intakeRecord) valid(rootID string) bool {
+	if r.ThreadRootID != rootID || r.MessageID == "" || r.TurnID != r.MessageID {
 		return false
 	}
 	switch r.Status {
 	case "queued":
-		return (r.ChatType == "p2p" || r.ChatType == "group") && r.SenderOpenID != "" &&
+		return r.ChatID != "" && r.SenderOpenID != "" &&
 			r.MessageType != "" && r.RawContent != ""
 	case "done", "command":
-		return r.ChatType == "" && r.SenderOpenID == "" && r.MessageType == "" &&
-			r.RawContent == "" && len(r.Mentions) == 0 && r.ParentID == "" && r.RootID == ""
+		return r.ChatID == "" && r.SenderOpenID == "" && r.MessageType == "" &&
+			r.RawContent == "" && len(r.Mentions) == 0 && r.QuoteID == ""
 	}
 	return false
 }
@@ -116,23 +115,23 @@ func (s *Store) Enqueue(msg Intake) (*Intake, error) {
 	return s.recordIntake("queued", msg)
 }
 
-// Finish syncs completion and returns the next turn for this chat's worker,
+// Finish syncs completion and returns the next turn for this thread's worker,
 // or nil if it should exit. Enqueue and Finish cannot lose a worker wakeup.
-func (s *Store) Finish(chatID, messageID string) (*Intake, error) {
-	return s.recordIntake("done", Intake{ChatID: chatID, MessageID: messageID})
+func (s *Store) Finish(rootID, messageID string) (*Intake, error) {
+	return s.recordIntake("done", Intake{ThreadRootID: rootID, MessageID: messageID})
 }
 
-// MarkCommand syncs command deduplication without changing the chat FIFO.
+// MarkCommand syncs command deduplication without changing the thread FIFO.
 // Commands are one-shot control signals, not work to replay after restart.
-func (s *Store) MarkCommand(chatID, messageID string) (bool, error) {
-	msg, err := s.recordIntake("command", Intake{ChatID: chatID, MessageID: messageID})
+func (s *Store) MarkCommand(rootID, messageID string) (bool, error) {
+	msg, err := s.recordIntake("command", Intake{ThreadRootID: rootID, MessageID: messageID})
 	return msg != nil, err
 }
 
 func (s *Store) recordIntake(status string, msg Intake) (*Intake, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	j, err := s.journal(msg.ChatID)
+	j, err := s.journal(msg.ThreadRootID)
 	if err != nil {
 		return nil, err
 	}
@@ -142,7 +141,7 @@ func (s *Store) recordIntake(status string, msg Intake) (*Intake, error) {
 		return nil, j.err
 	}
 	rec := intakeRecord{recordHeader: j.header("turn_intake"), TurnID: msg.MessageID, Status: status, Intake: msg}
-	if !rec.valid(msg.ChatID) {
+	if !rec.valid(msg.ThreadRootID) {
 		return nil, errors.New("invalid intake")
 	}
 	q := &j.inbox
@@ -152,7 +151,7 @@ func (s *Store) recordIntake(status string, msg Intake) (*Intake, error) {
 		}
 		return nil, err
 	}
-	if err := j.write(s.dir, msg.ChatID, rec); err != nil {
+	if err := j.write(s.dir, msg.ThreadRootID, rec); err != nil {
 		return nil, err
 	}
 	q.commit(rec)
@@ -166,7 +165,7 @@ func (s *Store) recordIntake(status string, msg Intake) (*Intake, error) {
 	return &next, nil
 }
 
-// ReadyIntakes returns one worker start per nonempty chat at startup. Call
+// ReadyIntakes returns one worker start per nonempty thread at startup. Call
 // before accepting live events; Finish advances each worker through its FIFO.
 func (s *Store) ReadyIntakes() ([]Intake, error) {
 	s.mu.RLock()
