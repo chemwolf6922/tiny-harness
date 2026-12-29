@@ -3,6 +3,7 @@ package protocol
 import (
 	"encoding/json"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -11,12 +12,11 @@ func TestValidateIDs(t *testing.T) {
 		"A",
 		"oc_abc123",
 		"chat-01",
-		strings.Repeat("a", 64),
+		strings.Repeat("a", 65),
 		"0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ-abcdefghijklmnopqrstuvwxyz",
 	}
 	invalid := []string{
 		"",
-		strings.Repeat("a", 65),
 		".",
 		"..",
 		"../escape",
@@ -52,6 +52,20 @@ func TestValidateIDs(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestIDFilenameBoundaries(t *testing.T) {
+	chat := strings.Repeat("a", syscall.NAME_MAX-len(".jsonl"))
+	call := strings.Repeat("b", syscall.NAME_MAX-len("tool_")-len(".txt"))
+	if ValidateChatID(chat) != nil || ValidateChatID(chat+"a") == nil {
+		t.Error("chat ID must leave space for the journal suffix")
+	}
+	if ValidateCallID(call) != nil || ValidateCallID(call+"b") == nil {
+		t.Error("call ID must fit the spool filename")
+	}
+	if err := ValidateSessionID(strings.Repeat("s", syscall.NAME_MAX+1)); err != nil {
+		t.Errorf("session IDs are not filenames: %v", err)
 	}
 }
 

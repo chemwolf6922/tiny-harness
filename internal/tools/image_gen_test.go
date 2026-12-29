@@ -30,7 +30,8 @@ func TestImageEdit(t *testing.T) {
 	if err := png.Encode(&pngData, image.NewGray(image.Rect(0, 0, 4, 3))); err != nil {
 		t.Fatal(err)
 	}
-	refs := map[string][]byte{"private-first.png": photo(t, 2), "private-second": pngData.Bytes()}
+	paths := []string{"private-first.png", "private-second", "private-third"}
+	refs := map[string][]byte{paths[0]: photo(t, 2), paths[1]: pngData.Bytes(), paths[2]: []byte("RIFF\x10\x00\x00\x00WEBPVP8 ")}
 	var saved string
 	r := registry(t, t.TempDir(), stubSandbox{
 		download: func(_ context.Context, chat, path string, dst io.Writer) (int64, error) {
@@ -68,11 +69,11 @@ func TestImageEdit(t *testing.T) {
 			}
 		}
 		parts := req.MultipartForm.File["image[]"]
-		if len(parts) != 2 {
+		if len(parts) != len(paths) {
 			t.Errorf("received %d reference images", len(parts))
 			return nil, errors.New("missing images")
 		}
-		for i, key := range []string{"private-first.png", "private-second"} {
+		for i, key := range paths {
 			file, err := parts[i].Open()
 			if err != nil {
 				t.Error(err)
@@ -89,7 +90,7 @@ func TestImageEdit(t *testing.T) {
 	})
 	reply, err := r.Run(t.Context(), "private-chat", step(store.ToolCall{
 		CallID: "opaque", Name: generateImage,
-		Arguments: `{"prompt":"combine","reference_images":["private-first.png","private-second"],"quality":"medium","size":"1536x1024","background":"transparent"}`,
+		Arguments: `{"prompt":"combine","reference_images":["private-first.png","private-second","private-third"],"quality":"medium","size":"1536x1024","background":"transparent"}`,
 	}))
 	var result struct {
 		Path  string `json:"path"`
@@ -129,7 +130,7 @@ func TestImageGenerationDisabledAndInvalidInput(t *testing.T) {
 	for _, args := range []string{
 		`{"prompt":" "}`, `{"prompt":"draw","api_key":"private"}`, `{"prompt":"draw","endpoint":"private"}`,
 		`{"prompt":"draw","output_path":"test.txt"}`, `{"prompt":"draw","reference_images":null}`,
-		`{"prompt":"draw","reference_images":["unavailable"]}`, `{"prompt":"draw","reference_images":["fake.png"]}`,
+		`{"prompt":"draw","reference_images":["unavailable"]}`, `{"prompt":"draw","reference_images":[""]}`,
 	} {
 		call.Arguments = args
 		reply, err := r.Run(t.Context(), "chat", step(call))
@@ -137,6 +138,17 @@ func TestImageGenerationDisabledAndInvalidInput(t *testing.T) {
 			t.Fatal(err)
 		}
 		checkFailure(t, reply.ToolResults[0])
+	}
+	calls := 0
+	r.transport = searchTransport(func(req *http.Request) (*http.Response, error) {
+		defer req.Body.Close()
+		calls++
+		return &http.Response{StatusCode: http.StatusBadRequest, Body: http.NoBody}, nil
+	})
+	call.Arguments = `{"prompt":"draw","reference_images":["fake.png"]}`
+	reply, err = r.Run(t.Context(), "chat", step(call))
+	if err != nil || calls != 1 || !strings.Contains(reply.ToolResults[0].Output, "HTTP 400") {
+		t.Fatalf("provider format rejection: calls=%d, reply=%+v, err=%v", calls, reply, err)
 	}
 }
 

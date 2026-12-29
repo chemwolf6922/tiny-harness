@@ -3,7 +3,6 @@
 package feishu
 
 import (
-	"cmp"
 	"context"
 	"encoding/json/v2"
 	"errors"
@@ -11,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -20,8 +20,13 @@ import (
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 )
 
-// Match the SDK's ten-second request budget, including token and body reads.
-const sdkRequestTimeout = 10 * time.Second
+const (
+	// Keep startup, reactions and command replies on the SDK's bootstrap budget.
+	sdkRequestTimeout = 10 * time.Second
+	// Allow slower Feishu connections up to 30s for messages and attachment
+	// authentication. The transfer itself still uses the caller's context.
+	messageRequestTimeout = 30 * time.Second
+)
 
 type Client struct {
 	sdk         *lark.Client
@@ -30,6 +35,7 @@ type Client struct {
 	credentials larkcore.SelfBuiltTenantAccessTokenReq
 	token       atomic.Pointer[tenantToken]
 	refresh     chan struct{}
+	replySlots  sync.Map
 }
 
 type tenantToken struct {
@@ -61,7 +67,7 @@ func NewClient(cfg config.Feishu, logger *slog.Logger) (*Client, error) {
 	c.sdk = lark.NewClient(cfg.AppID, string(cfg.AppSecret),
 		lark.WithOpenBaseUrl(baseURL),
 		lark.WithEnableTokenCache(false),
-		lark.WithHttpClient(sdkHTTP{c}),
+		lark.WithHttpClient(&http.Client{Transport: sdkHTTP{c}}),
 		lark.WithLogLevel(larkcore.LogLevelWarn),
 		lark.WithLogger(sdkLogger{logger}),
 	)
@@ -111,7 +117,7 @@ func (e *HTTPError) Error() string {
 
 func (c *Client) accessToken(ctx context.Context) (*tenantToken, error) {
 	// Concurrent misses must share one token identity for rejection to
-	// invalidate it. A short-lived chat lookup can cancel while waiting.
+	// invalidate it. A caller can cancel while waiting.
 	select {
 	case c.refresh <- struct{}{}:
 		defer func() { <-c.refresh }()
@@ -164,26 +170,14 @@ func (c *Client) rejected(token *tenantToken, err error) error {
 	return err
 }
 
-func (c *Client) memberCounts(ctx context.Context, chatID string) (string, string, error) {
-	token, err := c.accessToken(ctx)
-	if err != nil {
-		return "", "", err
-	}
-	resp, err := c.sdk.Im.Chat.Get(ctx, larkim.NewGetChatReqBuilder().ChatId(chatID).Build(), token.use)
-	if err != nil {
-		return "", "", c.rejected(token, sdkError(ctx, err))
-	}
-	if !resp.Success() {
-		return "", "", c.rejected(token, &HTTPError{StatusCode: resp.StatusCode, Code: resp.Code})
-	}
-	if resp.Data == nil {
-		return "", "", errors.New("feishu: invalid chat response")
-	}
-	return larkcore.StringValue(resp.Data.UserCount), larkcore.StringValue(resp.Data.BotCount), nil
+func (c *Client) transferToken(ctx context.Context) (*tenantToken, error) {
+	ctx, cancel := context.WithTimeout(ctx, messageRequestTimeout)
+	defer cancel()
+	return c.accessToken(ctx)
 }
 
 func (c *Client) resource(ctx context.Context, messageID string, file attachment) ([]byte, error) {
-	token, err := c.accessToken(ctx)
+	token, err := c.transferToken(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -201,6 +195,8 @@ func (c *Client) resource(ctx context.Context, messageID string, file attachment
 }
 
 func (c *Client) messages(ctx context.Context, id string) ([]*larkim.Message, error) {
+	ctx, cancel := context.WithTimeout(ctx, messageRequestTimeout)
+	defer cancel()
 	token, err := c.accessToken(ctx)
 	if err != nil {
 		return nil, err
@@ -221,18 +217,14 @@ func (c *Client) messages(ctx context.Context, id string) ([]*larkim.Message, er
 type sdkHTTP struct{ client *Client }
 
 func (h sdkHTTP) RoundTrip(req *http.Request) (*http.Response, error) {
-	return h.Do(req)
-}
-
-func (h sdkHTTP) Do(req *http.Request) (*http.Response, error) {
-	// RoundTrip rejects redirects. Sanitizing transport errors here also
-	// prevents the SDK from recognizing dial errors and retrying a send.
+	// Only expose dial errors to the SDK's built-in retry on reads. Reject
+	// redirects here, before http.Client can follow them with credentials.
 	resp, err := h.client.transport.RoundTrip(req)
-	if err != nil {
-		return nil, cmp.Or(req.Context().Err(), errors.New("feishu: transport failure"))
+	if err != nil && req.Method != http.MethodGet {
+		return nil, errors.New("feishu: transport failure")
 	}
-	if resp.StatusCode == http.StatusOK {
-		return resp, nil
+	if err != nil || resp.StatusCode == http.StatusOK {
+		return resp, err
 	}
 	defer resp.Body.Close()
 	status := &HTTPError{StatusCode: resp.StatusCode}

@@ -14,7 +14,6 @@ import (
 	"net/http"
 	"net/url"
 	"sync"
-	"time"
 
 	"github.com/chemwolf6922/tiny-harness/internal/protocol"
 )
@@ -42,14 +41,12 @@ type Client struct {
 // New returns a reusable, direct client for Container B. RoundTrip sends a
 // single request without following redirects. Callers set operation deadlines.
 func New() *Client {
-	dialer := &net.Dialer{Timeout: 10 * time.Second}
+	dialer := &net.Dialer{Timeout: protocol.SandboxHealthTimeout}
 	return &Client{
 		baseURL: protocol.DefaultSandboxURL,
 		transport: &http.Transport{
-			DialContext:            dialer.DialContext,
-			IdleConnTimeout:        90 * time.Second,
-			MaxResponseHeaderBytes: 64 << 10,
-			DisableCompression:     true,
+			DialContext:        dialer.DialContext,
+			DisableCompression: true,
 		},
 	}
 }
@@ -63,30 +60,18 @@ func (client *Client) Health(ctx context.Context) (*protocol.HealthResponse, err
 }
 
 func (client *Client) Exec(ctx context.Context, req protocol.ExecRequest) (*protocol.ExecResponse, error) {
-	if err := protocol.ValidateCallID(req.CallID); err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
-	}
-	return client.postExec(ctx, "/v1/exec", req.ChatID, req)
+	return client.postExec(ctx, "/v1/exec", req)
 }
 
 func (client *Client) ExecInput(ctx context.Context, req protocol.ExecInputRequest) (*protocol.ExecResponse, error) {
-	if err := protocol.ValidateSessionID(req.SessionID); err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
-	}
-	return client.postExec(ctx, "/v1/exec/input", req.ChatID, req)
+	return client.postExec(ctx, "/v1/exec/input", req)
 }
 
 func (client *Client) ExecKill(ctx context.Context, req protocol.ExecKillRequest) (*protocol.ExecResponse, error) {
-	if err := protocol.ValidateSessionID(req.SessionID); err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
-	}
-	return client.postExec(ctx, "/v1/exec/kill", req.ChatID, req)
+	return client.postExec(ctx, "/v1/exec/kill", req)
 }
 
-func (client *Client) postExec(ctx context.Context, path, chatID string, payload any) (*protocol.ExecResponse, error) {
-	if err := protocol.ValidateChatID(chatID); err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
-	}
+func (client *Client) postExec(ctx context.Context, path string, payload any) (*protocol.ExecResponse, error) {
 	data, err := json.Marshal(payload)
 	if err != nil {
 		return nil, ErrInvalidRequest
@@ -124,12 +109,6 @@ func validExecResponse(request any, resp *protocol.ExecResponse) bool {
 }
 
 func (client *Client) fileRequest(ctx context.Context, method, chatID, path string, body io.Reader) (*http.Request, error) {
-	if err := protocol.ValidateChatID(chatID); err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
-	}
-	if path == "" {
-		return nil, ErrInvalidRequest
-	}
 	query := url.Values{"chat_id": {chatID}, "path": {path}}
 	req, err := http.NewRequestWithContext(ctx, method, client.baseURL+"/v1/files?"+query.Encode(), body)
 	if err != nil {

@@ -20,6 +20,7 @@ import (
 	"syscall"
 	"testing"
 	"testing/iotest"
+	"time"
 	"unicode/utf8"
 
 	"github.com/chemwolf6922/tiny-harness/internal/agent"
@@ -34,8 +35,8 @@ type roundTrip func(*http.Request) (*http.Response, error)
 
 func TestSnapshotFailureLeavesIntakePending(t *testing.T) {
 	dir := t.TempDir()
-	r := receiver(t, dir, noLookup)
-	_, r.upload = inbox(t)
+	r := receiver(t, dir)
+	_, r.upload = inbox(t, "om_image")
 	var source bytes.Buffer
 	if err := jpeg.Encode(&source, image.NewGray(image.Rect(0, 0, 2, 2)), nil); err != nil {
 		t.Fatal(err)
@@ -56,7 +57,7 @@ func TestSnapshotFailureLeavesIntakePending(t *testing.T) {
 		t.Fatal(err)
 	}
 	first, err := r.sessions.Enqueue(store.Intake{
-		ChatID: "oc_chat", MessageID: "om_image", ChatType: "p2p", SenderOpenID: "user",
+		ThreadRootID: "om_image", MessageID: "om_image", ChatID: "oc_chat", SenderOpenID: "user",
 		MessageType: "image", RawContent: `{"image_key":"img_1"}`,
 	})
 	if err != nil {
@@ -111,22 +112,18 @@ func response(status int, src io.Reader) *http.Response {
 	return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(src)}
 }
 
-func inbox(t *testing.T) (string, Upload) {
+func inbox(t *testing.T, rootID string) (string, Upload) {
 	t.Helper()
 	w, err := sandbox.OpenWorkspace(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { w.Close() })
-	return filepath.Join(w.RootDir(), "chats", "oc_chat", "inbox"), func(ctx context.Context, chatID, dest string, src io.ReadCloser) (*protocol.FileUploadResponse, error) {
+	return filepath.Join(w.RootDir(), "chats", rootID, "inbox"), func(ctx context.Context, chatID, dest string, src io.ReadCloser) (*protocol.FileUploadResponse, error) {
 		defer src.Close()
 		path, n, err := w.WriteFileAtomic(ctx, chatID, dest, src)
 		return &protocol.FileUploadResponse{Path: path, Bytes: n}, err
 	}
-}
-
-func noLookup(context.Context, string) (string, string, error) {
-	return "", "", errors.New("unexpected group lookup")
 }
 
 func noUpload(context.Context, string, string, io.ReadCloser) (*protocol.FileUploadResponse, error) {
@@ -134,7 +131,7 @@ func noUpload(context.Context, string, string, io.ReadCloser) (*protocol.FileUpl
 }
 
 func TestPrepareText(t *testing.T) {
-	r := receiver(t, t.TempDir(), noLookup)
+	r := receiver(t, t.TempDir())
 	for _, test := range []struct{ name, kind, raw, want string }{
 		{"whole mention keys", "text", `{"text":"@_user_1 ask @_user_10 about @_user_11"}`, "ask @Sam about @_user_11"},
 		{"flat post", "post", `{"title":"Question","content":[
@@ -154,11 +151,11 @@ func TestPrepareText(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			msg := store.Intake{
-				ChatID: "oc_chat", MessageID: "om_text", MessageType: test.kind, RawContent: test.raw,
+				ThreadRootID: "om_root", ChatID: "oc_chat", MessageID: "om_text", MessageType: test.kind, RawContent: test.raw,
 				Mentions: []store.Mention{{Key: "@_user_1", OpenID: "ou_bot"}, {Key: "@_user_10", OpenID: "ou_other", Name: "Sam"}},
 			}
 			turn, err := r.Prepare(t.Context(), msg)
-			if err != nil || turn.ChatID != msg.ChatID || turn.ID != msg.MessageID || turn.Text != test.want || len(turn.MediaRefs) != 0 {
+			if err != nil || turn.ChatID != msg.ThreadRootID || turn.ID != msg.MessageID || turn.Text != test.want || len(turn.MediaRefs) != 0 {
 				t.Fatalf("prepared turn: %+v, %v", turn, err)
 			}
 		})
@@ -166,8 +163,8 @@ func TestPrepareText(t *testing.T) {
 }
 
 func TestQuoteResolvesOpenIDWithoutPlaceholder(t *testing.T) {
-	r := receiver(t, t.TempDir(), noLookup)
-	msg := store.Intake{ChatID: "oc_chat", MessageID: "om_reply", MessageType: "text", RawContent: `{"text":"Yes"}`, ParentID: "om_post"}
+	r := receiver(t, t.TempDir())
+	msg := store.Intake{ThreadRootID: "om_reply", ChatID: "oc_chat", MessageID: "om_reply", MessageType: "text", RawContent: `{"text":"Yes"}`, QuoteID: "om_post"}
 	r.api = testClient(t, "feishu", func(string) *http.Response {
 		return response(200, strings.NewReader(`{"code":0,"data":{"items":[{
 			"message_id":"om_post","chat_id":"oc_chat","msg_type":"post",
@@ -181,17 +178,37 @@ func TestQuoteResolvesOpenIDWithoutPlaceholder(t *testing.T) {
 	}
 }
 
+func TestFileWaitsForMediaSlotOnlyAfterAdmission(t *testing.T) {
+	r := receiver(t, t.TempDir())
+	for range 2 {
+		release, err := store.AcquireMediaSlot(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
+	}
+	event := strings.Replace(fileEvent, `"parent_id":"om_parent","root_id":"om_root",`, "", 1)
+	work, err := receive(r, t.Context(), event)
+	if err != nil || work == nil {
+		t.Fatalf("admit file: %+v, %v", work, err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	if _, err := r.Prepare(ctx, *work); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("file did not wait for a free media slot: %v", err)
+	}
+}
+
 func TestPrepareRecoveredFile(t *testing.T) {
 	dir := t.TempDir()
-	r := receiver(t, dir, noLookup)
-	event := strings.Replace(fileEvent, `"group"`, `"p2p"`, 1)
-	if start, err := receive(r, t.Context(), event); err != nil || start == nil {
+	r := receiver(t, dir)
+	if start, err := receive(r, t.Context(), fileEvent); err != nil || start == nil {
 		t.Fatalf("intake: %+v, %v", start, err)
 	}
 	if err := r.sessions.Close(); err != nil {
 		t.Fatal(err)
 	}
-	r = receiver(t, dir, noLookup)
+	r = receiver(t, dir)
 	ready, err := r.sessions.ReadyIntakes()
 	if err != nil || len(ready) != 1 {
 		t.Fatalf("recover: %+v, %v", ready, err)
@@ -213,12 +230,12 @@ func TestPrepareRecoveredFile(t *testing.T) {
 			return nil
 		}
 	})
-	folder, upload := inbox(t)
+	folder, upload := inbox(t, "om_file")
 	r.api, r.upload = api, upload
 	turn, err := r.Prepare(t.Context(), ready[0])
 	want := "[Replying to: send it]\n[User sent a file with no accompanying text]\n" +
 		"[File attached by user: saved at inbox/om_file.1_report.xlsx (16384 bytes, detected: application/octet-stream)]"
-	if err != nil || turn.Text != want || turn.ID != "om_file" || len(turn.MediaRefs) != 0 {
+	if err != nil || turn.Text != want || turn.ChatID != "om_file" || turn.ID != "om_file" || len(turn.MediaRefs) != 0 {
 		t.Fatalf("recovered turn: %+v, %v", turn, err)
 	}
 	saved, err := os.ReadFile(filepath.Join(folder, "om_file.1_report.xlsx"))
@@ -229,9 +246,9 @@ func TestPrepareRecoveredFile(t *testing.T) {
 
 func TestPreparePostImages(t *testing.T) {
 	dir := t.TempDir()
-	r := receiver(t, dir, noLookup)
-	folder, upload := inbox(t)
-	msg := store.Intake{ChatID: "oc_chat", MessageID: "om_post", MessageType: "post", RawContent: `{
+	r := receiver(t, dir)
+	folder, upload := inbox(t, "om_root")
+	msg := store.Intake{ThreadRootID: "om_root", ChatID: "oc_chat", MessageID: "om_post", MessageType: "post", RawContent: `{
 		"en_us":{"content":[[{"tag":"img","image_key":"unused"}]]},
 		"zh_cn":{"title":"Charts","content":[[{"tag":"img","image_key":"img_one"},{"tag":"img","image_key":"img_two"}]]}
 	}`}
@@ -260,7 +277,7 @@ func TestPreparePostImages(t *testing.T) {
 	if err := r.sessions.Close(); err != nil {
 		t.Fatal(err)
 	}
-	r = receiver(t, dir, noLookup)
+	r = receiver(t, dir)
 	for i, name := range []string{"om_post.1_image.png", "om_post.2_image.png"} {
 		saved, err := os.ReadFile(filepath.Join(folder, name))
 		if err != nil || !bytes.Equal(saved, images[i].Bytes()) || !strings.Contains(turn.Text, "inbox/"+name) {
@@ -274,9 +291,9 @@ func TestPreparePostImages(t *testing.T) {
 	}
 }
 
-func TestPrepareForwardAndRootReply(t *testing.T) {
-	r := receiver(t, t.TempDir(), noLookup)
-	msg := store.Intake{ChatID: "oc_chat", MessageID: "om_forward", MessageType: "merge_forward", RootID: "om_root"}
+func TestPrepareForwardAndQuote(t *testing.T) {
+	r := receiver(t, t.TempDir())
+	msg := store.Intake{ThreadRootID: "om_forward", ChatID: "oc_chat", MessageID: "om_forward", MessageType: "merge_forward", QuoteID: "om_root"}
 	r.api = testClient(t, "feishu", func(path string) *http.Response {
 		switch path {
 		case "/open-apis/im/v1/messages/om_root":
@@ -305,8 +322,8 @@ func TestPrepareForwardAndRootReply(t *testing.T) {
 }
 
 func TestForwardRetainsSiblingsAndNotesCardImages(t *testing.T) {
-	r := receiver(t, t.TempDir(), noLookup)
-	msg := store.Intake{ChatID: "oc_chat", MessageID: "om_forward", MessageType: "merge_forward"}
+	r := receiver(t, t.TempDir())
+	msg := store.Intake{ThreadRootID: "om_forward", ChatID: "oc_chat", MessageID: "om_forward", MessageType: "merge_forward"}
 	r.api = testClient(t, "lark", func(string) *http.Response {
 		return response(200, strings.NewReader(`{"code":0,"data":{"items":[
 			{"message_id":"om_forward","chat_id":"oc_chat","msg_type":"merge_forward"},
@@ -324,8 +341,8 @@ func TestForwardRetainsSiblingsAndNotesCardImages(t *testing.T) {
 }
 
 func TestPrepareAttachmentNames(t *testing.T) {
-	r := receiver(t, t.TempDir(), noLookup)
-	folder, upload := inbox(t)
+	r := receiver(t, t.TempDir())
+	folder, upload := inbox(t, "om_root")
 	r.upload = upload
 	r.api = testClient(t, "feishu", func(path string) *http.Response {
 		if !strings.HasSuffix(path, "/resources/file_key?type=file") {
@@ -339,7 +356,7 @@ func TestPrepareAttachmentNames(t *testing.T) {
 		{MessageID: "om_three", MessageType: "file", RawContent: `{"file_key":"file_key","file_name":"` + strings.Repeat("文", 110) + `.txt"}`},
 		{MessageID: "om_four", MessageType: "audio", RawContent: `{"file_key":"file_key"}`},
 	} {
-		msg.ChatID = "oc_chat"
+		msg.ThreadRootID, msg.ChatID = "om_root", "oc_chat"
 		if _, err := r.Prepare(t.Context(), msg); err != nil {
 			t.Fatal(err)
 		}
@@ -358,8 +375,8 @@ func TestPrepareAttachmentNames(t *testing.T) {
 }
 
 func TestAttachmentFailureDoesNotPublish(t *testing.T) {
-	r := receiver(t, t.TempDir(), noLookup)
-	msg := store.Intake{ChatID: "oc_chat", MessageID: "om_file", MessageType: "file", RawContent: `{"file_key":"file_1"}`}
+	r := receiver(t, t.TempDir())
+	msg := store.Intake{ThreadRootID: "om_file", ChatID: "oc_chat", MessageID: "om_file", MessageType: "file", RawContent: `{"file_key":"file_1"}`}
 	for _, test := range []struct {
 		name   string
 		status int
@@ -372,7 +389,7 @@ func TestAttachmentFailureDoesNotPublish(t *testing.T) {
 		{"interrupted stream", 200, io.MultiReader(strings.NewReader(strings.Repeat("x", 4096)), iotest.ErrReader(errors.New("private-error"))), "SDK request failed"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			folder, upload := inbox(t)
+			folder, upload := inbox(t, "om_file")
 			api := testClient(t, "feishu", func(string) *http.Response {
 				resp := response(test.status, test.src)
 				resp.Header = http.Header{"Location": {"https://example.org/private-location"}}
@@ -391,8 +408,8 @@ func TestAttachmentFailureDoesNotPublish(t *testing.T) {
 }
 
 func TestProviderControlsAttachmentSize(t *testing.T) {
-	r := receiver(t, t.TempDir(), noLookup)
-	msg := store.Intake{ChatID: "oc_chat", MessageID: "om_large", MessageType: "file", RawContent: `{"file_key":"file_1"}`}
+	r := receiver(t, t.TempDir())
+	msg := store.Intake{ThreadRootID: "om_large", ChatID: "oc_chat", MessageID: "om_large", MessageType: "file", RawContent: `{"file_key":"file_1"}`}
 	// A successful response one byte over Lark's documented 100 MB limit.
 	const size = (100 << 20) + 1
 	r.api = testClient(t, "feishu", func(string) *http.Response {
@@ -414,8 +431,8 @@ func TestProviderControlsAttachmentSize(t *testing.T) {
 }
 
 func TestPrepareFailureAndCancellation(t *testing.T) {
-	r := receiver(t, t.TempDir(), noLookup)
-	msg := store.Intake{ChatID: "oc_chat", MessageID: "om_file", MessageType: "file"}
+	r := receiver(t, t.TempDir())
+	msg := store.Intake{ThreadRootID: "om_file", ChatID: "oc_chat", MessageID: "om_file", MessageType: "file"}
 	for _, raw := range []string{`{"private-data"`, `{}`, `{"file_key":""}`} {
 		msg.RawContent = raw
 		if _, err := r.Prepare(t.Context(), msg); err == nil || strings.Contains(err.Error(), "private-") {
@@ -442,9 +459,9 @@ func TestPrepareFailureAndCancellation(t *testing.T) {
 }
 
 func TestUnavailablePreviewKeepsOriginal(t *testing.T) {
-	r := receiver(t, t.TempDir(), noLookup)
-	folder, upload := inbox(t)
-	msg := store.Intake{ChatID: "oc_chat", MessageID: "om_image", MessageType: "image", RawContent: `{"image_key":"img_1"}`}
+	r := receiver(t, t.TempDir())
+	folder, upload := inbox(t, "om_image")
+	msg := store.Intake{ThreadRootID: "om_image", ChatID: "oc_chat", MessageID: "om_image", MessageType: "image", RawContent: `{"image_key":"img_1"}`}
 	api := testClient(t, "feishu", func(string) *http.Response {
 		return response(200, strings.NewReader("unsupported data"))
 	})

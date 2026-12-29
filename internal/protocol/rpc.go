@@ -13,8 +13,10 @@
 package protocol
 
 import (
-	"fmt"
+	"errors"
 	"regexp"
+	"syscall"
+	"time"
 )
 
 const (
@@ -23,38 +25,42 @@ const (
 	DefaultSandboxAddr = ":7331"
 	DefaultSandboxURL  = "http://sandbox:7331"
 
+	// Allow Docker DNS and a health response half of one 10s healthcheck
+	// interval, so an unavailable sandbox cannot stall startup or /status.
+	SandboxHealthTimeout = 5 * time.Second
+
+	// A short interactive poll returns control while a command waits for
+	// input. The conventional 80x24 terminal size is overridable at launch.
 	DefaultExecYieldMs = 5000
 	DefaultPTYRows     = 24
 	DefaultPTYCols     = 80
 
-	// Shell output shown to the model and saved in the workspace, respectively.
-	// Neither limits the size of a message or file sent through the RPC API.
-	MaxInlineChars       = 16000
-	MaxSpoolBytes  int64 = 10 << 20 // 10 MiB
+	// Aim for roughly 4k tokens of ordinary English output per poll.
+	MaxInlineChars = 16000
+	// Keep hundreds of previews' worth of raw logs for inspection without
+	// letting a single noisy command fill the workspace. Keep draining past it.
+	MaxSpoolBytes int64 = 10 << 20 // 10 MiB per command, not per poll.
 )
 
-var validIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+var validIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 
-// ValidateChatID verifies chat_id matches ^[A-Za-z0-9_-]{1,64}$.
 func ValidateChatID(chatID string) error {
-	if !validIDPattern.MatchString(chatID) {
-		return fmt.Errorf("invalid chat_id: must match ^[A-Za-z0-9_-]{1,64}$")
+	if len(chatID) > syscall.NAME_MAX-len(".jsonl") || !validIDPattern.MatchString(chatID) {
+		return errors.New("invalid chat_id")
 	}
 	return nil
 }
 
-// ValidateCallID verifies call_id matches ^[A-Za-z0-9_-]{1,64}$.
 func ValidateCallID(callID string) error {
-	if !validIDPattern.MatchString(callID) {
-		return fmt.Errorf("invalid call_id: must match ^[A-Za-z0-9_-]{1,64}$")
+	if len(callID) > syscall.NAME_MAX-len("tool_")-len(".txt") || !validIDPattern.MatchString(callID) {
+		return errors.New("invalid call_id")
 	}
 	return nil
 }
 
-// ValidateSessionID verifies session_id matches ^[A-Za-z0-9_-]{1,64}$.
 func ValidateSessionID(sessionID string) error {
 	if !validIDPattern.MatchString(sessionID) {
-		return fmt.Errorf("invalid session_id: must match ^[A-Za-z0-9_-]{1,64}$")
+		return errors.New("invalid session_id")
 	}
 	return nil
 }

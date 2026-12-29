@@ -5,16 +5,17 @@ package feishu
 import (
 	"context"
 	"fmt"
-	"time"
+
+	"github.com/chemwolf6922/tiny-harness/internal/protocol"
+	"github.com/chemwolf6922/tiny-harness/internal/store"
 )
 
-func (r *Receiver) sendStatus(ctx context.Context, chatID string, runner Runner) error {
-	text, err := runner.Status(ctx, chatID)
+func (r *Receiver) sendStatus(ctx context.Context, msg store.Intake, runner Runner) error {
+	text, err := runner.Status(ctx, msg.ThreadRootID)
 	if err != nil {
 		return err
 	}
-	// Match the startup health probe's five-second budget.
-	probe, cancel := context.WithTimeout(ctx, 5*time.Second)
+	probe, cancel := context.WithTimeout(ctx, protocol.SandboxHealthTimeout)
 	health, err := r.health(probe)
 	cancel()
 	if err != nil || health == nil {
@@ -26,5 +27,5 @@ func (r *Receiver) sendStatus(ctx context.Context, chatID string, runner Runner)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return r.api.sendCommandReply(ctx, chatID, text)
+	return r.api.replyText(context.WithValue(ctx, recipientKey{}, msg.SenderOpenID), msg.ThreadRootID, text, sdkRequestTimeout)
 }

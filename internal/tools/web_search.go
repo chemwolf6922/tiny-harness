@@ -8,6 +8,7 @@ import (
 	"encoding/json/v2"
 	"fmt"
 	"net/http"
+	"time"
 
 	"github.com/chemwolf6922/tiny-harness/internal/llm"
 )
@@ -59,6 +60,10 @@ func (r *Registry) webSearch(ctx context.Context, args searchArguments) result {
 	if err != nil {
 		return failure("web search: cannot encode request")
 	}
+	// RoundTrip has no response deadline. Match Tavily Search's SDK default:
+	// https://docs.tavily.com/sdk/python/reference#tavily-search
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.tavily.com/search", bytes.NewReader(body))
 	if err != nil {
 		return failure("web search: cannot create request")

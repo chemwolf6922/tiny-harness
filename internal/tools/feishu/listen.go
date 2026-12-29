@@ -53,13 +53,13 @@ func (r *Receiver) listen(parent context.Context, runner Runner, connect func(co
 			}
 		})
 	}
-	status := func(chatID string) {
+	status := func(msg store.Intake) {
 		workers.Go(func() {
-			if err := r.sendStatus(ctx, chatID, runner); err != nil {
+			if err := r.sendStatus(ctx, msg, runner); err != nil {
 				if errors.Is(err, store.ErrPersistence) {
 					cancel(err)
 				}
-				r.logger.ErrorContext(ctx, "feishu: status failed", "chat_id", chatID, "error", err)
+				r.logger.ErrorContext(ctx, "feishu: status failed", "thread_root_id", msg.ThreadRootID, "error", err)
 			}
 		})
 	}

@@ -269,7 +269,7 @@ func TestResponsesWire(t *testing.T) {
 		endpoint, path, effort, auth, key string
 	}{
 		{"api.openai.com/v1", "/v1/responses", "", "Bearer private-key", ""},
-		{"example.services.ai.azure.com/openai/v1", "/openai/v1/responses", "high", "", "private-key"},
+		{"example.services.ai.azure.com/openai/v1", "/openai/v1/responses", "minimal", "", "private-key"},
 	} {
 		t.Run(test.endpoint, func(t *testing.T) {
 			cfg := settings()
@@ -297,7 +297,7 @@ func TestResponsesWire(t *testing.T) {
 					fields["previous_response_id"] != nil || fields["prompt_cache_options"] != nil {
 					t.Fatal("incorrect stateless request options")
 				}
-				if test.effort == "" && fields["reasoning"] != nil || test.effort != "" && string(fields["reasoning"]) != `{"effort":"high"}` {
+				if test.effort == "" && fields["reasoning"] != nil || test.effort != "" && string(fields["reasoning"]) != `{"effort":"minimal"}` {
 					t.Fatal("incorrect reasoning option")
 				}
 				var key string

@@ -61,13 +61,13 @@ func TestCompactCommandMatchingAndGroupAdmission(t *testing.T) {
 		wantWork, wantCompact bool
 	}{
 		{text: "/compact", wantWork: true, wantCompact: true},
-		{text: "@_user_1 /compact", group: true, mention: true, wantWork: true, wantCompact: true},
+		{text: "@_user_1 /compact", group: true, mention: true},
 		{text: "/compact", group: true},
 		{text: "/compact now", wantWork: true},
 		{text: "please /compact", wantWork: true},
 	} {
 		t.Run(test.text, func(t *testing.T) {
-			r := receiver(t, t.TempDir(), func(context.Context, string) (string, string, error) { return "2", "1", nil })
+			r := receiver(t, t.TempDir())
 			event := strings.Replace(string(textEvent("command")), "hello", test.text, 1)
 			if test.group {
 				event = strings.Replace(event, `"p2p"`, `"group"`, 1)
@@ -105,9 +105,9 @@ func TestCompactCommandMatchingAndGroupAdmission(t *testing.T) {
 
 func TestCompactCommandFIFORecoveryAndDeduplication(t *testing.T) {
 	dir := t.TempDir()
-	r := receiver(t, dir, noLookup)
+	r := receiver(t, dir)
 	enqueueText(t, r, "chat", "first", `{"text":"one"}`)
-	event := strings.Replace(string(textEvent("compact")), "hello", " /compact ", 1)
+	event := strings.Replace(string(threadEvent("compact", "chat")), "hello", " /compact ", 1)
 	for range 2 {
 		if work, err := receive(r, t.Context(), event); err != nil || work != nil {
 			t.Fatalf("compact bypassed busy FIFO: %+v, %v", work, err)
@@ -117,23 +117,19 @@ func TestCompactCommandFIFORecoveryAndDeduplication(t *testing.T) {
 	if err := r.sessions.Close(); err != nil {
 		t.Fatal(err)
 	}
-	r = receiver(t, dir, noLookup)
+	r = receiver(t, dir)
 	var events []string
 	original := r.api.transport
 	r.api.transport = withTenantToken(func(req *http.Request) (*http.Response, error) {
 		if strings.Contains(req.URL.Path, "/messages/compact/reactions") {
 			t.Fatal("added a reaction to a slash command")
 		}
-		if req.URL.Path != "/open-apis/im/v1/messages" {
+		if req.URL.Path != "/open-apis/im/v1/messages/chat/reply" {
 			return original.RoundTrip(req)
 		}
-		var body struct {
-			ReceiveID string `json:"receive_id"`
-			Content   string `json:"content"`
-		}
-		if err := json.UnmarshalRead(req.Body, &body); err != nil || body.ReceiveID != "chat" ||
-			!strings.Contains(body.Content, "Context compacted.") {
-			t.Fatalf("wrong command response: %+v, %v", body, err)
+		body, err := io.ReadAll(req.Body)
+		if err != nil || cardText(t, body) != "Context compacted." {
+			t.Fatalf("wrong command response: %s, %v", body, err)
 		}
 		deadline, ok := req.Context().Deadline()
 		if !ok || time.Until(deadline) > 10*time.Second {
@@ -174,13 +170,13 @@ func TestCompactCommandFIFORecoveryAndDeduplication(t *testing.T) {
 func TestCompactCommandFailures(t *testing.T) {
 	for _, mode := range []string{"provider", "send", "persistence", "stop"} {
 		t.Run(mode, func(t *testing.T) {
-			r := receiver(t, t.TempDir(), noLookup)
+			r := receiver(t, t.TempDir())
 			first := enqueueText(t, r, "chat", "compact", `{"text":"/compact"}`)
 			enqueueText(t, r, "chat", "last", `{"text":"later"}`)
 			sends, later := 0, 0
 			original := r.api.transport
 			r.api.transport = withTenantToken(func(req *http.Request) (*http.Response, error) {
-				if req.URL.Path != "/open-apis/im/v1/messages" {
+				if req.URL.Path != "/open-apis/im/v1/messages/chat/reply" {
 					return original.RoundTrip(req)
 				}
 				sends++
@@ -238,10 +234,10 @@ func TestCompactCommandFailures(t *testing.T) {
 	}
 }
 
-func enqueueText(t *testing.T, r *Receiver, chat, id, content string) *store.Intake {
+func enqueueText(t *testing.T, r *Receiver, rootID, id, content string) *store.Intake {
 	t.Helper()
 	work, err := r.sessions.Enqueue(store.Intake{
-		ChatID: chat, MessageID: id, ChatType: "p2p", SenderOpenID: "user",
+		ThreadRootID: rootID, MessageID: id, ChatID: "oc_chat", SenderOpenID: "user",
 		MessageType: "text", RawContent: content,
 	})
 	if err != nil {
@@ -251,7 +247,7 @@ func enqueueText(t *testing.T, r *Receiver, chat, id, content string) *store.Int
 }
 
 func TestWorkerFIFOAfterFailures(t *testing.T) {
-	r := receiver(t, t.TempDir(), noLookup)
+	r := receiver(t, t.TempDir())
 	var logs bytes.Buffer
 	r.logger = slog.New(slog.NewJSONHandler(&logs, nil))
 	first := enqueueText(t, r, "chat", "bad-content", `{`)
@@ -292,12 +288,20 @@ func TestWorkerFIFOAfterFailures(t *testing.T) {
 	}
 }
 
-func TestWorkerShutdownAndIndependentChats(t *testing.T) {
+func TestWorkerShutdownAndIndependentThreads(t *testing.T) {
 	dir := t.TempDir()
-	r := receiver(t, dir, noLookup)
-	first := enqueueText(t, r, "chat", "first", `{"text":"one"}`)
-	enqueueText(t, r, "chat", "second", `{"text":"two"}`)
-	other := enqueueText(t, r, "other", "third", `{"text":"three"}`)
+	r := receiver(t, dir)
+	first, err := receive(r, t.Context(), string(textEvent("first")))
+	if err != nil || first == nil {
+		t.Fatalf("start first thread: %+v, %v", first, err)
+	}
+	if next, err := receive(r, t.Context(), string(threadEvent("second", "first"))); err != nil || next != nil {
+		t.Fatalf("follow-up bypassed first thread's queue: %+v, %v", next, err)
+	}
+	other, err := receive(r, t.Context(), string(textEvent("third")))
+	if err != nil || other == nil {
+		t.Fatalf("another topic blocked by first thread: %+v, %v", other, err)
+	}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	started := make(chan struct{})
@@ -311,8 +315,8 @@ func TestWorkerShutdownAndIndependentChats(t *testing.T) {
 	}()
 	<-started
 	if err := r.Work(t.Context(), *other, runTurn(func(_ context.Context, turn agent.Turn) (string, error) {
-		if turn.ChatID != "other" {
-			t.Fatal("mixed chats")
+		if turn.ChatID != "third" {
+			t.Fatal("mixed threads")
 		}
 		return "", nil
 	})); err != nil {
@@ -325,7 +329,7 @@ func TestWorkerShutdownAndIndependentChats(t *testing.T) {
 	if err := r.sessions.Close(); err != nil {
 		t.Fatal(err)
 	}
-	r = receiver(t, dir, noLookup)
+	r = receiver(t, dir)
 	ready, err := r.sessions.ReadyIntakes()
 	if err != nil || len(ready) != 1 || ready[0].MessageID != "first" {
 		t.Fatalf("lost unfinished intake: %+v, %v", ready, err)
@@ -355,9 +359,89 @@ func workerAgent(t *testing.T, receiver *Receiver, transport roundTrip) *agent.A
 	return runner
 }
 
+func TestThreadHistoryAndRepliesAcrossRestart(t *testing.T) {
+	dir := t.TempDir()
+	for _, step := range []struct {
+		event         []byte
+		text, replyTo string
+		users         []string
+	}{
+		{textEvent("om_first"), "first topic", "om_first", []string{"first topic"}},
+		{textEvent("om_other"), "other topic", "om_other", []string{"other topic"}},
+		{threadEvent("om_more", "om_first"), "continue", "om_first", []string{"first topic", "continue"}},
+		{replyEvent("om_quote", "omt_om_first", "om_first", "om_sent_om_first"), "why?", "om_first",
+			[]string{"first topic", "continue", "[Replying to: OK]\nwhy?"}},
+		{replyEvent("om_new", "", "om_first", "om_sent_om_first"), "new topic", "om_new",
+			[]string{"[Replying to: OK]\nnew topic"}},
+		{threadEvent("om_next", "om_new"), "follow up", "om_new",
+			[]string{"[Replying to: OK]\nnew topic", "follow up"}},
+	} {
+		r := receiver(t, dir)
+		event := strings.Replace(string(step.event), "hello", step.text, 1)
+		work, err := receive(r, t.Context(), event)
+		if err != nil || work == nil {
+			t.Fatalf("receive %s: %+v, %v", step.text, work, err)
+		}
+		reactions := r.api.transport
+		sends := 0
+		r.api.transport = withTenantToken(func(req *http.Request) (*http.Response, error) {
+			if strings.Contains(req.URL.Path, "/reactions") {
+				return reactions.RoundTrip(req)
+			}
+			if req.Method == http.MethodGet && req.URL.Path == "/open-apis/im/v1/messages/om_sent_om_first" {
+				return response(200, strings.NewReader(`{"code":0,"data":{"items":[{
+					"message_id":"om_sent_om_first","chat_id":"oc_chat","msg_type":"interactive",
+					"body":{"content":"{\"elements\":[[{\"tag\":\"text\",\"text\":\"OK\"}]]}"}
+				}]}}`)), nil
+			}
+			sends++
+			if req.Method != http.MethodPost || req.URL.RequestURI() != "/open-apis/im/v1/messages/"+step.replyTo+"/reply" {
+				t.Errorf("unexpected request for %s: %s %s", work.MessageID, req.Method, req.URL.RequestURI())
+			}
+			return response(200, strings.NewReader(`{"code":0,"data":{"message_id":"om_sent_`+work.MessageID+`","thread_id":"omt_`+step.replyTo+`"}}`)), nil
+		})
+		calls := 0
+		runner := workerAgent(t, r, func(req *http.Request) (*http.Response, error) {
+			defer req.Body.Close()
+			calls++
+			if calls > 1 {
+				return response(200, strings.NewReader(`{"status":"completed","usage":{"input_tokens":20,"output_tokens":1},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}]}`)), nil
+			}
+			var request struct {
+				Input []struct {
+					Role    string `json:"role"`
+					Content []struct {
+						Text string `json:"text"`
+					} `json:"content"`
+				} `json:"input"`
+			}
+			if err := json.UnmarshalRead(req.Body, &request); err != nil {
+				t.Fatal(err)
+			}
+			var users []string
+			for _, item := range request.Input {
+				if item.Role == "user" {
+					users = append(users, item.Content[0].Text)
+				}
+			}
+			if !reflect.DeepEqual(users, step.users) {
+				t.Fatalf("%s history: %q, want %q", work.MessageID, users, step.users)
+			}
+			return response(200, strings.NewReader(`{"status":"completed","usage":{"input_tokens":10,"output_tokens":5},"output":[
+				{"type":"function_call","call_id":"reply_`+work.MessageID+`","name":"send_message","arguments":"{\"text\":\"OK\"}"}]}`)), nil
+		})
+		if err := r.Work(t.Context(), *work, runner); err != nil || calls != 2 || sends != 1 {
+			t.Fatalf("%s: model calls=%d sends=%d err=%v", work.MessageID, calls, sends, err)
+		}
+		if err := r.sessions.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestWorkerUsesFrozenTurnAndReportsFinishFailure(t *testing.T) {
 	dir := t.TempDir()
-	r := receiver(t, dir, noLookup)
+	r := receiver(t, dir)
 	first := enqueueText(t, r, "chat", "first", `{`)
 	if _, err := r.sessions.Append("chat", store.Message{Role: "user", TurnID: "first", Text: "saved input"}); err != nil {
 		t.Fatal(err)
@@ -365,7 +449,7 @@ func TestWorkerUsesFrozenTurnAndReportsFinishFailure(t *testing.T) {
 	if err := r.sessions.Close(); err != nil {
 		t.Fatal(err)
 	}
-	r = receiver(t, dir, noLookup)
+	r = receiver(t, dir)
 	requests := 0
 	runner := workerAgent(t, r, func(req *http.Request) (*http.Response, error) {
 		requests++
@@ -389,7 +473,7 @@ func TestWorkerUsesFrozenTurnAndReportsFinishFailure(t *testing.T) {
 	if requests != 1 || !errors.Is(err, os.ErrClosed) || !strings.Contains(err.Error(), "cannot finish intake") {
 		t.Fatalf("finish failure: %v, model requests: %d", err, requests)
 	}
-	r = receiver(t, dir, noLookup)
+	r = receiver(t, dir)
 	ready, err := r.sessions.ReadyIntakes()
 	if err != nil || len(ready) != 1 {
 		t.Fatalf("finish failure discarded intake: %+v, %v", ready, err)
@@ -397,7 +481,7 @@ func TestWorkerUsesFrozenTurnAndReportsFinishFailure(t *testing.T) {
 }
 
 func TestWorkerLeavesFailedSaveUnfinished(t *testing.T) {
-	r := receiver(t, t.TempDir(), noLookup)
+	r := receiver(t, t.TempDir())
 	first := enqueueText(t, r, "chat", "first", `{"text":"hello"}`)
 	enqueueText(t, r, "chat", "second", `{"text":"later"}`)
 	saveErr := errors.New("journal open failed")
@@ -417,7 +501,7 @@ func TestWorkerLeavesFailedSaveUnfinished(t *testing.T) {
 
 func TestWorkerReplayFailureIsPersistenceError(t *testing.T) {
 	dir := t.TempDir()
-	r := receiver(t, dir, noLookup)
+	r := receiver(t, dir)
 	first := enqueueText(t, r, "chat", "first", `{"text":"hello"}`)
 	path := filepath.Join(dir, "sessions", "chat.jsonl")
 	if err := os.Rename(path, path+".saved"); err != nil {
@@ -443,7 +527,7 @@ func TestWorkerReplayFailureIsPersistenceError(t *testing.T) {
 func TestWorkerActivityLifecycle(t *testing.T) {
 	for _, outcome := range []string{"success", "failure", "preparation", "stop", "shutdown", "persistence"} {
 		t.Run(outcome, func(t *testing.T) {
-			r := receiver(t, t.TempDir(), noLookup)
+			r := receiver(t, t.TempDir())
 			content := `{"text":"hello"}`
 			if outcome == "preparation" {
 				content = `{`
@@ -528,7 +612,7 @@ func TestWorkerActivityLifecycle(t *testing.T) {
 func TestWorkerActivityFailuresAreNonfatal(t *testing.T) {
 	for _, stage := range []string{"add", "missing ID", "remove"} {
 		t.Run(stage, func(t *testing.T) {
-			r := receiver(t, t.TempDir(), noLookup)
+			r := receiver(t, t.TempDir())
 			var logs bytes.Buffer
 			r.logger = slog.New(slog.NewJSONHandler(&logs, nil))
 			first := enqueueText(t, r, "chat", "first", `{"text":"hello"}`)
@@ -565,7 +649,7 @@ func TestWorkerActivityFailuresAreNonfatal(t *testing.T) {
 
 func TestWorkerActivityCleanupTimeout(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		r := receiver(t, t.TempDir(), noLookup)
+		r := receiver(t, t.TempDir())
 		first := enqueueText(t, r, "chat", "first", `{"text":"hello"}`)
 		started := time.Now()
 		calls := 0

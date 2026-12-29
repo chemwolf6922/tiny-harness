@@ -27,13 +27,11 @@ import (
 )
 
 const (
-	defaultAgentsMDPath       = "/etc/sandbox/AGENTS.md"
+	defaultAgentsMDPath = "/etc/sandbox/AGENTS.md"
+	// Leave one second for process startup and reporting before Docker's 3s cutoff.
 	defaultHealthcheckTimeout = 2 * time.Second
-	defaultReadHeaderTimeout  = 10 * time.Second
-	defaultReadTimeout        = 5 * time.Minute
-	defaultIdleTimeout        = 60 * time.Second
-	defaultShutdownTimeout    = 5 * time.Second
-	defaultMaxHeaderBytes     = 64 << 10
+	// Leave half of Docker's default 10s stop grace for process-group cleanup.
+	defaultShutdownTimeout = 5 * time.Second
 )
 
 type daemonConfig struct {
@@ -129,10 +127,8 @@ func runDaemon(ctx context.Context, cfg daemonConfig, ln net.Listener, logger *s
 	// deadlines are enforced right before writing via http.ResponseController.
 	httpSrv := &http.Server{
 		Handler:           rpcSrv,
-		ReadHeaderTimeout: defaultReadHeaderTimeout,
-		ReadTimeout:       defaultReadTimeout,
-		IdleTimeout:       defaultIdleTimeout,
-		MaxHeaderBytes:    defaultMaxHeaderBytes,
+		ReadHeaderTimeout: sandbox.ControlTimeout,
+		ReadTimeout:       sandbox.TransferTimeout,
 		BaseContext:       func(net.Listener) context.Context { return serverCtx },
 		ConnState: func(_ net.Conn, state http.ConnState) {
 			switch state {
@@ -225,12 +221,7 @@ func runHealthcheck(ctx context.Context, args []string, stderr io.Writer) error 
 		return fmt.Errorf("build healthcheck request: %w", err)
 	}
 
-	client := &http.Client{
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return errors.New("redirects are not allowed")
-		},
-	}
-	resp, err := client.Do(req)
+	resp, err := http.DefaultTransport.RoundTrip(req)
 	if err != nil {
 		return fmt.Errorf("healthcheck request failed: %w", err)
 	}

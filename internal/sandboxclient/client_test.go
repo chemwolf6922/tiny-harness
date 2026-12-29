@@ -78,23 +78,6 @@ func TestJSONResponses(t *testing.T) {
 	}
 }
 
-func TestInvalidIDs(t *testing.T) {
-	client := testClient(t, func(writer http.ResponseWriter, req *http.Request) {
-		t.Error("sent a request with an invalid ID")
-	})
-	ctx := t.Context()
-	_, call := client.Exec(ctx, protocol.ExecRequest{ChatID: "chat", CallID: "!"})
-	_, chat := client.Exec(ctx, protocol.ExecRequest{ChatID: "!", CallID: "call"})
-	_, input := client.ExecInput(ctx, protocol.ExecInputRequest{ChatID: "chat", SessionID: "!"})
-	_, kill := client.ExecKill(ctx, protocol.ExecKillRequest{ChatID: "chat", SessionID: "!"})
-	_, file := client.Download(ctx, "!", "file", io.Discard)
-	for name, err := range map[string]error{"call": call, "chat": chat, "input": input, "kill": kill, "file": file} {
-		if !errors.Is(err, ErrInvalidRequest) {
-			t.Errorf("%s: got %v, want ErrInvalidRequest", name, err)
-		}
-	}
-}
-
 func TestExecInvalidResponse(t *testing.T) {
 	for _, body := range []string{
 		`{}`, `{"running":true}`, `{"running":true,"session_id":"other"}`,

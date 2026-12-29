@@ -23,10 +23,6 @@ type winsize struct {
 // TIOCSWINSZ, and opens /dev/pts/<N> with O_NOCTTY so sandboxd never acquires
 // a controlling terminal.
 func openPTY(rows, cols int) (*os.File, *os.File, error) {
-	if rows <= 0 || rows > maxPTYDimension || cols <= 0 || cols > maxPTYDimension {
-		return nil, nil, fmt.Errorf("%w: invalid PTY size %dx%d", ErrInvalidRequest, rows, cols)
-	}
-
 	master, err := os.OpenFile("/dev/ptmx", os.O_RDWR|syscall.O_NOCTTY, 0)
 	if err != nil {
 		return nil, nil, fmt.Errorf("open /dev/ptmx: %w", err)

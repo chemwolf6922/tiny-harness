@@ -240,9 +240,9 @@ func TestMediaCollisionKeepsOriginal(t *testing.T) {
 func TestImageAdmissionIsCancelable(t *testing.T) {
 	s := openStore(t, t.TempDir())
 	src := pngBytes(t, image.NewGray(image.Rect(0, 0, 8, 8)))
-	imageSlots <- struct{}{}
-	imageSlots <- struct{}{}
-	defer func() { <-imageSlots; <-imageSlots }()
+	mediaSlots <- struct{}{}
+	mediaSlots <- struct{}{}
+	defer func() { <-mediaSlots; <-mediaSlots }()
 	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 	defer cancel()
 	if meta, err := s.FreezeImage(ctx, src); !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrPersistence) || meta.Ref != "" {
