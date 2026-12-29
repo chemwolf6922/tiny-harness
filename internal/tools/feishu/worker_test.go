@@ -362,22 +362,25 @@ func workerAgent(t *testing.T, receiver *Receiver, transport roundTrip) *agent.A
 func TestThreadHistoryAndRepliesAcrossRestart(t *testing.T) {
 	dir := t.TempDir()
 	for _, step := range []struct {
-		id, root, parent, text, replyTo string
-		users                           []string
+		event         []byte
+		text, replyTo string
+		users         []string
 	}{
-		{"om_first", "", "", "first topic", "om_first", []string{"first topic"}},
-		{"om_other", "", "", "other topic", "om_other", []string{"other topic"}},
-		{"om_more", "om_first", "", "continue", "om_first", []string{"first topic", "continue"}},
-		{"om_quote", "om_first", "om_sent_om_first", "why?", "om_first", []string{"first topic", "continue", "[Replying to: OK]\nwhy?"}},
+		{textEvent("om_first"), "first topic", "om_first", []string{"first topic"}},
+		{textEvent("om_other"), "other topic", "om_other", []string{"other topic"}},
+		{threadEvent("om_more", "om_first"), "continue", "om_first", []string{"first topic", "continue"}},
+		{replyEvent("om_quote", "omt_om_first", "om_first", "om_sent_om_first"), "why?", "om_first",
+			[]string{"first topic", "continue", "[Replying to: OK]\nwhy?"}},
+		{replyEvent("om_new", "", "om_first", "om_sent_om_first"), "new topic", "om_new",
+			[]string{"[Replying to: OK]\nnew topic"}},
+		{threadEvent("om_next", "om_new"), "follow up", "om_new",
+			[]string{"[Replying to: OK]\nnew topic", "follow up"}},
 	} {
 		r := receiver(t, dir)
-		event := strings.Replace(string(threadEvent(step.id, step.root)), "hello", step.text, 1)
-		if step.parent != "" {
-			event = strings.Replace(event, `"parent_id":"`+step.root+`"`, `"parent_id":"`+step.parent+`"`, 1)
-		}
+		event := strings.Replace(string(step.event), "hello", step.text, 1)
 		work, err := receive(r, t.Context(), event)
 		if err != nil || work == nil {
-			t.Fatalf("receive %s: %+v, %v", step.id, work, err)
+			t.Fatalf("receive %s: %+v, %v", step.text, work, err)
 		}
 		reactions := r.api.transport
 		sends := 0
@@ -393,9 +396,9 @@ func TestThreadHistoryAndRepliesAcrossRestart(t *testing.T) {
 			}
 			sends++
 			if req.Method != http.MethodPost || req.URL.RequestURI() != "/open-apis/im/v1/messages/"+step.replyTo+"/reply" {
-				t.Errorf("unexpected request for %s: %s %s", step.id, req.Method, req.URL.RequestURI())
+				t.Errorf("unexpected request for %s: %s %s", work.MessageID, req.Method, req.URL.RequestURI())
 			}
-			return response(200, strings.NewReader(`{"code":0,"data":{"message_id":"om_sent_`+step.id+`","thread_id":"omt_`+step.replyTo+`"}}`)), nil
+			return response(200, strings.NewReader(`{"code":0,"data":{"message_id":"om_sent_`+work.MessageID+`","thread_id":"omt_`+step.replyTo+`"}}`)), nil
 		})
 		calls := 0
 		runner := workerAgent(t, r, func(req *http.Request) (*http.Response, error) {
@@ -422,13 +425,13 @@ func TestThreadHistoryAndRepliesAcrossRestart(t *testing.T) {
 				}
 			}
 			if !reflect.DeepEqual(users, step.users) {
-				t.Fatalf("%s history: %q, want %q", step.id, users, step.users)
+				t.Fatalf("%s history: %q, want %q", work.MessageID, users, step.users)
 			}
 			return response(200, strings.NewReader(`{"status":"completed","usage":{"input_tokens":10,"output_tokens":5},"output":[
-				{"type":"function_call","call_id":"reply_`+step.id+`","name":"send_message","arguments":"{\"text\":\"OK\"}"}]}`)), nil
+				{"type":"function_call","call_id":"reply_`+work.MessageID+`","name":"send_message","arguments":"{\"text\":\"OK\"}"}]}`)), nil
 		})
 		if err := r.Work(t.Context(), *work, runner); err != nil || calls != 2 || sends != 1 {
-			t.Fatalf("%s: model calls=%d sends=%d err=%v", step.id, calls, sends, err)
+			t.Fatalf("%s: model calls=%d sends=%d err=%v", work.MessageID, calls, sends, err)
 		}
 		if err := r.sessions.Close(); err != nil {
 			t.Fatal(err)

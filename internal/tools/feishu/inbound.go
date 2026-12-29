@@ -77,8 +77,16 @@ func (r *Receiver) Prepare(ctx context.Context, msg store.Intake) (agent.Turn, e
 			default:
 				turn.MediaRefs = append(turn.MediaRefs, image.Ref)
 			}
-		} else if _, err := load(); err != nil {
-			return agent.Turn{}, err
+		} else {
+			release, err := store.AcquireMediaSlot(ctx)
+			if err != nil {
+				return agent.Turn{}, err
+			}
+			_, err = load()
+			release()
+			if err != nil {
+				return agent.Turn{}, err
+			}
 		}
 		lines = append(lines, line)
 	}

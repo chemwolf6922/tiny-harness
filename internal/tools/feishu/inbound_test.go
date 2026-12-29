@@ -20,6 +20,7 @@ import (
 	"syscall"
 	"testing"
 	"testing/iotest"
+	"time"
 	"unicode/utf8"
 
 	"github.com/chemwolf6922/tiny-harness/internal/agent"
@@ -174,6 +175,27 @@ func TestQuoteResolvesOpenIDWithoutPlaceholder(t *testing.T) {
 	turn, err := r.Prepare(t.Context(), msg)
 	if err != nil || turn.Text != "[Replying to: @Sam]\nYes" {
 		t.Fatalf("quoted post: %+v, %v", turn, err)
+	}
+}
+
+func TestFileWaitsForMediaSlotOnlyAfterAdmission(t *testing.T) {
+	r := receiver(t, t.TempDir())
+	for range 2 {
+		release, err := store.AcquireMediaSlot(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
+	}
+	event := strings.Replace(fileEvent, `"parent_id":"om_parent","root_id":"om_root",`, "", 1)
+	work, err := receive(r, t.Context(), event)
+	if err != nil || work == nil {
+		t.Fatalf("admit file: %+v, %v", work, err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	if _, err := r.Prepare(ctx, *work); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("file did not wait for a free media slot: %v", err)
 	}
 }
 

@@ -46,7 +46,7 @@ func (r *Receiver) Work(ctx context.Context, first store.Intake, runner Runner) 
 }
 
 func (r *Receiver) runIntake(parent context.Context, msg store.Intake, runner Runner) error {
-	ctx, cancel := context.WithCancel(parent)
+	ctx, cancel := context.WithCancel(context.WithValue(parent, recipientKey{}, msg.SenderOpenID))
 	defer cancel()
 	r.active.Store(msg.ThreadRootID, cancel)
 	defer r.active.Delete(msg.ThreadRootID)

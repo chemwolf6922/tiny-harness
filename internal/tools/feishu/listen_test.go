@@ -26,13 +26,20 @@ import (
 )
 
 func textEvent(id string) []byte {
-	return threadEvent(id, "")
+	return replyEvent(id, "", "", "")
 }
 
 func threadEvent(id, rootID string) []byte {
+	return replyEvent(id, "omt_"+rootID, rootID, rootID)
+}
+
+func replyEvent(id, threadID, rootID, parentID string) []byte {
 	var thread string
-	if rootID != "" {
-		thread = fmt.Sprintf(`"thread_id":%q,"root_id":%q,"parent_id":%q,`, "omt_"+rootID, rootID, rootID)
+	if threadID != "" {
+		thread = fmt.Sprintf(`"thread_id":%q,`, threadID)
+	}
+	if rootID != "" || parentID != "" {
+		thread += fmt.Sprintf(`"root_id":%q,"parent_id":%q,`, rootID, parentID)
 	}
 	return []byte(fmt.Sprintf(`{"schema":"2.0","header":{"event_type":"im.message.receive_v1"},
 		"event":{"sender":{"sender_type":"user","sender_id":{"open_id":"user"}},
@@ -65,9 +72,9 @@ func TestStatusAdmissionDeduplicationAndPersistence(t *testing.T) {
 			r := receiver(t, dir)
 			count, work := 0, 0
 			dispatch := func() *dispatcher.EventDispatcher {
-				return r.dispatcher(func(store.Intake) { work++ }, func(rootID string) {
-					if rootID != "status" {
-						t.Fatal(rootID)
+				return r.dispatcher(func(store.Intake) { work++ }, func(msg store.Intake) {
+					if msg.ThreadRootID != "status" || msg.SenderOpenID != "user" {
+						t.Fatalf("wrong status recipient: %+v", msg)
 					}
 					count++
 				}, func(error) { t.Fatal("unexpected persistence failure") })
@@ -107,7 +114,7 @@ func TestStatusAdmissionDeduplicationAndPersistence(t *testing.T) {
 		t.Fatal(err)
 	}
 	var fatal error
-	d := r.dispatcher(func(store.Intake) { t.Fatal("queued status") }, func(string) { t.Fatal("sent before sync") }, func(err error) { fatal = err })
+	d := r.dispatcher(func(store.Intake) { t.Fatal("queued status") }, func(store.Intake) { t.Fatal("sent before sync") }, func(err error) { fatal = err })
 	_, err := d.Do(t.Context(), []byte(strings.Replace(string(textEvent("status")), "hello", "/status", 1)))
 	if !errors.Is(err, errPersistIntake) || !errors.Is(fatal, errPersistIntake) {
 		t.Fatalf("status persistence failure: %v, %v", err, fatal)
@@ -207,12 +214,55 @@ func TestStatusTypedHealthAndOneShotDelivery(t *testing.T) {
 				}
 				return response(403, strings.NewReader(`{"code":999,"msg":"private-upstream-error"}`)), nil
 			})
-			err := r.sendStatus(t.Context(), "chat", reportingRunner{status: func(context.Context, string) (string, error) { return "report", nil }})
+			msg := store.Intake{ThreadRootID: "chat", SenderOpenID: "user"}
+			err := r.sendStatus(t.Context(), msg, reportingRunner{status: func(context.Context, string) (string, error) { return "report", nil }})
 			if (err != nil) != sendFails || (err != nil && strings.Contains(err.Error(), "private-")) || sends != 1 {
 				t.Fatalf("delivery not one-shot/sanitized: %v, sends=%d", err, sends)
 			}
 		}
 	}
+}
+
+func TestReplyLimitSharedByRecipientAcrossThreads(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := receiver(t, t.TempDir())
+		original := r.api.transport
+		var sends int
+		r.api.transport = withTenantToken(func(req *http.Request) (*http.Response, error) {
+			if !strings.HasSuffix(req.URL.Path, "/reply") {
+				return original.RoundTrip(req)
+			}
+			sends++
+			return response(200, strings.NewReader(`{"code":0,"data":{"message_id":"om_sent"}}`)), nil
+		})
+		start := time.Now()
+		for _, root := range []string{"one", "two", "three", "four", "five"} {
+			work := enqueueText(t, r, root, root, `{"text":"hello"}`)
+			err := r.Work(t.Context(), *work, runTurn(func(ctx context.Context, turn agent.Turn) (string, error) {
+				return "", r.api.SendMessage(ctx, turn.ChatID, "OK")
+			}))
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		runner := reportingRunner{status: func(context.Context, string) (string, error) { return "report", nil }}
+		msg := store.Intake{ThreadRootID: "six", SenderOpenID: "user"}
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() { done <- r.sendStatus(ctx, msg, runner) }()
+		synctest.Wait()
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) || sends != 5 {
+			t.Fatalf("sixth reply did not wait for capacity: sends=%d, %v", sends, err)
+		}
+		other := store.Intake{ThreadRootID: "other", SenderOpenID: "another-user"}
+		if err := r.sendStatus(t.Context(), other, runner); err != nil || sends != 6 || time.Since(start) != 0 {
+			t.Fatalf("delayed another recipient: sends=%d, %v", sends, err)
+		}
+		if err := r.sendStatus(t.Context(), msg, runner); err != nil || sends != 7 || time.Since(start) != time.Second {
+			t.Fatalf("reply did not resume after one second: sends=%d, %v", sends, err)
+		}
+	})
 }
 
 func TestStatusReplayFailureStopsListener(t *testing.T) {

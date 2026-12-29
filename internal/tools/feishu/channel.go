@@ -43,7 +43,7 @@ func (r *Receiver) Dispatcher(start func(store.Intake), fail func(error)) *dispa
 	return r.dispatcher(start, nil, fail)
 }
 
-func (r *Receiver) dispatcher(start func(store.Intake), status func(string), fail func(error)) *dispatcher.EventDispatcher {
+func (r *Receiver) dispatcher(start func(store.Intake), status func(store.Intake), fail func(error)) *dispatcher.EventDispatcher {
 	d := dispatcher.NewEventDispatcher("", "")
 	d.InitConfig(larkevent.WithLogger(sdkLogger{r.logger}))
 	return d.OnP2MessageReceiveV1(func(ctx context.Context, event *larkim.P2MessageReceiveV1) error {
@@ -60,7 +60,7 @@ func (r *Receiver) dispatcher(start func(store.Intake), status func(string), fai
 
 var errPersistIntake = errors.New("feishu: cannot persist intake")
 
-func (r *Receiver) receive(ctx context.Context, e *larkim.P2MessageReceiveV1, status func(string)) (*store.Intake, error) {
+func (r *Receiver) receive(ctx context.Context, e *larkim.P2MessageReceiveV1, status func(store.Intake)) (*store.Intake, error) {
 	if e.EventV2Base == nil || e.Schema != "2.0" || e.EventV2Base.Header == nil ||
 		e.Event == nil || e.Event.Sender == nil || e.Event.Message == nil {
 		return nil, errors.New("feishu: invalid receive event")
@@ -121,7 +121,7 @@ func (r *Receiver) receive(ctx context.Context, e *larkim.P2MessageReceiveV1, st
 			if status == nil {
 				return nil, errors.New("feishu: status handler unavailable")
 			}
-			return nil, r.commandOnce(msg, func() { status(msg.ThreadRootID) })
+			return nil, r.commandOnce(msg, func() { status(msg) })
 		}
 	}
 	work, err := r.sessions.Enqueue(msg)

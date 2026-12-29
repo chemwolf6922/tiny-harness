@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -30,6 +31,7 @@ type Client struct {
 	credentials larkcore.SelfBuiltTenantAccessTokenReq
 	token       atomic.Pointer[tenantToken]
 	refresh     chan struct{}
+	replySlots  sync.Map
 }
 
 type tenantToken struct {

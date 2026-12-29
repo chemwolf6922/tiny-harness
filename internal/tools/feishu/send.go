@@ -12,11 +12,28 @@ import (
 	"net/http"
 	"path"
 	"strings"
+	"time"
 
 	"github.com/chemwolf6922/tiny-harness/internal/protocol"
 	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 )
+
+type recipientKey struct{}
+
+func (c *Client) admitReply(ctx context.Context) error {
+	recipient, _ := ctx.Value(recipientKey{}).(string)
+	// Feishu's reply API allows five sends per second to one user across all threads.
+	value, _ := c.replySlots.LoadOrStore(recipient, make(chan struct{}, 5))
+	slots := value.(chan struct{})
+	select {
+	case slots <- struct{}{}:
+		time.AfterFunc(time.Second, func() { <-slots })
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
 
 func (c *Client) sendCommandReply(ctx context.Context, rootID, text string) error {
 	ctx, cancel := context.WithTimeout(ctx, sdkRequestTimeout)
@@ -124,6 +141,9 @@ func (c *Client) reply(ctx context.Context, rootID, kind string, content any) er
 	body, err := json.Marshal(content)
 	if err != nil {
 		return errors.New("feishu: cannot encode message")
+	}
+	if err := c.admitReply(ctx); err != nil {
+		return fmt.Errorf("cannot send message: %w", err)
 	}
 	resp, err := c.sdk.Im.Message.Reply(ctx,
 		larkim.NewReplyMessageReqBuilder().MessageId(rootID).
