@@ -276,6 +276,47 @@ func TestSDKTenantTokenReusedUntilRejection(t *testing.T) {
 	}
 }
 
+func TestQueuedReplyChecksTokenAfterWaiting(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client := testClient(t, "feishu", nil)
+		var auth, sends int
+		client.transport = roundTrip(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Path == larkcore.TenantAccessTokenInternalUrlPath {
+				auth++
+				switch auth {
+				case 1:
+					return response(200, strings.NewReader(`{"code":0,"tenant_access_token":"initial","expire":1}`)), nil
+				case 2:
+					return response(503, strings.NewReader(`{}`)), nil
+				default:
+					return response(200, strings.NewReader(`{"code":0,"tenant_access_token":"fresh","expire":7200}`)), nil
+				}
+			}
+			sends++
+			if sends > 5 && req.Header.Get("Authorization") != "Bearer fresh" {
+				t.Fatal("reused a token that expired in the reply queue")
+			}
+			return response(200, strings.NewReader(`{"code":0,"data":{"message_id":"sent"}}`)), nil
+		})
+		batch := func() {
+			for range 5 {
+				if err := client.SendMessage(t.Context(), "om_root", "reply"); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		start := time.Now()
+		batch()
+		if err := client.SendMessage(t.Context(), "om_root", "queued"); err == nil || auth != 2 || sends != 5 {
+			t.Fatalf("expired token after queueing: auth=%d sends=%d err=%v", auth, sends, err)
+		}
+		batch()
+		if auth != 3 || sends != 10 || time.Since(start) != time.Second {
+			t.Fatalf("token failure consumed reply capacity: auth=%d sends=%d elapsed=%s", auth, sends, time.Since(start))
+		}
+	})
+}
+
 func TestConcurrentTokenMissAndRejection(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := testClient(t, "feishu", nil)

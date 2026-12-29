@@ -153,11 +153,21 @@ func (r *Registry) prepare(ctx context.Context, chatID string, call store.ToolCa
 			return "", invalidArguments
 		}
 		return "chat", func() result {
-			data, err := r.download(ctx, chatID, args.Path)
+			release, err := store.AcquireMediaSlot(ctx)
 			if err != nil {
-				return toolFailure(err, "cannot download workspace file")
+				return failure(err.Error())
 			}
-			if err := r.sender.SendFile(ctx, chatID, args.Path, data); err != nil {
+			transfer, cancel := context.WithTimeout(ctx, protocol.FileTransferTimeout)
+			data, downloadErr := r.download(transfer, chatID, args.Path)
+			if downloadErr == nil {
+				err = r.sender.SendFile(transfer, chatID, args.Path, data)
+			}
+			cancel()
+			release()
+			if downloadErr != nil {
+				return toolFailure(downloadErr, "cannot download workspace file")
+			}
+			if err != nil {
 				return failure(err.Error())
 			}
 			if args.Caption != nil {

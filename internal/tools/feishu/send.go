@@ -21,18 +21,23 @@ import (
 
 type recipientKey struct{}
 
-func (c *Client) admitReply(ctx context.Context) error {
+func (c *Client) replyToken(ctx context.Context) (*tenantToken, error) {
 	recipient, _ := ctx.Value(recipientKey{}).(string)
 	// Feishu's reply API allows five sends per second to one user across all threads.
 	value, _ := c.replySlots.LoadOrStore(recipient, make(chan struct{}, 5))
 	slots := value.(chan struct{})
 	select {
 	case slots <- struct{}{}:
-		time.AfterFunc(time.Second, func() { <-slots })
-		return nil
 	case <-ctx.Done():
-		return ctx.Err()
+		return nil, ctx.Err()
 	}
+	token, err := c.accessToken(ctx)
+	if err != nil {
+		<-slots
+		return nil, err
+	}
+	time.AfterFunc(time.Second, func() { <-slots })
+	return token, nil
 }
 
 func (c *Client) sendCommandReply(ctx context.Context, rootID, text string) error {
@@ -134,15 +139,12 @@ func fileType(name, mediaType string, data []byte) string {
 
 // Do not retry or save a send, even when delivery is uncertain.
 func (c *Client) reply(ctx context.Context, rootID, kind string, content any) error {
-	token, err := c.accessToken(ctx)
-	if err != nil {
-		return fmt.Errorf("cannot send message: %w", err)
-	}
 	body, err := json.Marshal(content)
 	if err != nil {
 		return errors.New("feishu: cannot encode message")
 	}
-	if err := c.admitReply(ctx); err != nil {
+	token, err := c.replyToken(ctx)
+	if err != nil {
 		return fmt.Errorf("cannot send message: %w", err)
 	}
 	resp, err := c.sdk.Im.Message.Reply(ctx,

@@ -20,6 +20,7 @@ import (
 	"syscall"
 	"testing"
 	"testing/iotest"
+	"testing/synctest"
 	"time"
 	"unicode/utf8"
 
@@ -196,6 +197,34 @@ func TestFileWaitsForMediaSlotOnlyAfterAdmission(t *testing.T) {
 	defer cancel()
 	if _, err := r.Prepare(ctx, *work); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("file did not wait for a free media slot: %v", err)
+	}
+}
+
+func TestAttachmentTransferDeadline(t *testing.T) {
+	for _, stage := range []string{"download", "save"} {
+		t.Run(stage, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r := receiver(t, t.TempDir())
+				start := time.Now()
+				r.api.transport = withTenantToken(func(req *http.Request) (*http.Response, error) {
+					if stage == "download" {
+						<-req.Context().Done()
+						return nil, req.Context().Err()
+					}
+					return response(200, strings.NewReader("file")), nil
+				})
+				r.upload = func(ctx context.Context, _, _ string, src io.ReadCloser) (*protocol.FileUploadResponse, error) {
+					defer src.Close()
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+				msg := store.Intake{ThreadRootID: "om_root", MessageID: "om_file", MessageType: "file", RawContent: `{"file_key":"key"}`}
+				_, err := r.Prepare(t.Context(), msg)
+				if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != protocol.FileTransferTimeout {
+					t.Fatalf("stalled %s: %v after %s", stage, err, time.Since(start))
+				}
+			})
+		})
 	}
 }
 

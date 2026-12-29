@@ -21,10 +21,7 @@ import (
 	"github.com/chemwolf6922/tiny-harness/internal/protocol"
 )
 
-const (
-	defaultJSONWriteTimeout = 30 * time.Second
-	defaultFileWriteTimeout = 5 * time.Minute
-)
+const defaultJSONWriteTimeout = 30 * time.Second
 
 var (
 	errPeerForbidden      = errors.New("peer forbidden")
@@ -237,7 +234,7 @@ func (s *Server) handleFileGet(w http.ResponseWriter, r *http.Request) {
 		s.onAfterOpenRead()
 	}
 
-	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(defaultFileWriteTimeout))
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(protocol.FileTransferTimeout))
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 
