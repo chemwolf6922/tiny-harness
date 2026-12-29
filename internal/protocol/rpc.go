@@ -15,7 +15,6 @@ package protocol
 import (
 	"fmt"
 	"regexp"
-	"time"
 )
 
 const (
@@ -23,10 +22,6 @@ const (
 
 	DefaultSandboxAddr = ":7331"
 	DefaultSandboxURL  = "http://sandbox:7331"
-
-	// Match sandboxd's five-minute request read budget for file writes and
-	// buffered transfers so stalled requests cannot hold media slots indefinitely.
-	FileTransferTimeout = 5 * time.Minute
 
 	DefaultExecYieldMs = 5000
 	DefaultPTYRows     = 24

@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"github.com/chemwolf6922/tiny-harness/internal/agent"
-	"github.com/chemwolf6922/tiny-harness/internal/protocol"
 	"github.com/chemwolf6922/tiny-harness/internal/store"
 	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
@@ -60,13 +59,11 @@ func (r *Receiver) Prepare(ctx context.Context, msg store.Intake) (agent.Turn, e
 	for i, file := range body.files {
 		var line string
 		load := func() ([]byte, error) {
-			transfer, cancel := context.WithTimeout(ctx, protocol.FileTransferTimeout)
-			defer cancel()
-			data, err := r.api.resource(transfer, msg.MessageID, file)
+			data, err := r.api.resource(ctx, msg.MessageID, file)
 			if err != nil {
 				return nil, err
 			}
-			line, err = r.save(transfer, msg, i, file, data)
+			line, err = r.save(ctx, msg, i, file, data)
 			return data, err
 		}
 		if file.kind == "image" {

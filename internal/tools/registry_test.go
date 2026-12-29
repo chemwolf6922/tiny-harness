@@ -194,7 +194,7 @@ func TestOpaqueShellCallID(t *testing.T) {
 	}
 }
 
-func TestMediaAdmissionBeforeDownload(t *testing.T) {
+func TestViewImageAdmissionBeforeDownload(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	started := make(chan struct{}, 2)
@@ -233,8 +233,7 @@ func TestMediaAdmissionBeforeDownload(t *testing.T) {
 	}
 	wait, stop := context.WithTimeout(ctx, 50*time.Millisecond)
 	defer stop()
-	file := store.ToolCall{CallID: "c", Name: "send_file", Arguments: `{"path":"report.pdf"}`}
-	_, err := r.Run(wait, "other", step(call, file))
+	_, err := r.Run(wait, "other", step(call))
 	close(release)
 	reply := <-done
 	if !errors.Is(err, context.DeadlineExceeded) || len(reply.MediaRefs) != 2 {
