@@ -1,7 +1,8 @@
 # tiny-harness
 
-Run a personal AI agent through Feishu or Lark. Send it a CSV and ask for a
-chart, have it run a script, or ask it to send a finished file back to the chat.
+Run a personal AI agent in a Feishu or Lark direct message (DM). Send it a CSV
+and ask for a chart, have it run a script, or ask it to send a finished file
+back in the same thread.
 
 Two containers run on your machine. **`harness`** connects to the chat and model
 APIs, holds the API keys, and saves conversation history. **`sandbox`** runs
@@ -9,9 +10,10 @@ shell commands and stores files. The bot opens an outbound WebSocket, so you
 don't need a public IP, inbound ports, or a webhook server.
 
 > [!IMPORTANT]
-> Only give the bot to people you trust. Each chat has its own conversation
-> history, but all chats on one instance share a sandbox. The agent can read
-> files from other chats and reach network services accessible from the sandbox.
+> Only give the bot to people you trust. Each thread has its own history and
+> working directory, but all users and threads on one instance share a sandbox.
+> The agent can read files from other threads and reach network services
+> accessible from the sandbox.
 
 ## Before you start
 
@@ -23,7 +25,7 @@ don't need a public IP, inbound ports, or a webhook server.
 
 The [published images](https://github.com/chemwolf6922/tiny-harness/releases)
 need only two local files: `docker-compose.yml` and `config.json`. No clone or
-local build is required. To run an unpublished change, see [Build from source](#build-from-source).
+local build is required.
 
 ## 1. Create the bot
 
@@ -31,19 +33,17 @@ local build is required. To run an unpublished change, see [Build from source](#
    developer console and create a **Custom App**.
 2. Under **Features**, add **Bot**. This is the only capability you need.
 3. Find the **App ID** and **App Secret** under **Credentials & Basic Info**.
-4. Under **Permissions & Scopes**, add **app identity** permissions. The first
-   row is enough to test `/status` in a direct message. Add the others for the
-   features you want.
+4. Under **Permissions & Scopes**, grant the two required **app identity**
+   permissions below. Add optional permissions only for the features you use.
+   No group message, group membership, or separate thread permission is needed.
 
-| Feature | App permissions |
+| App identity permission | What it enables |
 | --- | --- |
-| Receive direct messages and send replies | `im:message.p2p_msg:readonly`, `im:message:send_as_bot` |
-| Download attachments and read quoted or forwarded messages | `im:message:readonly` (or `im:message`) |
-| Upload files and images to chat | `im:resource` |
-| Show a thinking reaction while working | `im:message.reactions:write_only` |
-| Receive group messages that mention the bot | `im:message.group_at_msg:readonly` |
-| Detect a group with just you and the bot | `im:chat:readonly` |
-| Receive group messages without a mention | `im:message.group_msg` (sensitive: delivers all user messages in groups the bot joins) |
+| `im:message.p2p_msg:readonly` | **Required.** [Receive DMs](https://open.feishu.cn/document/server-docs/im-v1/message/events/receive?lang=en-US) and follow-ups in their threads. |
+| `im:message:send_as_bot` | **Required.** [Reply in the thread](https://open.feishu.cn/document/server-docs/im-v1/message/reply?lang=en-US) as the bot. |
+| `im:message:readonly` | Download attachments and read quoted or forwarded text. |
+| `im:resource:upload` (or `im:resource`) | Upload files and images for the bot's replies. |
+| `im:message.reactions:write_only` | Show a thinking reaction while working. |
 
 Leave the console open. **Start the harness before saving the event
 subscription** so the console can detect the live connection.
@@ -193,20 +193,26 @@ Press Ctrl+C to leave the logs. The containers keep running.
 
 1. Return to the developer console. Open **Events & Callbacks > Event Configuration**.
 2. Select **Receive events through long connection** (WebSocket) and save.
-3. Add the **Receive Message** event (`im.message.receive_v1`).
+3. Add the **Receive Message** event (`im.message.receive_v1`). It covers both
+   new DMs and replies in a thread.
 4. Under **Version Management & Release**, create and publish an app version.
    Limit availability to yourself or trusted users. Get administrator approval
    if your workspace requires it.
 
 ## 6. Test the bot
 
-1. Send the bot a direct message containing just `/status`. Look for
-   `Sandbox OK: true`. This checks the chat connection and sandbox without
-   calling the model.
-2. Send **Run `pwd` in the sandbox and send me the output.** This tests the
-   model and shell. The default directory is `/workspace/chats/<chat_id>/`.
-3. If you enabled file permissions, attach a CSV and ask the bot to sort it
-   and send back the resulting file.
+1. Send the bot a DM containing just `/status`. Look for `Sandbox OK: true`.
+   This checks the chat connection and sandbox without calling the model.
+2. Where the bot replied, send **Run `pwd` in the sandbox and send me the
+   output.** This tests the model and shell. Expect a directory under
+   `/workspace/chats/` named after the ID shown by `/status`.
+3. If you enabled both file download and upload permissions, attach a CSV
+   directly and ask the bot to sort it and send it back. The bot doesn't
+   download attachments from quoted or forwarded messages.
+
+If `/status` shows `Chat/session:` instead of `Thread root:`, continue in the
+DM. That build uses one session per chat. To try the thread workflow below,
+[build from source](#build-from-source).
 
 If `/status` gets no reply, check the event subscription, app availability,
 and published permissions. If `/status` works but the second test fails,
@@ -215,18 +221,25 @@ check the model endpoint, key, and deployment in `config.json`. Use
 
 ## Using the bot
 
-Each direct chat or group is a persistent session. For a fresh session, create
-a new group with the bot. In groups, **@mention the bot** unless it can confirm
-that you are the only human and it is the only bot, and it has permission to
-receive unmentioned messages.
+The bot handles **DMs only**. It ignores group messages, including @mentions
+and commands.
 
-Send commands as standalone text, with the bot mention if required:
+- **Start a new conversation:** send a new top-level DM. Quoting an earlier
+  message outside its thread also starts a fresh conversation.
+- **Continue a conversation:** open the thread under the original message and
+  reply there. The bot sends text, images, and files back to that thread.
+  Its default working directory is `/workspace/chats/<thread_root_id>/`.
+- **Work in parallel:** different threads can run at the same time. Tasks in
+  one thread run in order.
+
+Send a command as standalone text **in the thread you want to control**.
+A top-level `/stop` won't cancel a task in another thread.
 
 | Command | Effect |
 | --- | --- |
-| `/status` | Show the active model, context usage, cache statistics, and sandbox health. |
-| `/stop` | Cancel the current task in this chat without discarding queued messages. |
-| `/compact` | Wait for earlier tasks, then summarize completed turns to free context. Compaction also runs automatically. |
+| `/status` | Show the thread root ID, active model, context usage, cache statistics, and sandbox health. |
+| `/stop` | Cancel the current task in this thread without discarding queued messages. |
+| `/compact` | Wait for earlier tasks in this thread, then summarize completed turns to free context. Compaction also runs automatically. |
 
 ## Managing an instance
 
@@ -236,11 +249,15 @@ Run these commands from the same directory as your two files:
 | --- | --- |
 | Check container status | `docker compose ps` |
 | Apply changes to `config.json` | `docker compose restart harness` |
-| Update both images to the latest stable release | `docker compose up -d --pull always` |
+| Pull and apply both configured image tags (`latest` by default) | `docker compose up -d --pull always` |
 | Stop and remove the containers, keeping your data | `docker compose down` |
 
 `harness_data` holds conversation history and `sandbox_workspace` holds files
 under `/workspace`. **`docker compose down -v` deletes both volumes.**
+When switching from chat-based to thread-based sessions, start with a fresh
+`harness_data` volume. Stopping the old instance and using a new Compose
+project name keeps the old volumes intact.
+
 To pin a release, replace `:latest` on both images with the same version tag,
 for example `:v0.1.0`.
 
