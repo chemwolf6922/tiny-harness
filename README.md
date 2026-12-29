@@ -27,7 +27,7 @@ The [published images](https://github.com/chemwolf6922/tiny-harness/releases)
 need only two local files: `docker-compose.yml` and `config.json`. No clone or
 local build is required.
 
-## 1. Create the bot
+## 1. Set up the Feishu or Lark bot
 
 1. Open the [Feishu](https://open.feishu.cn/app) or [Lark](https://open.larksuite.com/app)
    developer console and create a **Custom App**.
@@ -45,8 +45,16 @@ local build is required.
 | `im:resource:upload` (or `im:resource`) | Upload files and images for the bot's replies. |
 | `im:message.reactions:write_only` | Show a thinking reaction while working. |
 
-Leave the console open. **Start the harness before saving the event
-subscription** so the console can detect the live connection.
+5. In **Events & Callbacks > Event Configuration**, select **Receive events
+   through long connection** (WebSocket) and save.
+6. Add the **Receive Message** event (`im.message.receive_v1`). It covers both
+   new DMs and replies in a thread.
+7. Under **Version Management & Release**, create and publish an app version.
+   Limit availability to yourself or trusted users. Get administrator approval
+   if your workspace requires it.
+
+If the console asks for a live connection before saving, complete steps 2
+through 4 below, then finish the subscription once you see `feishu connected`.
 
 ## 2. Set up Docker Compose
 
@@ -186,102 +194,28 @@ docker compose up -d --pull always
 docker compose logs -f harness
 ```
 
-Look for `sandbox ready` followed by `feishu connected` (also for Lark).
-Press Ctrl+C to leave the logs. The containers keep running.
+Startup logs show `sandbox ready` followed by `feishu connected` (also for Lark).
 
-## 5. Subscribe to messages and publish the app
+## Sessions and commands
 
-1. Return to the developer console. Open **Events & Callbacks > Event Configuration**.
-2. Select **Receive events through long connection** (WebSocket) and save.
-3. Add the **Receive Message** event (`im.message.receive_v1`). It covers both
-   new DMs and replies in a thread.
-4. Under **Version Management & Release**, create and publish an app version.
-   Limit availability to yourself or trusted users. Get administrator approval
-   if your workspace requires it.
+Each top-level DM starts a separate session. Replies in its thread share the
+same history and working directory. Group messages are ignored.
 
-## 6. Test the bot
-
-1. Send the bot a DM containing just `/status`. Look for `Sandbox OK: true`.
-   This checks the chat connection and sandbox without calling the model.
-2. Where the bot replied, send **Run `pwd` in the sandbox and send me the
-   output.** This tests the model and shell. Expect a directory under
-   `/workspace/chats/` named after the ID shown by `/status`.
-3. If you enabled both file download and upload permissions, attach a CSV
-   directly and ask the bot to sort it and send it back. The bot doesn't
-   download attachments from quoted or forwarded messages.
-
-If `/status` shows `Chat/session:` instead of `Thread root:`, continue in the
-DM. That build uses one session per chat. To try the thread workflow below,
-[build from source](#build-from-source).
-
-If `/status` gets no reply, check the event subscription, app availability,
-and published permissions. If `/status` works but the second test fails,
-check the model endpoint, key, and deployment in `config.json`. Use
-`docker compose logs -f harness` to see errors.
-
-## Using the bot
-
-The bot handles **DMs only**. It ignores group messages, including @mentions
-and commands.
-
-- **Start a new conversation:** send a new top-level DM. Quoting an earlier
-  message outside its thread also starts a fresh conversation.
-- **Continue a conversation:** open the thread under the original message and
-  reply there. The bot sends text, images, and files back to that thread.
-  Its default working directory is `/workspace/chats/<thread_root_id>/`.
-- **Work in parallel:** different threads can run at the same time. Tasks in
-  one thread run in order.
-
-Send a command as standalone text **in the thread you want to control**.
-A top-level `/stop` won't cancel a task in another thread.
-
-| Command | Effect |
+| Command | Effect in the current thread |
 | --- | --- |
-| `/status` | Show the thread root ID, active model, context usage, cache statistics, and sandbox health. |
-| `/stop` | Cancel the current task in this thread without discarding queued messages. |
-| `/compact` | Wait for earlier tasks in this thread, then summarize completed turns to free context. Compaction also runs automatically. |
+| `/status` | Show model, context usage, and sandbox health. |
+| `/stop` | Cancel the active task without clearing the queue. |
+| `/compact` | Summarize completed turns to free up context. |
 
-## Managing an instance
-
-Run these commands from the same directory as your two files:
+## Docker commands
 
 | Task | Command |
 | --- | --- |
-| Check container status | `docker compose ps` |
 | Apply changes to `config.json` | `docker compose restart harness` |
-| Pull and apply both configured image tags (`latest` by default) | `docker compose up -d --pull always` |
-| Stop and remove the containers, keeping your data | `docker compose down` |
+| Update published images | `docker compose up -d --pull always` |
+| Build from a checkout using the [repository's Compose file](docker-compose.yml) | `docker compose up -d --build` |
+| Stop without deleting history or files | `docker compose down` |
 
-`harness_data` holds conversation history and `sandbox_workspace` holds files
-under `/workspace`. **`docker compose down -v` deletes both volumes.**
-When switching from chat-based to thread-based sessions, start with a fresh
-`harness_data` volume. Stopping the old instance and using a new Compose
-project name keeps the old volumes intact.
-
-To pin a release, replace `:latest` on both images with the same version tag,
-for example `:v0.1.0`.
-
-For a second instance, repeat the setup in a differently named directory with
-its own `config.json` and bot app. Compose uses the directory name to separate
-networks and volumes. Reusing the same App ID would split incoming events
-between the two connections.
-
-## Build from source
-
-To test local code instead of using the published images, use the repository's
-[docker-compose.yml](docker-compose.yml) in place of step 2:
-
-```sh
-git clone https://github.com/chemwolf6922/tiny-harness.git
-cd tiny-harness
-```
-
-Create `config.json` as in step 3. Instead of step 4, run:
-
-```sh
-docker compose up -d --build
-docker compose logs -f harness
-```
-
-Once connected, continue with step 5. Run `docker compose up -d --build`
-again after changing the source.
+Builds that report `Chat/session:` in `/status` predate threads. When switching
+to threads, use a fresh `harness_data` volume. **`docker compose down -v`
+deletes both history and workspace files.**
