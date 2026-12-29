@@ -194,8 +194,7 @@ func (r *Registry) prepare(ctx context.Context, chatID string, call store.ToolCa
 			YieldMs    int    `json:"yield_ms"`
 			TimeoutSec int    `json:"timeout_sec"`
 		}
-		if !decode(call.Arguments, &args) || strings.TrimSpace(args.Cmd) == "" || strings.ContainsRune(args.Cmd, 0) ||
-			args.Rows < 0 || args.Cols < 0 || args.YieldMs < 0 || args.TimeoutSec < 0 {
+		if !decode(call.Arguments, &args) || args.Cmd == "" {
 			return "", invalidArguments
 		}
 		return "", func() result {
@@ -212,7 +211,7 @@ func (r *Registry) prepare(ctx context.Context, chatID string, call store.ToolCa
 			CloseStdin bool   `json:"close_stdin"`
 			YieldMs    int    `json:"yield_ms"`
 		}
-		if !decode(call.Arguments, &args) || protocol.ValidateSessionID(args.SessionID) != nil || args.YieldMs < 0 {
+		if !decode(call.Arguments, &args) || args.SessionID == "" {
 			return "", invalidArguments
 		}
 		return "shell:" + args.SessionID, func() result {
@@ -224,7 +223,7 @@ func (r *Registry) prepare(ctx context.Context, chatID string, call store.ToolCa
 		var args struct {
 			SessionID string `json:"session_id"`
 		}
-		if !decode(call.Arguments, &args) || protocol.ValidateSessionID(args.SessionID) != nil {
+		if !decode(call.Arguments, &args) || args.SessionID == "" {
 			return "", invalidArguments
 		}
 		return "shell:" + args.SessionID, func() result {

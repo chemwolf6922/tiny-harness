@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
-	"time"
 
 	"github.com/chemwolf6922/tiny-harness/internal/agent"
 	"github.com/chemwolf6922/tiny-harness/internal/config"
@@ -84,7 +83,7 @@ func serve(ctx context.Context, logger *slog.Logger, dir string, health func(con
 	}
 	defer func() { err = errors.Join(err, sessions.Close()) }()
 
-	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	probeCtx, cancel := context.WithTimeout(ctx, protocol.SandboxHealthTimeout)
 	status, err := health(probeCtx)
 	cancel()
 	if ctx.Err() != nil {

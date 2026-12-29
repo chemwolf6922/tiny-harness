@@ -31,7 +31,11 @@
         },
         "api_key": { "$ref": "#/$defs/secret" },
         "model": { "$ref": "#/$defs/nonempty" },
-        "reasoning_effort": { "enum": ["", "low", "medium", "high", "xhigh"] },
+        "reasoning_effort": {
+          "type": "string",
+          "examples": ["none", "minimal", "low", "medium", "high", "xhigh"],
+          "description": "Passed to the selected deployment. Omit or leave empty for its default."
+        },
         "context_window": {
           "type": "integer",
           "minimum": 2,

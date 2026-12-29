@@ -5,7 +5,6 @@ package store
 
 import (
 	"bufio"
-	"crypto/rand"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
@@ -160,7 +159,7 @@ func (s *Store) init(data *os.File) error {
 			return fmt.Errorf("create %s directory: %w", name, err)
 		}
 	}
-	if err := probeAndSync(data); err != nil {
+	if err := checkAndSyncDir(data); err != nil {
 		return fmt.Errorf("check harness data directory: %w", err)
 	}
 	if err := s.openMedia(data); err != nil {
@@ -173,7 +172,7 @@ func (s *Store) init(data *os.File) error {
 	s.dir = dir
 	// A previous writer may have crashed between syncing a new journal and
 	// syncing its directory entry. Make recovered names durable before use.
-	if err := probeAndSync(dir); err != nil {
+	if err := checkAndSyncDir(dir); err != nil {
 		return fmt.Errorf("check sessions directory: %w", err)
 	}
 	names, err := dir.Readdirnames(-1)
@@ -223,14 +222,9 @@ func openAt(dir *os.File, name string, flags int) (*os.File, error) {
 	return os.NewFile(uintptr(fd), name), nil
 }
 
-func probeAndSync(dir *os.File) error {
-	name := ".startup-" + rand.Text()
-	probe, err := openAt(dir, name, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
-	if err != nil {
-		return fmt.Errorf("create write probe: %w", err)
-	}
-	if err := errors.Join(probe.Close(), unix.Unlinkat(int(dir.Fd()), name, 0)); err != nil {
-		return fmt.Errorf("clean up write probe: %w", err)
+func checkAndSyncDir(dir *os.File) error {
+	if err := unix.Faccessat(int(dir.Fd()), ".", unix.W_OK|unix.X_OK, unix.AT_EACCESS); err != nil {
+		return fmt.Errorf("directory is not writable: %w", err)
 	}
 	return dir.Sync()
 }

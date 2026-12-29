@@ -35,7 +35,7 @@ const full = `{
 	"$schema":"./config.schema.json",
 	"feishu":{"domain":"lark","app_id":"fixture","app_secret":"secret-feishu"},
 	"llm":{"endpoint":"https://Chat.Services.AI.Azure.com/openai/v1/","api_key":"secret-llm","model":"test",
-		"context_window":65536,"max_output_tokens":32768,"reasoning_effort":"xhigh"},
+		"context_window":65536,"max_output_tokens":32768,"reasoning_effort":"minimal"},
 	"search":{"tavily_api_key":"secret-search"},
 	"image_gen":{"endpoint":"https://Img.openai.azure.com/openai/v1/","deployment":"test-image","api_key":"secret-image"}
 }`
@@ -45,7 +45,7 @@ func TestLoadFull(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Feishu.Domain != "lark" || cfg.LLM.Endpoint != "https://chat.services.ai.azure.com/openai/v1" || cfg.LLM.ReasoningEffort != "xhigh" {
+	if cfg.Feishu.Domain != "lark" || cfg.LLM.Endpoint != "https://chat.services.ai.azure.com/openai/v1" || cfg.LLM.ReasoningEffort != "minimal" {
 		t.Error("incorrect domain or chat settings")
 	}
 	if cfg.LLM.ContextWindow != 65_536 || cfg.LLM.MaxOutputTokens != 32_768 || cfg.Search.TavilyAPIKey != "secret-search" {
@@ -88,7 +88,7 @@ func TestInvalidFields(t *testing.T) {
 		{"model", `"test"`, `""`},
 		{"chat key", `"secret-llm"`, `"secret-llm\n"`},
 		{"chat URL", `https://Chat.Services.AI.Azure.com/openai/v1/`, `https://secret-query@api.openai.com/v1`},
-		{"effort", `"xhigh"`, `"secret-bad"`},
+		{"effort type", `"minimal"`, `true`},
 		{"zero window", `65536`, `0`},
 		{"no prompt budget", `65536`, `32768`},
 		{"output exceeds context", `65536`, `32767`},

@@ -387,8 +387,8 @@ func TestRunHealthcheckResponses(t *testing.T) {
 		_, _ = w.Write([]byte(`{"ok":true,"version":"0.1.0","disk_free_mb":100}`))
 	}))
 	defer tsRedir.Close()
-	if err := runHealthcheck(context.Background(), []string{"-addr", tsRedir.Listener.Addr().String()}, io.Discard); err == nil || !strings.Contains(err.Error(), "redirect") {
-		t.Errorf("redirect healthcheck err = %v, want redirect error", err)
+	if err := runHealthcheck(context.Background(), []string{"-addr", tsRedir.Listener.Addr().String()}, io.Discard); err == nil || !strings.Contains(err.Error(), "302") {
+		t.Errorf("redirect healthcheck err = %v, want HTTP 302", err)
 	}
 
 	tsBig := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

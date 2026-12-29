@@ -186,7 +186,7 @@ func TestOpaqueShellCallID(t *testing.T) {
 			return &protocol.ExecResponse{ExitCode: new(int)}, nil
 		},
 	})
-	call := store.ToolCall{CallID: strings.Repeat("a", 65), Name: "shell", Arguments: `{"cmd":"pwd"}`}
+	call := store.ToolCall{CallID: "provider/id", Name: "shell", Arguments: `{"cmd":"pwd"}`}
 	reply, err := r.Run(t.Context(), "chat", step(call))
 	if err != nil || len(reply.ToolResults) != 1 || reply.ToolResults[0].CallID != call.CallID ||
 		!strings.Contains(reply.ToolResults[0].Output, `"exit_code":0`) {
@@ -328,11 +328,11 @@ func TestModelArgumentBoundary(t *testing.T) {
 		{Name: "shell", Arguments: `{"cmd":"run","max_spool_bytes":123}`},
 		{Name: "shell", Arguments: `{"cmd":"run","cmd":"private"}`},
 		{Name: "shell", Arguments: `{"cmd":"run","timeout_sec":null}`},
-		{Name: "shell", Arguments: `{"cmd":"run","yield_ms":-1}`},
-		{Name: "shell", Arguments: `{"cmd":" "}`},
+		{Name: "shell", Arguments: `{"yield_ms":1}`},
+		{Name: "shell_input", Arguments: `{"input":"line"}`},
 		{Name: "shell_input", Arguments: `{"session_id":"sess","input":42}`},
 		{Name: "shell_input", Arguments: `{"session_id":"sess","max_inline_chars":1}`},
-		{Name: "shell_kill", Arguments: `{"session_id":"!"}`},
+		{Name: "shell_kill", Arguments: `{}`},
 		{Name: "view_image", Arguments: `{"path":"private"}{}`},
 		{Name: "view_image", Arguments: `{}`},
 		{Name: "private", Arguments: `{}`},
