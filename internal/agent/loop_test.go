@@ -174,6 +174,48 @@ const (
 		{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}]}`
 )
 
+func TestDeveloperInstructions(t *testing.T) {
+	const base = "See /workspace/AGENTS.md for workspace instructions."
+	for _, test := range []struct{ name, setting, want string }{
+		{"omitted", "", base},
+		{"empty", `,"additional_instructions":""`, base},
+		{"multiline", `,"additional_instructions":"Use metric units.\nBe concise."`, base + "\n\nUse metric units.\nBe concise."},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cfg, err := config.Load(strings.NewReader(`{
+				"feishu":{"app_id":"fixture","app_secret":"fixture"},
+				"llm":{"endpoint":"https://api.openai.com/v1","api_key":"fixture","model":"test"` + test.setting + `}
+			}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			sessions, err := store.Open(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sessions.Close()
+			var request struct {
+				Instructions string `json:"instructions"`
+			}
+			old := http.DefaultTransport
+			http.DefaultTransport = provider(func(_ context.Context, wire []byte) (string, error) {
+				return finished, json.Unmarshal(wire, &request)
+			})
+			a, err := New(*cfg, sessions, sandbox{}, new(outbox), slog.New(slog.DiscardHandler))
+			http.DefaultTransport = old
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.Run(t.Context(), Turn{ChatID: "chat", ID: "turn", Text: "hello"}); err != nil {
+				t.Fatal(err)
+			}
+			if request.Instructions != test.want {
+				t.Fatalf("instructions = %q, want %q", request.Instructions, test.want)
+			}
+		})
+	}
+}
+
 func TestManualCompactionAcrossRestart(t *testing.T) {
 	dir := t.TempDir()
 	calls := 0

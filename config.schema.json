@@ -31,6 +31,11 @@
         },
         "api_key": { "$ref": "#/$defs/secret" },
         "model": { "$ref": "#/$defs/nonempty" },
+        "additional_instructions": {
+          "type": "string",
+          "default": "",
+          "description": "Text appended to the built-in developer prompt after a blank line. Omit or leave empty to use only the built-in prompt."
+        },
         "reasoning_effort": {
           "type": "string",
           "examples": ["none", "minimal", "low", "medium", "high", "xhigh"],

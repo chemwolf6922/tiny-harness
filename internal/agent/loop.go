@@ -17,8 +17,6 @@ import (
 	"github.com/chemwolf6922/tiny-harness/internal/tools"
 )
 
-const instructions = "See /workspace/AGENTS.md for workspace instructions."
-
 type Agent struct {
 	sessions *store.Store
 	client   *llm.OpenAI
@@ -41,6 +39,10 @@ func New(cfg config.Config, sessions *store.Store, sandbox tools.Sandbox, sender
 	registry, err := tools.New(cfg.Search, cfg.ImageGen, sandbox, sender, sessions)
 	if err != nil {
 		return nil, err
+	}
+	instructions := "See /workspace/AGENTS.md for workspace instructions."
+	if extra := cfg.LLM.AdditionalInstructions; extra != "" {
+		instructions += "\n\n" + extra
 	}
 	client, err := llm.NewOpenAI(cfg.LLM, instructions, registry.Definitions(), sessions.ReadMedia, logger)
 	if err != nil {
