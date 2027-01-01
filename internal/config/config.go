@@ -26,12 +26,13 @@ type Feishu struct {
 }
 
 type LLM struct {
-	Endpoint        string `json:"endpoint"`
-	APIKey          Secret `json:"api_key"`
-	Model           string `json:"model"`
-	ReasoningEffort string `json:"reasoning_effort"`
-	ContextWindow   int    `json:"context_window"`
-	MaxOutputTokens int    `json:"max_output_tokens"`
+	Endpoint               string `json:"endpoint"`
+	APIKey                 Secret `json:"api_key"`
+	Model                  string `json:"model"`
+	AdditionalInstructions string `json:"additional_instructions"`
+	ReasoningEffort        string `json:"reasoning_effort"`
+	ContextWindow          int    `json:"context_window"`
+	MaxOutputTokens        int    `json:"max_output_tokens"`
 }
 
 type Search struct {
